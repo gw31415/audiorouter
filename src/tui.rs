@@ -57,7 +57,7 @@ const COLOR_IN: Color = Color::Green;
 const COLOR_OUT: Color = Color::Magenta;
 /// Route path line and arrowhead.
 const COLOR_ROUTE: Color = Color::LightBlue;
-/// Gain value and limiter indicator.
+/// Limiter indicator.
 const COLOR_GAIN: Color = Color::Yellow;
 /// Clip / overload indicator.
 const COLOR_CLIP: Color = Color::Red;
@@ -528,11 +528,8 @@ fn draw_routing_graph(
         ..inner
     };
 
-    if plan.routes.is_empty() {
-        let msg =
-            Paragraph::new("No routes to display").style(Style::default().fg(Color::DarkGray));
-        f.render_widget(msg, graph_area);
-        return;
+    if disconnected_area_height > 0 {
+        draw_disconnected_devices(f, inner, graph_area, &disconnected, plan);
     }
 
     // ── Determine which devices to exclude from the layout ────────
@@ -551,6 +548,12 @@ fn draw_routing_graph(
     // fixed Input/Both/Output columns. See `graph::compute_layout`.
     let layout = crate::graph::compute_layout(plan, &exclude);
     if layout.is_empty() {
+        let message = if plan.routes.is_empty() {
+            "No routes to display"
+        } else {
+            "All routes hidden · Press H to show missing devices"
+        };
+        f.render_widget(Paragraph::new(message).centered(), graph_area);
         return;
     }
 
@@ -561,17 +564,17 @@ fn draw_routing_graph(
     // Keep nodes compact and independent of screen size. Instead of stretching
     // routes to the full panel width, compute the minimum comfortable route gap
     // from the labels drawn on the path, then center the whole graph.
-    const NODE_W: u16 = 24;
+    const NODE_W: u16 = 28;
     const NODE_H: u16 = 6;
     const ROW_GAP: u16 = 1;
     const MIN_PANEL_PAD: u16 = 2;
     const MIN_ROUTE_GAP: u16 = 10;
     const MAX_ROUTE_GAP: u16 = 24;
 
-    let node_w = NODE_W.min(graph_area.width.saturating_sub(2)).max(12);
-    let node_h = NODE_H.min(graph_area.height.saturating_sub(1)).max(5);
     let layer_count = max_layer as u16 + 1;
     let row_count = max_row as u16 + 1;
+    let node_h = NODE_H.min(graph_area.height.saturating_sub(row_count - 1) / row_count);
+    let available_w = graph_area.width.saturating_sub(MIN_PANEL_PAD * 2);
 
     let required_route_gap = plan
         .routes
@@ -581,34 +584,56 @@ fn draw_routing_graph(
         .map(|(i, r)| {
             let src = channel_label(&r.from_channels).width() as u16;
             let dst = channel_label(&r.to_channels).width() as u16;
-            let gain = if !resolved.route_enabled(i) {
-                3 // "OFF"
-            } else if r.mute {
-                1 // "X"
-            } else if r.gain_db == 0.0 {
-                6 // "──────"
-            } else {
-                // Include leading space — gain_text prepends one for numeric
-                // labels to visually separate them from the line.
-                format!(" {:+.1}dB", r.gain_db).width() as u16
-            };
+            let gain = route_status(r, !resolved.route_enabled(i)).width() as u16;
             src + dst + gain + 6
         })
         .max()
         .unwrap_or(MIN_ROUTE_GAP)
         .clamp(MIN_ROUTE_GAP, MAX_ROUTE_GAP);
 
-    let available_w = graph_area.width.saturating_sub(MIN_PANEL_PAD * 2);
-    let natural_graph_w = layer_count * node_w + max_layer as u16 * required_route_gap;
-    let graph_w = natural_graph_w.min(available_w).max(node_w);
-    let route_gap = if max_layer == 0 {
-        0
+    // Leave room on both sides for same-column return paths. A dense graph
+    // falls back to route rows instead of drawing nodes over the log or border.
+    let layers: std::collections::HashMap<_, _> = layout
+        .iter()
+        .map(|node| (&node.alias, node.layer))
+        .collect();
+    let has_stack = plan.routes.iter().any(|r| {
+        layers
+            .get(&r.from)
+            .is_some_and(|layer| Some(layer) == layers.get(&r.to))
+    });
+    let side_pad = if has_stack { 10 } else { 0 };
+    let route_gap = if has_stack {
+        MAX_ROUTE_GAP
     } else {
-        graph_w
-            .saturating_sub(layer_count * node_w)
-            .checked_div(max_layer as u16)
-            .unwrap_or(0)
+        required_route_gap
     };
+    let room = available_w
+        .saturating_sub(side_pad * 2)
+        .saturating_sub((layer_count - 1).saturating_mul(route_gap));
+    let node_w = NODE_W.min(room / layer_count);
+    if node_w < 16 || node_h < 5 {
+        let rows = plan
+            .routes
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| !exclude.contains(&r.from) && !exclude.contains(&r.to))
+            .map(|(i, r)| {
+                let status = route_status(r, !resolved.route_enabled(i));
+                let label_w =
+                    graph_area.width.saturating_sub(status.width() as u16 + 5) as usize / 2;
+                Line::from(vec![
+                    Span::styled(truncate_display(&r.from, label_w), Style::default().bold()),
+                    Span::raw(" → "),
+                    Span::styled(truncate_display(&r.to, label_w), Style::default().bold()),
+                    Span::raw(format!("  {status}")),
+                ])
+            })
+            .collect::<Vec<_>>();
+        f.render_widget(Paragraph::new(rows), graph_area);
+        return;
+    }
+    let graph_w = layer_count * node_w + (layer_count - 1) * route_gap;
     let graph_left = graph_area.x + (graph_area.width.saturating_sub(graph_w) / 2);
     let col_x = |layer: usize| -> u16 { graph_left + layer as u16 * (node_w + route_gap) };
 
@@ -672,6 +697,18 @@ fn draw_routing_graph(
     }
 
     for (ei, &(ri, si, di)) in visible_edges.iter().enumerate() {
+        if nodes[si].x == nodes[di].x {
+            draw_stacked_edge(
+                f,
+                nodes[si].x,
+                node_w,
+                src_ys[ei],
+                dst_ys[ei],
+                &plan.routes[ri],
+                !resolved.route_enabled(ri),
+            );
+            continue;
+        }
         draw_edge(
             f,
             nodes[si].x + node_w,
@@ -691,16 +728,11 @@ fn draw_routing_graph(
             f, node.x, node.y, node_w, node_h, node, dev, plan, resolved, meter_bank,
         );
     }
-
-    // ── Draw disconnected (non-routing) devices at the bottom ─────────
-    if show_disconnected && !disconnected.is_empty() {
-        draw_disconnected_devices(f, inner, graph_area, &disconnected, plan);
-    }
 }
 
 /// Draw non-routing devices in a compact list at the bottom of the routing
 /// graph panel. These devices are configured but don't participate in any
-/// route — shown only when the user toggles them with `d`.
+/// route — shown only when the user toggles them with `h`.
 fn draw_disconnected_devices(
     f: &mut ratatui::Frame<'_>,
     inner: Rect,
@@ -708,19 +740,16 @@ fn draw_disconnected_devices(
     disconnected: &[String],
     plan: &ValidatedConfig,
 ) {
-    let label = " Disconnected (no routes) ";
-    let separator_y = graph_area.y + graph_area.height;
-    if separator_y >= inner.y + inner.height {
+    let separator_y = graph_area.bottom();
+    if separator_y >= inner.bottom() {
         return;
     }
-
-    f.buffer_mut().set_string(
+    f.buffer_mut().set_stringn(
         inner.x,
         separator_y,
-        label,
-        Style::default()
-            .fg(Color::DarkGray)
-            .add_modifier(Modifier::BOLD),
+        " Disconnected (no routes) ",
+        inner.width as usize,
+        Style::default().bold(),
     );
 
     let devices_per_line = (inner.width as usize / 24).max(1);
@@ -734,13 +763,17 @@ fn draw_disconnected_devices(
 
         let dev = plan.device_by_name(alias);
         let detail = match dev {
-            Some(d) => format!("⊙ {} ({})", alias, d.device),
-            None => format!("⊙ {}", alias),
+            Some(d) if d.device != *alias => format!("⊙ {} ({})", alias, d.device),
+            _ => format!("⊙ {}", alias),
         };
 
         let x = inner.x + (col as u16) * 24;
-        f.buffer_mut()
-            .set_string(x, y, &detail, Style::default().fg(Color::DarkGray));
+        f.buffer_mut().set_string(
+            x,
+            y,
+            truncate_display(&detail, 23.min((inner.right() - x) as usize)),
+            Style::default(),
+        );
     }
 }
 
@@ -807,6 +840,82 @@ fn assign_rows_for_node(rows: &mut [u16], indices: Vec<usize>, node_y: u16, node
     }
 }
 
+fn route_status(route: &crate::validate::ValidatedRoute, disabled: bool) -> String {
+    if disabled {
+        "OFF".to_owned()
+    } else if route.mute {
+        "MUTE".to_owned()
+    } else if route.gain_db == 0.0 {
+        "0dB".to_owned()
+    } else {
+        format!("{:+.1}dB", route.gain_db)
+    }
+}
+
+// Use the terminal foreground for inactive routes. Their dashed stroke and
+// labels convey state even in monochrome or high-contrast terminal themes.
+fn route_style(inactive: bool) -> Style {
+    Style::default().fg(if inactive { Color::Reset } else { COLOR_ROUTE })
+}
+
+/// Downward routes wrap around the right of a stack, upward ones around
+/// the left. A left-to-right step would disappear behind both devices.
+fn draw_stacked_edge(
+    f: &mut ratatui::Frame<'_>,
+    x: u16,
+    w: u16,
+    src_y: u16,
+    dst_y: u16,
+    route: &crate::validate::ValidatedRoute,
+    disabled: bool,
+) {
+    let down = src_y < dst_y;
+    let inactive = disabled || route.mute;
+    let line = route_style(inactive);
+    let turn = if down { x + w + 7 } else { x - 8 };
+    let (left, right) = if down { (x + w, turn) } else { (turn + 1, x) };
+    let buf = f.buffer_mut();
+    let horizontal = if inactive { "┄" } else { "─" };
+    let vertical = if inactive { "┆" } else { "│" };
+    let top = src_y.min(dst_y);
+    let bottom = src_y.max(dst_y);
+    for y in [top, bottom] {
+        buf.set_string(left, y, horizontal.repeat((right - left) as usize), line);
+    }
+    buf.set_string(turn, top, if down { "╮" } else { "╭" }, line);
+    buf.set_string(turn, bottom, if down { "╯" } else { "╰" }, line);
+    for y in top + 1..bottom {
+        buf.set_string(turn, y, vertical, line);
+    }
+    let arrow = if down { "◀" } else { "▶" };
+    buf.set_string(
+        if down { left } else { right - 1 },
+        dst_y,
+        arrow,
+        line.bold(),
+    );
+    for (y, channels, color) in [
+        (src_y, &route.from_channels, COLOR_IN),
+        (dst_y, &route.to_channels, COLOR_OUT),
+    ] {
+        let label = truncate_display(&channel_label(channels), 4);
+        let label_x = if down {
+            left + 2
+        } else {
+            right - 2 - label.width() as u16
+        };
+        buf.set_string(label_x, y, label, Style::default().fg(color).bold());
+    }
+    let status = truncate_display(&route_status(route, disabled), 9);
+    let label_x = turn - status.width() as u16 / 2;
+    buf.set_string(
+        label_x,
+        top + (bottom - top) / 2,
+        status,
+        Style::default().fg(Color::Reset).bold(),
+    );
+}
+
 /// Draw a smoothstep-style edge between two nodes using Unicode box-drawing chars.
 #[allow(clippy::too_many_arguments)]
 fn draw_edge(
@@ -819,24 +928,11 @@ fn draw_edge(
     disabled: bool,
     mid_x: u16,
 ) {
-    let dim_route = disabled || route.mute;
-    let route_style = if dim_route {
-        Style::default().fg(COLOR_ROUTE).add_modifier(Modifier::DIM)
-    } else {
-        Style::default().fg(COLOR_ROUTE)
-    };
-    let line_h = if disabled { "┄" } else { "─" };
-    let line_v = if disabled { "┆" } else { "│" };
-
-    let gain_label = if disabled {
-        "OFF".to_string()
-    } else if route.mute {
-        "X".to_string()
-    } else if route.gain_db == 0.0 {
-        "──────".to_string()
-    } else {
-        format!("{:+.1}dB", route.gain_db)
-    };
+    let inactive = disabled || route.mute;
+    let route_style = route_style(inactive);
+    let line_h = if inactive { "┄" } else { "─" };
+    let line_v = if inactive { "┆" } else { "│" };
+    let gain_text = route_status(route, disabled);
 
     // Draw horizontal segments + mid connection.
     // We draw a simplified smoothstep: right from source, then vertical, then right to target.
@@ -891,32 +987,24 @@ fn draw_edge(
     //
     // Cross-row layout: src_ch on source segment, dst_ch on target segment,
     // gain on the lower row alongside whichever channel label shares it.
+    // Keep long channel lists inside the route corridor.
     let src_channels = channel_label(&route.from_channels);
     let dst_channels = channel_label(&route.to_channels);
-    let muted = route.mute || disabled;
-    let src_ch_style = if muted {
-        Style::default().fg(COLOR_IN).add_modifier(Modifier::DIM)
+    let gap = x2.saturating_sub(x1);
+    let (src_space, dst_space) = if y1 == y2 {
+        let available = gap.saturating_sub(gain_text.width() as u16 + 5);
+        let src_w = src_channels.width() as u16;
+        let dst_w = dst_channels.width() as u16;
+        let src = src_w.min((available / 2).max(available.saturating_sub(dst_w)));
+        (src, available - src)
     } else {
-        Style::default().fg(COLOR_IN).add_modifier(Modifier::BOLD)
+        (mid_x.saturating_sub(x1 + 1), x2.saturating_sub(mid_x + 3))
     };
-    let dst_ch_style = if muted {
-        Style::default().fg(COLOR_OUT).add_modifier(Modifier::DIM)
-    } else {
-        Style::default().fg(COLOR_OUT).add_modifier(Modifier::BOLD)
-    };
-    let gain_style = if dim_route || route.gain_db == 0.0 {
-        route_style // blend: dim when muted, or 0dB dashes flow into line
-    } else {
-        Style::default().fg(COLOR_GAIN)
-    };
-    // Leading space breaks the line visually before a numeric value.
-    // Omit it for dashes / OFF / X — they use route_style and should flow
-    // into the line without a gap.
-    let gain_text = if disabled || route.mute || route.gain_db == 0.0 {
-        gain_label.clone()
-    } else {
-        format!(" {}", gain_label)
-    };
+    let src_channels = truncate_display(&src_channels, src_space as usize);
+    let dst_channels = truncate_display(&dst_channels, dst_space as usize);
+    let src_ch_style = Style::default().fg(COLOR_IN).bold();
+    let dst_ch_style = Style::default().fg(COLOR_OUT).bold();
+    let gain_style = Style::default().fg(Color::Reset).bold();
     let gain_w = gain_text.width() as u16;
     let src_w = src_channels.width() as u16;
     let dst_w = dst_channels.width() as u16;
@@ -1032,7 +1120,7 @@ fn channel_badge_labels(
         return (format!("▲{ch_in}"), format!("▼{ch_out}"));
     }
 
-    // total=0: omit entirely. used=0 but total>0: show dimmed. used>0: show colored.
+    // Omit a direction only when both capacity and usage are zero.
     let up_str = if total_in > 0 {
         format!("▲{ch_in}/{total_in}")
     } else if ch_in > 0 {
@@ -1071,15 +1159,9 @@ fn draw_device_node(
     let missing_output = resolved.unavailable_outputs.contains(&node.alias);
     let unavailable = missing_input || missing_output;
 
-    let title_style = if unavailable {
-        Style::default()
-            .fg(Color::White)
-            .add_modifier(Modifier::DIM)
-    } else {
-        Style::default()
-            .fg(Color::White)
-            .add_modifier(Modifier::BOLD)
-    };
+    // ANSI white is faint on light backgrounds. Respect the terminal's
+    // chosen foreground for both online and unavailable device names.
+    let title_style = Style::default().fg(Color::Reset).bold();
 
     // Content is drawn FIRST and border LAST so the border is never overwritten.
     let h = h.max(5);
@@ -1088,29 +1170,27 @@ fn draw_device_node(
     let inner_x = x + 1;
     let inner_w = w.saturating_sub(2);
 
-    // Line 1: icon + alias.
-    let max_name = (inner_w as usize).saturating_sub(2);
-    let name_display = truncate_display(&node.alias, max_name);
-    let title = truncate_display(&format!("⊙ {}", name_display), inner_w as usize);
-    f.buffer_mut()
-        .set_string(inner_x, y + 1, title, title_style);
-
-    // Right-aligned indicators on the title line (drawn last to overwrite title text).
-    // 🧱 (limiter active) at second-from-right slot, ⚡ (clip) at rightmost slot.
-    if dev.limiter {
-        let style = if unavailable {
-            Style::default().fg(COLOR_GAIN).add_modifier(Modifier::DIM)
-        } else {
-            Style::default().fg(COLOR_GAIN)
-        };
-        f.buffer_mut()
-            .set_string(x + w.saturating_sub(5), y + 1, "🧱", style);
-    }
     let snapshot = meter_bank
         .get(&node.alias, 0)
         .filter(|_| !unavailable)
         .map(|meter| meter.snapshot());
-    if snapshot.as_ref().is_some_and(|snap| snap.clipped) {
+    let clipped = snapshot.as_ref().is_some_and(|snap| snap.clipped);
+    let reserved = if dev.limiter {
+        5
+    } else if clipped {
+        3
+    } else {
+        1
+    };
+    let name_display = truncate_display(&node.alias, inner_w.saturating_sub(reserved + 1) as usize);
+    f.buffer_mut()
+        .set_string(inner_x + 1, y + 1, name_display, title_style);
+
+    if dev.limiter {
+        f.buffer_mut()
+            .set_string(x + w - 5, y + 1, "🧱", Style::default().fg(COLOR_GAIN));
+    }
+    if clipped {
         f.buffer_mut().set_string(
             x + w.saturating_sub(3),
             y + 1,
@@ -1119,42 +1199,49 @@ fn draw_device_node(
         );
     }
 
-    // Inner lines: spectrum bars or missing-device message.
-    let spectrum_rows = h.saturating_sub(3).max(1);
-    if unavailable {
-        let missing_label = "(device missing)";
-        let label_w = missing_label.len() as u16;
-        let label_x = inner_x + (inner_w.saturating_sub(label_w)) / 2;
-        let label_y = y + 2 + spectrum_rows / 2;
-        f.buffer_mut().set_string(
-            label_x,
-            label_y,
-            truncate_display(missing_label, inner_w as usize),
-            Style::default()
-                .fg(Color::White)
-                .add_modifier(Modifier::DIM | Modifier::ITALIC),
-        );
+    let spectrum_rows = h - 3;
+    let active = active_channel_counts(plan, resolved, &node.alias);
+    let idle = active == (0, 0);
+    if unavailable || idle {
+        let label = if unavailable {
+            "Device missing"
+        } else {
+            "No active routes"
+        };
+        let label = truncate_display(label, inner_w as usize);
+        let label_x = inner_x + (inner_w - label.width() as u16) / 2;
+        let style = if unavailable {
+            title_style.reversed()
+        } else {
+            Style::default().fg(Color::Reset)
+        };
+        f.buffer_mut()
+            .set_string(label_x, y + 2 + spectrum_rows / 2, label, style);
     } else if let Some(snap) = snapshot {
         draw_spectrum(f, inner_x, y + 2, inner_w, spectrum_rows, &snap.bands);
     }
 
-    // ── Border (drawn LAST so it's always intact) ─────────────────────
-    let border_style = if unavailable {
-        Style::default()
-            .fg(COLOR_BORDER)
-            .add_modifier(Modifier::DIM)
+    let (horizontal, vertical, border_style) = if unavailable {
+        ("┄", "┆", Style::default().fg(Color::Reset))
     } else {
-        Style::default().fg(COLOR_BORDER)
+        ("─", "│", Style::default().fg(COLOR_BORDER).bold())
     };
-    let top_bottom = "─".repeat(inner_w as usize);
-    f.buffer_mut()
-        .set_string(x, y, format!("╭{}╮", top_bottom), border_style);
-    f.buffer_mut()
-        .set_string(x, y + h - 1, format!("╰{}╯", top_bottom), border_style);
-    for ry in 1..h.saturating_sub(1) {
-        f.buffer_mut().set_string(x, y + ry, "│", border_style);
-        f.buffer_mut()
-            .set_string(x + w - 1, y + ry, "│", border_style);
+    let top_bottom = horizontal.repeat(inner_w as usize);
+    let buf = f.buffer_mut();
+    buf.set_string(x, y, format!("╭{top_bottom}╮"), border_style);
+    buf.set_string(x, y + h - 1, format!("╰{top_bottom}╯"), border_style);
+    for ry in 1..h - 1 {
+        buf.set_string(x, y + ry, vertical, border_style);
+        buf.set_string(x + w - 1, y + ry, vertical, border_style);
+    }
+    if node.alias != dev.device {
+        let device = truncate_display(&dev.device, (inner_w - 4) as usize);
+        buf.set_string(
+            x + 2,
+            y + h - 1,
+            format!(" {device} "),
+            Style::default().fg(Color::Reset).not_bold(),
+        );
     }
 
     // ── Channel info overlaid on top border ───────────────────────────
@@ -1165,30 +1252,32 @@ fn draw_device_node(
         let total_in = phys.map(|d| d.max_input_channels as usize).unwrap_or(0);
         let total_out = phys.map(|d| d.max_output_channels as usize).unwrap_or(0);
 
-        let (ch_in, ch_out) = if unavailable {
-            // Missing devices have no trustworthy hardware totals and their routes
-            // are disabled, so keep the configured routing intent visible instead.
+        let (ch_in, ch_out) = if unavailable || idle {
+            // When all routes are disabled, retain the configured channel counts
+            // on both endpoints without suggesting that channels are active.
             configured_channel_counts(plan, &node.alias)
         } else {
             // Count unique channels actually routed to/from this device across
             // all active (non-disabled) routes — not the max channel index.
-            active_channel_counts(plan, resolved, &node.alias)
+            active
         };
 
         let (up_str, down_str) =
-            channel_badge_labels(unavailable, ch_in, ch_out, total_in, total_out);
+            channel_badge_labels(unavailable || idle, ch_in, ch_out, total_in, total_out);
 
-        let up_style = if unavailable || ch_in == 0 {
-            Style::default().fg(COLOR_IN).add_modifier(Modifier::DIM)
-        } else {
-            Style::default().fg(COLOR_IN).add_modifier(Modifier::BOLD)
-        };
-        let down_style = if unavailable || ch_out == 0 {
-            Style::default().fg(COLOR_OUT).add_modifier(Modifier::DIM)
-        } else {
-            Style::default().fg(COLOR_OUT).add_modifier(Modifier::BOLD)
-        };
+        let up_style = Style::default().fg(COLOR_IN).bold();
+        let down_style = Style::default().fg(COLOR_OUT).bold();
 
+        let badges = format!("{up_str} {down_str}");
+        if badges.width() > (inner_w - 2) as usize {
+            buf.set_string(
+                x + 2,
+                y,
+                truncate_display(&badges, (inner_w - 2) as usize),
+                title_style,
+            );
+            return;
+        }
         let mut pos = x + 2;
         if !up_str.is_empty() {
             f.buffer_mut().set_string(pos, y, &up_str, up_style);
@@ -1488,6 +1577,9 @@ fn draw_help_popup(f: &mut ratatui::Frame<'_>, area: Rect) {
 
 fn truncate_display(s: &str, max_width: usize) -> String {
     use unicode_width::UnicodeWidthChar;
+    if max_width == 0 {
+        return String::new();
+    }
     const ELLIPSIS: &str = "…"; // 1 display column
     let full_width: usize = s
         .chars()
@@ -1526,6 +1618,96 @@ mod tests {
     use super::*;
     use crate::config::Config;
     use crate::validate::validate_config;
+
+    fn render_return_path(width: u16, height: u16, missing: bool) -> ratatui::buffer::Buffer {
+        let config: Config = toml::from_str(include_str!("../examples/kraken-koe.toml")).unwrap();
+        let plan = validate_config(config).unwrap();
+        let mut resolved = crate::devices::ResolvedAudioDevices {
+            devices: Default::default(),
+            connect_warnings: Vec::new(),
+            disabled_route_indices: Default::default(),
+            unavailable_inputs: Default::default(),
+            unavailable_outputs: Default::default(),
+        };
+        if missing {
+            resolved
+                .unavailable_inputs
+                .insert("Razer Kraken X USB".to_string());
+            resolved
+                .unavailable_outputs
+                .insert("Razer Kraken X USB".to_string());
+            resolved.disabled_route_indices.extend([0, 1]);
+        }
+        let meters = crate::meter::MeterBank::empty();
+        let mut terminal =
+            Terminal::new(ratatui::backend::TestBackend::new(width, height)).unwrap();
+        terminal
+            .draw(|frame| {
+                draw_routing_graph(frame, frame.area(), &plan, &resolved, &meters, false, true);
+            })
+            .unwrap();
+        terminal.backend().buffer().clone()
+    }
+
+    fn graph_text(buffer: &ratatui::buffer::Buffer) -> String {
+        buffer
+            .content
+            .chunks(buffer.area.width as usize)
+            .map(|row| row.iter().map(|c| c.symbol()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn missing_and_idle_nodes_use_terminal_foreground_and_distinct_labels() {
+        let buf = render_return_path(80, 16, true);
+        let text = graph_text(&buf);
+        assert!(
+            text.contains("Device missing") && text.contains("No active routes"),
+            "{text}"
+        );
+        assert_eq!(text.matches("OFF").count(), 2, "{text}");
+        assert!(text.contains('◀') && text.contains('▶'), "{text}");
+        assert!(text.contains("▲1 ▼2") && text.contains("▲1 ▼1"), "{text}");
+        for alias in ["Razer Kraken X USB", "Koe"] {
+            let (x, y) = text
+                .lines()
+                .enumerate()
+                .find_map(|(y, line)| {
+                    line.split_once(alias)
+                        .map(|(prefix, _)| (prefix.width() as u16, y as u16))
+                })
+                .unwrap();
+            let cell = &buf[(x, y)];
+            assert_eq!(cell.fg, Color::Reset);
+            assert!(cell.modifier.contains(Modifier::BOLD));
+        }
+        assert!(
+            buf.content
+                .iter()
+                .all(|c| !c.modifier.contains(Modifier::DIM))
+        );
+    }
+
+    #[test]
+    fn stacked_routes_have_separate_gains_and_channel_labels() {
+        let text = graph_text(&render_return_path(110, 26, false));
+        for label in ["-12.0dB", "0dB", "1,1", "1,2", "◀", "▶"] {
+            assert!(text.contains(label), "{label} missing in {text}");
+        }
+        assert!(!text.contains("OFF"));
+    }
+
+    #[test]
+    fn narrow_and_short_panels_keep_routing_inside_the_border() {
+        for (width, height) in [(32, 14), (80, 10), (44, 14), (80, 16)] {
+            let text = graph_text(&render_return_path(width, height, true));
+            assert_eq!(text.matches("OFF").count(), 2, "{text}");
+            for row in text.lines().skip(1).take(height as usize - 2) {
+                assert!(row.starts_with('│') && row.ends_with('│'), "{row}");
+            }
+        }
+    }
 
     #[test]
     fn missing_channel_badges_show_configured_counts_without_totals() {

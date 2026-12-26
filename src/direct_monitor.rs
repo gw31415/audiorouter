@@ -155,7 +155,11 @@ pub struct Monitor {
 }
 
 impl Monitor {
-    pub fn open(plan: &ValidatedConfig, devices: &ResolvedAudioDevices) -> Vec<Self> {
+    pub fn reconcile(
+        previous: &mut Vec<Self>,
+        plan: &ValidatedConfig,
+        devices: &ResolvedAudioDevices,
+    ) {
         let mut monitors = Vec::new();
         for dev in devices.devices.values() {
             let (Some(input), Some(output), Some(rx), Some(tx)) = (
@@ -187,6 +191,10 @@ impl Monitor {
             let Some(id) = device_id(uid.id()) else {
                 continue;
             };
+            if let Some(index) = previous.iter().position(|monitor| monitor.id == id) {
+                monitors.push(previous.swap_remove(index));
+                continue;
+            }
             // SAFETY: a global address on a live device. Unsupported devices
             // are never written to, even if the selector happens to collide.
             if !unsafe { AudioObjectHasProperty(id, NonNull::from(&MONITOR)) }
@@ -214,7 +222,7 @@ impl Monitor {
                 });
             }
         }
-        monitors
+        *previous = monitors;
     }
 
     pub fn poll(&mut self) -> bool {

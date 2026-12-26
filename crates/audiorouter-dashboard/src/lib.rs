@@ -298,12 +298,39 @@ impl DashboardHandle {
 async fn get_config(
     State(state): State<DashboardState>,
 ) -> Result<Json<ConfigLoadResponse>, ApiError> {
-    let (config, raw) = read_dashboard_config(state.config_path())?;
+    // A first run should be editable without touching disk. Never substitute
+    // defaults for malformed TOML, broken symlinks or permission failures.
+    let exists = match std::fs::symlink_metadata(state.config_path()) {
+        Ok(_) => true,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => return Err(e.into()),
+    };
+    let (config, raw) = if exists {
+        read_dashboard_config(state.config_path())?
+    } else {
+        Default::default()
+    };
     Ok(Json(ConfigLoadResponse {
+        supports_virtual_devices: cfg!(target_os = "macos"),
+        exists,
         config,
         raw,
         path: state.config_path().display().to_string(),
     }))
+}
+
+fn write_config(path: &Path, raw: &str, create_only: bool) -> std::io::Result<()> {
+    use std::io::Write;
+
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    if create_only {
+        // Another editor may have created the file since the dashboard opened.
+        std::fs::File::create_new(path)?.write_all(raw.as_bytes())
+    } else {
+        std::fs::write(path, raw)
+    }
 }
 
 async fn put_config(
@@ -321,7 +348,7 @@ async fn put_config(
 
     let raw = stringify_dashboard_config(&req.config)?;
     state.remember_dashboard_written_config(raw.clone());
-    if let Err(error) = std::fs::write(state.config_path(), &raw) {
+    if let Err(error) = write_config(state.config_path(), &raw, req.create_only) {
         state.forget_dashboard_written_config_if_matches(&raw);
         return Err(error.into());
     }
@@ -420,6 +447,38 @@ mod tests {
             std::time::SystemTime::now()
         );
         std::env::temp_dir().join(unique).join("config.toml")
+    }
+
+    #[tokio::test]
+    async fn first_run_creates_config_only_on_save_and_refuses_to_overwrite() {
+        let path = unique_config_path("first-run");
+        let state = DashboardState::new(&path);
+        let Json(draft) = get_config(State(state.clone())).await.unwrap();
+        assert!(!draft.exists);
+        assert!(!path.parent().unwrap().exists());
+        let mut config = draft.config;
+        config.engine.sample_rate = 44100;
+        let request = || {
+            Json(ConfigSaveRequest {
+                config: config.clone(),
+                create_only: true,
+            })
+        };
+        assert!(
+            put_config(State(state.clone()), request())
+                .await
+                .unwrap()
+                .0
+                .ok
+        );
+        let Json(saved) = get_config(State(state.clone())).await.unwrap();
+        assert!(saved.exists);
+        assert_eq!(saved.config.engine.sample_rate, 44100);
+        std::fs::write(&path, "invalid = [").unwrap();
+        assert!(get_config(State(state.clone())).await.is_err());
+        assert!(put_config(State(state), request()).await.is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "invalid = [");
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 
     #[test]

@@ -19,12 +19,26 @@
 - Optional per-output peak limiter
 - Terminal UI with live meters and a route graph
 - Local web dashboard for config editing, validation, device listing, and live events
-- Config file watching with live reload
+- Live route updates that preserve unchanged streams and queued audio
+- Optional macOS virtual loopback devices managed from TOML or the dashboard
 - Audio device polling for connection/default/channel-count changes
 - Shell completion generation for Bash, Fish, Zsh, and other `clap_complete` shells
 - XDG config path with platform-native fallback
 
 ## Installation
+
+On Apple Silicon with macOS 15 or later, install the CLI, virtual audio
+driver and Bash, Zsh and Fish completions together with Homebrew.
+
+```sh
+brew install --cask gw31415/tap/audiorouter
+```
+
+Installation and removal restart Core Audio and briefly interrupt audio.
+Run `audiorouter dashboard` to add a virtual device. To upgrade, run
+`brew upgrade --cask gw31415/tap/audiorouter`.
+
+For a CLI-only installation, use Cargo.
 
 ```sh
 cargo binstall audiorouter
@@ -241,6 +255,14 @@ audiorouter completions fish | source
 audiorouter completions bash --output ~/.bash_completion.d/audiorouter
 ```
 
+## Reading the routing graph
+
+The terminal uses your foreground color for device names. A dashed border
+marks missing hardware. **No active routes** means the device is present but
+none of its routes can run. For stacked devices, follow the right side down
+and the left side up. Each arrow points to the destination. Press `H` to toggle
+missing devices and `h` to toggle unused devices.
+
 ## Web Dashboard
 
 Launch the built-in dashboard:
@@ -249,7 +271,11 @@ Launch the built-in dashboard:
 audiorouter dashboard
 ```
 
-By default it binds to `127.0.0.1:7822` and opens the default browser. Useful options:
+The dashboard opens at `127.0.0.1:7822` in the default browser. If there is no
+configuration yet, choose the input and output devices, review the channel
+mapping and save to create the file. See the [dashboard guide](docs/src/guide/dashboard.md).
+
+Useful options:
 
 ```sh
 # Do not open a browser
@@ -334,16 +360,78 @@ AudioRouter picks the smallest common period starting at 15 for each group
 of devices linked by active routes. A device with an unknown range starts
 at 64. If ranges do not overlap, each stream stays within its own limits.
 
-Connecting or disconnecting a device recalculates the periods. Unused devices
+New streams negotiate periods while compatible running streams keep theirs. Unused devices
 do not raise latency. `check` shows the planned sizes and the running TUI shows
 the sizes reported by the streams when available. If audio crackles, set
 `buffer_size` to 32, 64 or 128 to request that size explicitly. On macOS,
 changing the device buffer size can affect other apps using it.
 
+For routes between AudioRouter virtual devices at up to 32 frames, the
+engine queues one extra block at startup to tolerate a late callback.
+At 15 frames and 48 kHz this adds 0.3125 ms.
+
 On macOS, compatible [monitor paths](docs/src/reference/direct-monitor.md)
 activate automatically. `Inline` renders the monitor locally with a signed
 provider while a call can keep using the virtual mic. `Direct` indicates
 an early block returned by the device. The usual routes work in all modes.
+
+#### `[[virtual_devices]]` on macOS
+
+The Homebrew Cask includes the HAL driver. For a separate installation, run `scripts/install-driver.sh`
+from the source checkout or the extracted macOS release archive. Installation
+requires administrator access and briefly interrupts system audio. Building
+from source requires Xcode command-line tools. The binary alone does not
+install the driver.
+
+```toml
+[[virtual_devices]]
+name = "Stream"
+channels = 2
+```
+
+Start `audiorouter run`. Choose **Stream** as one app's output and another
+app's input. A single device already loops back its own audio without a
+route. To send a physical microphone to Stream, use `to = "Stream"` in a
+route. Avoid routing the device back into itself.
+
+AudioRouter.driver 0.1.9 automatically selects a timing offset for each
+device when I/O starts. With equal buffer sizes it can return the next
+complete block. With different sizes it uses the shorter period, the
+relative timing of the two streams and the amount of audio already written.
+It reserves a small margin for scheduling jitter. A faster writer can
+provide additional frames depending on block alignment. For a faster
+reader, the offset stays below one read period because the initial write
+alignment can change. All readers share the same offset.
+
+The driver holds the offset steady to avoid skipping or repeating samples
+as the buffer fills and drains. If a write misses its deadline, the driver
+can reduce or disable the offset for the rest of the session. This can
+repeat samples. A stalled writer can still cause silence.
+
+Core Audio timestamps stay unchanged, so a recording may be shifted
+relative to other devices. For timestamp-aligned recording, set
+`low_latency = false` in that device's
+`[[virtual_devices]]` entry. The setting takes effect the next time I/O
+starts after the last client stops. Other devices keep their timing.
+
+- Each device has 1–16 input and output channels at the engine rate, 44100 or
+  48000 Hz. The driver supports 32 configured devices across all files.
+- Choose a unique name of up to 127 UTF-8 bytes. The canonical configuration
+  path and device name determine the persistent Core Audio UID. Renaming a
+  device creates a new identity. Remove devices before moving a configuration.
+- Add or remove entries in the running configuration and save. The driver
+  updates the system list without a restart. The engine reuses compatible
+  open streams, their periods and queued audio, including a shared source
+  or destination. Changes to the engine rate or buffer setting can reopen
+  streams. Stop clients before changing a device's channel count or rate.
+- Devices remain available when the router exits. Routes need a running
+  engine. To remove a device, delete its routes and declaration together,
+  then apply the file with `run`. If an app still has active I/O, the device
+  retires when the last client stops. Removing a route stops its feed.
+- `audiorouter check` never publishes devices. A newly declared device can
+  appear offline until the running engine applies the configuration.
+
+See [a two-device example](examples/virtual-devices.toml).
 
 #### `[[devices]]`
 
@@ -485,6 +573,60 @@ For pure Rust iterations where a previously built dashboard `dist` can be reused
 ```sh
 SKIP_DASHBOARD_BUILD=1 cargo test --workspace
 ```
+
+### macOS loopback tests
+
+Run `driver/test.sh` to build the universal plug-in and test its HAL interface
+in isolation. The tests cover split blocks, ring wraps, parallel readers,
+timestamp jumps and changes to the published device list.
+
+Run `scripts/bench-loopback.sh` to compare the installed BlackHole 2ch and
+AudioRouter drivers. To compare a local build before installing it, run
+
+```sh
+scripts/bench-loopback.sh /Library/Audio/Plug-Ins/HAL/BlackHole2ch.driver driver/build/AudioRouter.driver
+```
+
+For equal periods both drivers execute on the same thread, alternating
+order each batch.
+The benchmark verifies stereo Float32 samples at 48 kHz and reports elapsed
+nanoseconds per WriteMix and ReadInput pair. Each time is a batch mean.
+The paired median ratio divides the second driver's time by the first's
+within each batch. Values below 1 favor the second driver. Hardware,
+scheduling and routing queues are outside this measurement.
+
+The mixed-period section replays the same simulated schedule through both
+drivers at 51 starting phases. Each read follows enough writes to leave
+at least the shorter period in reserve. It verifies every stereo sample and
+reports the selected offset range and median processing time per frame.
+
+After installing the driver and running `cargo build --release`, run
+`AR_TEST_FRAMES=15 scripts/test-live-loopback.py 8`. It uses temporary
+virtual devices, checks a continuous stereo signal during repeated fan-out
+changes and removes its devices on exit. The default period request is 128.
+Use `AR_TEST_FRAMES=512 AR_TEST_VERBOSE=1 scripts/test-live-loopback.py 6`
+to check 512-frame operation. The probe rejects requests outside the HAL
+buffer range. Verbose logs show the actual negotiated stream sizes.
+
+To compare actual loopback delay in frames, run
+`scripts/bench-live-loopback.py --frames 512 128 64 15`. This requires
+an idle BlackHole 2ch at 48 kHz. It sends a stereo test signal through both
+virtual devices, temporarily sets their buffer sizes and checks restoration.
+Use `--reverse` to start BlackHole first or `--no-low-latency` to check
+timestamp-aligned operation. The measured delay is the distance between
+sending and receiving each sample in a duplex callback. Applications may
+add their own buffering.
+
+For independent processes, run
+`scripts/bench-live-loopback.py --mixed 15:512 512:15 128:512 512:128`.
+Each pair gives the writer and reader periods in frames. The test verifies
+the actual callback sizes, checks stereo frame IDs and reports elapsed
+microseconds from writer callback entry to reader callback entry for each
+sample. It includes the first read after the writer starts. The sample
+offset relative to the input timestamp appears separately as `advance_frames`.
+The two devices may start at different phases. Repeat with `--reverse`
+to check how timing varies. `available_frames` reflects the writer callback
+and can overestimate the audio already published by the driver.
 
 ## Dashboard Demo
 

@@ -14,6 +14,7 @@ mod meter;
 mod mixer;
 mod tui;
 mod ui;
+mod virtual_devices;
 
 use std::io::IsTerminal;
 use std::process::ExitCode;
@@ -215,6 +216,7 @@ fn run_check(cli: &Cli) -> Result<(), AppError> {
         AppError::config(format!("config validation failed:\n{}", errors.join("\n")))
     })?;
 
+    virtual_devices::check(&path, &plan)?;
     // Print config warnings.
     for w in &plan.warnings {
         ui::warning(w);
@@ -292,6 +294,7 @@ async fn run_run(cli: &Cli, interactive: bool) -> Result<(), AppError> {
         }
     }
 
+    let publication = virtual_devices::begin(&path, &plan)?;
     let resolved = devices::resolve_devices(&plan)?;
 
     if !interactive {
@@ -306,6 +309,7 @@ async fn run_run(cli: &Cli, interactive: bool) -> Result<(), AppError> {
 
     // Build the audio engine and spawn the engine actor thread.
     let engine = audio::AudioEngine::new(plan, resolved, &path)?;
+    publication.commit();
     let (handle, engine_thread) = engine_actor::spawn_engine_actor(engine);
 
     let result = if interactive {
@@ -380,10 +384,8 @@ async fn run_dashboard(cli: &Cli, host: bool, port: u16, no_open: bool) -> Resul
     let url = format!("http://{local_addr}");
     ui::success(format!("audiorouter-dashboard listening on {url}"));
 
-    if !no_open {
-        if let Err(e) = open::that(&url) {
-            tracing::warn!("failed to open browser: {e}");
-        }
+    if !no_open && let Err(e) = open::that(&url) {
+        tracing::warn!("failed to open browser: {e}");
     }
 
     audiorouter_dashboard::serve(listener, state)

@@ -84,60 +84,37 @@ export function configToFlow(config: AudiorouterConfig): FlowState {
     new Set<string>(),
   );
 
-  // `computeLayout()` intentionally lays out only route-participating devices
-  // (matching the TUI graph). The dashboard, however, must preserve configured
-  // but disconnected devices so the Disconnected toggle can reveal them.
-  // Append such devices to layer 0 after the active nodes.
-  const activeLayout =
-    layout.length > 0
-      ? layout
-      : deviceNames
-          .filter((name) => config.routes.some((r) => r.from === name || r.to === name))
-          .map((name, i) => ({
-            alias: name,
-            layer: 0,
-            row: i,
-          }));
-
-  const laidOut = new Set(activeLayout.map((n) => n.alias));
-  const layer0Rows = activeLayout.filter((n) => n.layer === 0).map((n) => n.row);
-  const disconnectedStartRow = layer0Rows.length > 0 ? Math.max(...layer0Rows) + 1 : 0;
-  const disconnectedLayout = deviceNames
-    .filter((name) => !laidOut.has(name))
-    .map((name, i) => ({
-      alias: name,
-      layer: 0,
-      row: disconnectedStartRow + i,
-    }));
-
-  const effectiveLayout = [...activeLayout, ...disconnectedLayout];
-
-  // Build node positions
+  // Use the layout for positions only. Preserve the original order and
+  // duplicate entries so an invalid name is editable, never silently lost.
+  const positions = new Map(layout.map((p) => [p.alias, p]));
+  let nextRow = Math.max(-1, ...layout.filter((p) => p.layer === 0).map((p) => p.row)) + 1;
+  const explicit = new Set(config.devices.map(effectiveName));
+  const devices = [
+    ...config.devices,
+    ...deviceNames
+      .filter((name) => !explicit.has(name))
+      .map((device) => ({ name: "", device, limiter: false })),
+  ];
   const nodes: Node[] = [];
-  const nodeIndex = new Map<string, number>();
-
-  for (const placed of effectiveLayout) {
-    // Find device by effective name
-    const dev = config.devices.find((d) => effectiveName(d) === placed.alias);
-    const role = inferRole(
-      placed.alias,
-      config.routes.map((r) => ({ from: r.from, to: r.to })),
-    );
-    const channels = computeChannelInfo(placed.alias, config);
+  const seen = new Set<string>();
+  for (const dev of devices) {
+    const alias = effectiveName(dev);
+    const duplicate = seen.has(alias);
+    seen.add(alias);
+    const placed = (!duplicate && positions.get(alias)) || { layer: 0, row: nextRow++ };
+    const role = inferRole(alias, config.routes);
+    const channels = computeChannelInfo(alias, config);
 
     const data: DeviceNodeData = {
-      name: dev?.name ?? "", // raw alias (may be empty)
-      device: dev?.device ?? placed.alias,
-      limiter: dev?.limiter ?? false,
+      ...dev,
       role,
       channels,
       missingInput: false,
       missingOutput: false,
     };
 
-    nodeIndex.set(placed.alias, nodes.length);
     nodes.push({
-      id: `device-${placed.alias}`,
+      id: duplicate ? `duplicate-${nodes.length}` : `device-${alias}`,
       type: "device",
       position: {
         x: placed.layer * (NODE_W + COL_GAP),
@@ -234,23 +211,19 @@ function edgeStrokeStyle(mute: boolean, disabled: boolean): object {
 /**
  * Convert React Flow state back to audiorouter config.
  *
- * Node IDs use effective names. When converting back, `name` stays as-is
+ * Node IDs are stable during edits. When converting back, `name` stays as-is
  * from the raw DeviceNodeData (may be empty string).
  */
 export function flowToConfig(
   flow: FlowState,
-  engine: AudiorouterConfig["engine"],
+  { engine, virtual_devices }: AudiorouterConfig,
 ): AudiorouterConfig {
   const devices: AudiorouterConfig["devices"] = [];
   const routes: AudiorouterConfig["routes"] = [];
 
-  // Devices — deduplicate by effective name, preserve config order
-  const seenEffectiveNames = new Set<string>();
+  // Keep duplicates so validation can report alias collisions during edits.
   for (const node of flow.nodes) {
     const data = node.data as DeviceNodeData;
-    const effName = data.name || data.device;
-    if (seenEffectiveNames.has(effName)) continue;
-    seenEffectiveNames.add(effName);
     devices.push({
       name: data.name, // raw — may be empty
       device: data.device,
@@ -272,14 +245,19 @@ export function flowToConfig(
     });
   }
 
-  return { engine, devices, routes };
+  return { engine, virtual_devices, devices, routes };
 }
 
 /**
  * Create a new route edge when the user drags a connection between nodes.
  * Route aliases use effective names (name || device).
  */
-export function createRouteEdge(sourceNode: Node, targetNode: Node, existingCount: number): Edge {
+export function createRouteEdge(
+  sourceNode: Node,
+  targetNode: Node,
+  existingCount: number,
+  mapping?: Pick<RouteEdgeData, "from_channels" | "to_channels">,
+): Edge {
   const sourceData = sourceNode.data as DeviceNodeData;
   const targetData = targetNode.data as DeviceNodeData;
 
@@ -289,8 +267,8 @@ export function createRouteEdge(sourceNode: Node, targetNode: Node, existingCoun
   const data: RouteEdgeData = {
     from: fromAlias,
     to: toAlias,
-    from_channels: [1],
-    to_channels: [1],
+    from_channels: mapping?.from_channels ?? [1],
+    to_channels: mapping?.to_channels ?? [1],
     gain_db: 0,
     mute: false,
     disabled: false,
@@ -359,14 +337,34 @@ export function recomputeNodeData(nodes: Node[], config: AudiorouterConfig): Nod
   return nodes.map((node) => {
     const data = node.data as DeviceNodeData;
     const alias = data.name || data.device;
-    const role = inferRole(
-      alias,
-      config.routes.map((r) => ({ from: r.from, to: r.to })),
-    );
+    const role = inferRole(alias, config.routes);
     const channels = computeChannelInfo(alias, config);
     return {
       ...node,
       data: { ...data, role, channels },
     };
   });
+}
+
+let nextDeviceId = 0;
+
+export function newDeviceNode(device: string, nodes: Node[]): Node<DeviceNodeData> {
+  // Use IDs independent of editable names, also on non-HTTPS LAN hosts.
+  return {
+    id: "new-" + nextDeviceId++,
+    type: "device",
+    position: {
+      x: 0,
+      y: nodes.length ? Math.max(...nodes.map((n) => n.position.y)) + NODE_H + ROW_GAP : 0,
+    },
+    data: {
+      name: "",
+      device,
+      limiter: false,
+      role: "input",
+      channels: { chIn: 0, chOut: 0, totalIn: 0, totalOut: 0 },
+      missingInput: false,
+      missingOutput: false,
+    },
+  };
 }

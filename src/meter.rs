@@ -251,6 +251,12 @@ pub struct StreamMeters {
 }
 
 impl StreamMeters {
+    pub fn silent(bank: &MeterBank, channels: usize) -> Self {
+        Self {
+            channels,
+            ..Self::new(bank, "", 0, 0)
+        }
+    }
     pub fn new(bank: &MeterBank, alias: &str, channels: usize, preferred: usize) -> Self {
         let routed = (0..channels)
             .filter_map(|i| Some((i, bank.get(alias, i + 1)?.claim(false)?)))
@@ -399,7 +405,56 @@ impl MeterBank {
         }
     }
 
-    // A callback from an old generation only signals its own bank.
+    // Error callbacks may outlive a plan. Share counters with retained
+    // streams while each stream separately records its own invalidation.
+    pub fn inherit(&mut self, previous: &Self) {
+        self.enabled = previous.enabled.clone();
+        self.counters = previous.counters.clone();
+        self.direct
+            .store(previous.direct.load(Ordering::Relaxed), Ordering::Relaxed);
+        self.inline
+            .store(previous.inline.load(Ordering::Relaxed), Ordering::Relaxed);
+    }
+
+    // Error callbacks only need counters. Avoid keeping entire generations
+    // of disconnected channel histories alive with long-lived streams.
+    pub fn signals(&self) -> Self {
+        Self {
+            enabled: self.enabled.clone(),
+            counters: self.counters.clone(),
+            direct: Default::default(),
+            inline: Default::default(),
+            meters: Vec::new(),
+        }
+    }
+
+    // Keep writer claims and history intact when both stream directions
+    // and the complete set of routed channels remain compatible.
+    pub fn preserve_alias(&mut self, previous: &Self, alias: &str) -> bool {
+        let matches = |(key, _): &&(String, Arc<ChannelMeter>)| {
+            key.rsplit_once(':').is_some_and(|(name, _)| name == alias)
+        };
+        if !self
+            .meters
+            .iter()
+            .filter(matches)
+            .map(|(k, _)| k)
+            .eq(previous.meters.iter().filter(matches).map(|(k, _)| k))
+        {
+            return false;
+        }
+        for (key, meter) in &mut self.meters {
+            if key.rsplit_once(':').is_some_and(|(name, _)| name == alias) {
+                let index = previous
+                    .meters
+                    .binary_search_by(|(k, _)| k.cmp(key))
+                    .unwrap();
+                *meter = previous.meters[index].1.clone();
+            }
+        }
+        true
+    }
+
     pub fn invalidate_streams(&self) {
         self.counters.invalidated.store(true, Ordering::Relaxed);
     }

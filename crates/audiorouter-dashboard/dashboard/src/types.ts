@@ -46,9 +46,16 @@ export interface RouteConfig {
   mute: boolean;
 }
 
+export interface VirtualDeviceConfig {
+  low_latency?: boolean;
+  name: string;
+  channels: number;
+}
+
 /** Top-level config structure. */
 export interface AudiorouterConfig {
   engine: EngineConfig;
+  virtual_devices: VirtualDeviceConfig[];
   devices: DeviceConfig[];
   routes: RouteConfig[];
 }
@@ -96,6 +103,7 @@ export const DEFAULT_ROUTE: Omit<RouteConfig, "from" | "to" | "from_channels" | 
 export function createEmptyConfig(): AudiorouterConfig {
   return {
     engine: { ...DEFAULT_ENGINE },
+    virtual_devices: [],
     devices: [],
     routes: [],
   };

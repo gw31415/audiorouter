@@ -15,7 +15,7 @@ export default defineConfig({
     tailwindcss(),
     // Dev: spawns audiorouter-dashboard-api (Rust) + configures /api proxy.
     // Build: no-op.
-    apiServer(),
+    ...(process.env.VITEST ? [] : [apiServer()]),
     // Build-time SSG: renders <App /> to static HTML via the required
     // `prerender` export entry, then cleans up prerender artifacts.
     // In dev, this is a no-op.

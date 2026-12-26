@@ -14,13 +14,33 @@ pub struct Config {
     #[serde(default)]
     pub engine: EngineConfig,
     #[serde(default)]
+    pub virtual_devices: Vec<VirtualDeviceConfig>,
+    #[serde(default)]
     pub devices: Vec<DeviceConfig>,
     #[serde(default)]
     pub routes: Vec<RouteConfig>,
 }
 
+/// A duplex macOS loopback device managed by audiorouter.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct VirtualDeviceConfig {
+    pub name: String,
+    pub channels: u16,
+    /// Automatic low-latency mode. Disable for recording synchronization.
+    #[serde(default = "default_low_latency", skip_serializing_if = "is_true")]
+    pub low_latency: bool,
+}
+
+fn default_low_latency() -> bool {
+    true
+}
+
+fn is_true(value: &bool) -> bool {
+    *value
+}
+
 /// `[engine]` — sample rate and buffer size.
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
 pub struct EngineConfig {
     #[serde(default = "default_sample_rate")]
     pub sample_rate: u32,

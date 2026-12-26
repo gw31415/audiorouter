@@ -17,26 +17,34 @@ export function EngineBar({ engine, onChange, readOnly = false }: Props) {
         disabled={readOnly}
         onChange={(e) => onChange({ ...engine, sample_rate: Number(e.target.value) })}
         className="h-7 rounded-md border border-[var(--color-input)] bg-[var(--color-background)] px-2 text-xs text-[var(--color-foreground)] outline-none transition focus:border-[var(--color-ring)] disabled:opacity-50 disabled:cursor-not-allowed"
-        title="Sample Rate"
+        aria-label="サンプルレート"
+        title="サンプルレート"
       >
+        {!SAMPLE_RATES.includes(engine.sample_rate) && (
+          <option value={engine.sample_rate}>{engine.sample_rate} Hz</option>
+        )}
         {SAMPLE_RATES.map((r) => (
           <option key={r} value={r}>
             {(r / 1000).toFixed(r % 1000 === 0 ? 0 : 1)}kHz
           </option>
         ))}
       </select>
-      <input
-        type="number"
-        value={engine.buffer_size}
-        min={1}
-        max={8192}
-        step={1}
-        disabled={readOnly}
-        onChange={(e) => onChange({ ...engine, buffer_size: Number(e.target.value) })}
-        className="h-7 w-16 rounded-md border border-[var(--color-input)] bg-[var(--color-background)] px-2 text-xs text-[var(--color-foreground)] outline-none transition focus:border-[var(--color-ring)] disabled:opacity-50 disabled:cursor-not-allowed"
-        title="Buffer size in frames (15 selects the lowest common size automatically)"
-      />
-      <span className="text-[10px] text-[var(--color-muted-foreground)]">buf</span>
+      <label className="flex items-center gap-2 text-xs text-muted-foreground">
+        バッファ
+        <input
+          type="number"
+          value={engine.buffer_size}
+          min={1}
+          max={8192}
+          step={1}
+          disabled={readOnly}
+          onChange={(e) => onChange({ ...engine, buffer_size: Number(e.target.value) })}
+          className="h-7 w-16 rounded-md border border-[var(--color-input)] bg-[var(--color-background)] px-2 text-xs text-[var(--color-foreground)] outline-none transition focus:border-[var(--color-ring)] disabled:opacity-50 disabled:cursor-not-allowed"
+          aria-label="バッファサイズ"
+          title="15 を指定すると、各機器に共通する最小サイズを自動選択します"
+        />
+        <span className="whitespace-nowrap">{engine.buffer_size === 15 ? "自動" : "frames"}</span>
+      </label>
     </div>
   );
 }

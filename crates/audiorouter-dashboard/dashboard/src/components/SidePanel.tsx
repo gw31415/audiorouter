@@ -1,7 +1,8 @@
 import type { Edge, Node } from "@xyflow/react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { AudioDevice } from "../lib/api";
-import type { AudiorouterConfig, DeviceConfig, RouteConfig } from "../types";
+import { channelPresets } from "../lib/routing";
+import type { DeviceConfig, RouteConfig, VirtualDeviceConfig } from "../types";
 import type { DeviceNodeData, RouteEdgeData } from "./flow-types";
 
 export type Selection =
@@ -13,12 +14,13 @@ interface Props {
   selection: Selection;
   nodes: Node[];
   edges: Edge[];
-  config: AudiorouterConfig;
+  onSelect: (selection: Selection) => void;
   onUpdateDevice: (id: string, patch: Partial<DeviceConfig>) => void;
   onUpdateRoute: (id: string, patch: Partial<RouteConfig>) => void;
   onDeleteDevice: (id: string) => void;
   onDeleteRoute: (id: string) => void;
-  onAddDevice: () => void;
+  onAddDevice: (device: string) => void;
+  virtualDevices: VirtualDeviceConfig[];
   /** Known CoreAudio devices for autocomplete suggestions. */
   availableDevices: AudioDevice[];
   /** When true (canvas locked), all editing controls are disabled. */
@@ -35,29 +37,105 @@ export function SidePanel({
   onUpdateRoute,
   onDeleteDevice,
   onDeleteRoute,
+  onSelect,
   onAddDevice,
+  virtualDevices,
   availableDevices,
   readOnly = false,
   loading = false,
 }: Props) {
   if (selection.kind === "none") {
+    const used = new Set(
+      nodes.flatMap((n) => {
+        const d = n.data as DeviceNodeData;
+        return [d.device, d.name];
+      }),
+    );
+    const unused = availableDevices.filter((d) => !used.has(d.name));
     return (
-      <div className="flex h-full flex-col p-4">
-        <h2 className="mb-4 text-sm font-semibold text-[var(--color-foreground)]">Inspector</h2>
+      <div className="overview p-4">
         {readOnly && <ReadOnlyBanner />}
-        <div className="flex flex-1 flex-col items-center justify-center text-center">
-          <p className="mb-6 text-xs text-[var(--color-muted-foreground)]">
-            ノードまたはエッジを選択して編集
-          </p>
-          <button
-            type="button"
-            onClick={onAddDevice}
-            disabled={readOnly || loading}
-            className="rounded-md border border-[var(--color-border)] bg-[var(--color-secondary)] px-4 py-2 text-sm font-medium text-[var(--color-secondary-foreground)] transition hover:bg-[var(--color-muted)] disabled:opacity-40 disabled:cursor-not-allowed"
-          >
-            + デバイス追加
-          </button>
-        </div>
+        {edges.length > 0 && (
+          <section>
+            <h2>
+              ルート <span>{edges.length}</span>
+            </h2>
+            {edges.map((e) => {
+              const d = e.data as RouteEdgeData;
+              return (
+                <button key={e.id} onClick={() => onSelect({ kind: "edge", id: e.id })}>
+                  <span className="min-w-0 flex-1">
+                    <span className="block truncate">
+                      {d.from} → {d.to}
+                    </span>
+                    <span className="mt-1 block truncate font-mono text-xs text-muted-foreground">
+                      ch {d.from_channels.join(",")} → {d.to_channels.join(",")}
+                    </span>
+                  </span>
+                  <span
+                    className={
+                      d.disabled || d.mute
+                        ? "text-xs text-muted-foreground"
+                        : "font-mono text-xs text-ar-gain"
+                    }
+                  >
+                    {d.disabled ? "無効" : d.mute ? "ミュート" : d.gain_db + " dB"}
+                  </span>
+                </button>
+              );
+            })}
+          </section>
+        )}
+        {nodes.length > 0 && (
+          <section>
+            <h2>
+              設定中のデバイス <span>{nodes.length}</span>
+            </h2>
+            {nodes.map((node) => {
+              const d = node.data as DeviceNodeData;
+              return (
+                <button key={node.id} onClick={() => onSelect({ kind: "device", id: node.id })}>
+                  <span className="min-w-0 flex-1 truncate">
+                    {d.name || d.device || "名前未設定"}
+                  </span>
+                  {d.missingInput || d.missingOutput ? (
+                    <span className="text-xs text-ar-gain">未検出</span>
+                  ) : (
+                    <Channels input={d.channels.chIn} output={d.channels.chOut} />
+                  )}
+                </button>
+              );
+            })}
+          </section>
+        )}
+        <section>
+          <h2>
+            利用可能なデバイス <span>{unused.length}</span>
+          </h2>
+          {unused.map((d) => (
+            <button
+              key={d.name}
+              disabled={readOnly || loading}
+              onClick={() => onAddDevice(d.name)}
+              title={d.name + " を選んでデバイス追加を開く"}
+            >
+              <span className="min-w-0 flex-1 truncate">
+                {d.name}
+                {(d.isDefaultInput || d.isDefaultOutput) && (
+                  <span className="mt-1 block text-xs text-muted-foreground">
+                    {d.isDefaultInput && "既定の入力"} {d.isDefaultOutput && "既定の出力"}
+                  </span>
+                )}
+              </span>
+              <Channels input={d.maxInputChannels} output={d.maxOutputChannels} />
+            </button>
+          ))}
+          {!unused.length && (
+            <p className="text-xs text-muted-foreground">
+              {loading ? "読込中…" : "追加できる機器はありません"}
+            </p>
+          )}
+        </section>
       </div>
     );
   }
@@ -67,6 +145,10 @@ export function SidePanel({
     if (!node) return null;
     const data = node.data as DeviceNodeData;
 
+    const duplicate = nodes.some((n) => {
+      const other = n.data as DeviceNodeData;
+      return n.id !== node.id && (other.name || other.device) === (data.name || data.device);
+    });
     const usedDeviceNames = new Set(
       nodes
         .filter((n) => n.id !== selection.id)
@@ -75,7 +157,7 @@ export function SidePanel({
     );
 
     return (
-      <div className="flex h-full flex-col p-4">
+      <div className="flex flex-col p-4">
         <h2 className="mb-4 text-sm font-semibold text-[var(--color-foreground)]">デバイス設定</h2>
         {readOnly && <ReadOnlyBanner />}
 
@@ -93,11 +175,16 @@ export function SidePanel({
               onChange={(e) => onUpdateDevice(selection.id, { name: e.target.value })}
               className="w-full rounded-md border border-[var(--color-input)] bg-[var(--color-background)] px-3 py-2 text-sm text-[var(--color-foreground)] outline-none transition focus:border-[var(--color-ring)] focus:ring-1 focus:ring-[var(--color-ring)] disabled:opacity-50 disabled:cursor-not-allowed"
             />
+            {duplicate && (
+              <span role="alert" className="mt-1 block text-xs text-destructive">
+                同じ名前が使われています。別のエイリアス名を入力してください。
+              </span>
+            )}
           </label>
 
           <label className="block">
             <span className="mb-1.5 block text-xs font-medium text-[var(--color-muted-foreground)]">
-              CoreAudio デバイス名
+              オーディオデバイス名
             </span>
             <DeviceNameCombobox
               value={data.device}
@@ -107,11 +194,13 @@ export function SidePanel({
               usedDeviceNames={usedDeviceNames}
               onChange={(device) => onUpdateDevice(selection.id, { device })}
             />
+            {!data.device && (
+              <span className="mt-1 block text-xs text-ar-gain">
+                機器を選ぶか、デバイス名を入力してください。
+              </span>
+            )}
             {(data.missingInput || data.missingOutput) && (
-              <span
-                className="mt-1 block text-xs italic"
-                style={{ color: "var(--color-ar-disabled)" }}
-              >
+              <span className="mt-1 block text-xs text-ar-gain">
                 {"⚠ デバイスが見つかりません"}
               </span>
             )}
@@ -140,6 +229,7 @@ export function SidePanel({
               リミッター（出力時）
             </span>
             <TogglePill
+              label="リミッター"
               on={data.limiter}
               onLabel="有効"
               offLabel="無効"
@@ -157,7 +247,9 @@ export function SidePanel({
             onClick={() => onDeleteDevice(selection.id)}
             className="w-full rounded-md border border-[var(--color-destructive)] py-2 text-sm text-[var(--color-destructive)] transition hover:bg-[color-mix(in_oklch,var(--color-destructive)_10%,transparent)] disabled:opacity-40 disabled:cursor-not-allowed"
           >
-            デバイスを削除
+            {virtualDevices.some((d) => d.name === data.device)
+              ? "グラフから外す"
+              : "デバイスを削除"}
           </button>
         </div>
       </div>
@@ -170,14 +262,8 @@ export function SidePanel({
   const data = edge.data as RouteEdgeData;
 
   // Resolve source/dest nodes to determine max channels and missing state
-  const fromNode = nodes.find((n) => {
-    const d = n.data as DeviceNodeData;
-    return (d.name || d.device) === data.from;
-  });
-  const toNode = nodes.find((n) => {
-    const d = n.data as DeviceNodeData;
-    return (d.name || d.device) === data.to;
-  });
+  const fromNode = nodes.find((n) => n.id === edge.source);
+  const toNode = nodes.find((n) => n.id === edge.target);
   const fromNodeData = fromNode?.data as DeviceNodeData | undefined;
   const toNodeData = toNode?.data as DeviceNodeData | undefined;
   // 0 means unknown (missing device or not yet resolved)
@@ -222,8 +308,8 @@ export function SidePanel({
   };
 
   return (
-    <div className="flex h-full flex-col p-4">
-      <div className="mb-4 flex items-center gap-2">
+    <div className="flex flex-col p-4">
+      <div className="mb-4 grid gap-1 break-words">
         <h2 className="text-sm font-semibold text-[var(--color-foreground)]">ルート設定</h2>
         <span className="text-xs text-[var(--color-muted-foreground)]">
           {data.from} → {data.to}
@@ -232,15 +318,33 @@ export function SidePanel({
       {readOnly && <ReadOnlyBanner />}
 
       <div className="space-y-4">
+        <div className="flex flex-wrap gap-1">
+          {channelPresets(fromMaxCh, toMaxCh).map(({ label, from_channels, to_channels }) => (
+            <button
+              key={label}
+              type="button"
+              className="rounded-md border border-border px-2 py-1.5 text-xs hover:bg-muted aria-pressed:border-ar-route aria-pressed:text-ar-route disabled:opacity-50"
+              disabled={readOnly}
+              aria-pressed={
+                data.from_channels.join() === from_channels.join() &&
+                data.to_channels.join() === to_channels.join()
+              }
+              title={from_channels.join(",") + " → " + to_channels.join(",")}
+              onClick={() => onUpdateRoute(selection.id, { from_channels, to_channels })}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
         {/* Channel pair editor */}
         <div>
           <div className="mb-1.5 grid grid-cols-[1fr_1fr_1fr] gap-1.5">
             <span className="text-xs font-medium" style={{ color: "var(--color-ar-in)" }}>
-              from ch{fromMaxCh > 0 ? ` (1–${fromMaxCh})` : ""}
+              入力 ch{fromMaxCh > 0 ? ` (1–${fromMaxCh})` : ""}
             </span>
             <span />
             <span className="text-xs font-medium" style={{ color: "var(--color-ar-out)" }}>
-              to ch{toMaxCh > 0 ? ` (1–${toMaxCh})` : ""}
+              出力 ch{toMaxCh > 0 ? ` (1–${toMaxCh})` : ""}
             </span>
           </div>
           <div className="space-y-1">
@@ -248,6 +352,7 @@ export function SidePanel({
               <div key={i} className="flex items-center gap-1.5">
                 <div className="grid flex-1 grid-cols-[1fr_1fr_1fr] items-center gap-1.5">
                   <ChannelInput
+                    label={`入力チャンネル ${i + 1}`}
                     value={pair.from}
                     min={1}
                     max={fromMaxCh > 0 ? fromMaxCh : undefined}
@@ -289,6 +394,7 @@ export function SidePanel({
                     </svg>
                   </div>
                   <ChannelInput
+                    label={`出力チャンネル ${i + 1}`}
                     value={pair.to}
                     min={1}
                     max={toMaxCh > 0 ? toMaxCh : undefined}
@@ -299,6 +405,7 @@ export function SidePanel({
                 </div>
                 <button
                   type="button"
+                  aria-label={`${i + 1} 行目を削除`}
                   onClick={() => removePair(i)}
                   disabled={pairs.length <= 1 || readOnly}
                   className="flex h-5 w-5 shrink-0 items-center justify-center rounded text-sm text-[var(--color-foreground)]/60 transition hover:text-[var(--color-destructive)] disabled:opacity-20 disabled:cursor-not-allowed"
@@ -332,9 +439,10 @@ export function SidePanel({
           </span>
           <div className="flex items-center gap-3">
             <input
+              aria-label="ゲイン"
               type="range"
               min={-60}
-              max={12}
+              max={20}
               step={0.5}
               value={data.gain_db}
               disabled={readOnly}
@@ -347,6 +455,7 @@ export function SidePanel({
               style={{ accentColor: "var(--color-ar-gain)" }}
             />
             <input
+              aria-label="ゲイン (dB)"
               type="number"
               value={data.gain_db}
               step={0.5}
@@ -367,6 +476,7 @@ export function SidePanel({
             ミュート
           </span>
           <TogglePill
+            label="ミュート"
             on={data.mute}
             onLabel="ミュート中"
             offLabel="オフ"
@@ -388,6 +498,16 @@ export function SidePanel({
         </button>
       </div>
     </div>
+  );
+}
+
+function Channels({ input, output }: { input: number; output: number }) {
+  return (
+    <span className="flex gap-2 text-xs tabular-nums">
+      {input > 0 && <span className="text-ar-in">入力 {input}</span>}
+      {output > 0 && <span className="text-ar-out">出力 {output}</span>}
+      {!input && !output && <span className="text-muted-foreground">未使用</span>}
+    </span>
   );
 }
 
@@ -459,7 +579,8 @@ function DeviceNameCombobox({
           } else if (e.key === "Enter" && showMenu) {
             e.preventDefault();
             selectSuggestion(suggestions[activeIndex]?.name ?? suggestions[0].name);
-          } else if (e.key === "Escape") {
+          } else if (e.key === "Escape" && showMenu) {
+            e.preventDefault();
             setOpen(false);
           }
         }}
@@ -512,6 +633,7 @@ function deviceKindLabel(dev: AudioDevice): string {
 }
 
 function TogglePill({
+  label,
   on,
   onLabel,
   offLabel,
@@ -519,6 +641,7 @@ function TogglePill({
   disabled,
   onChange,
 }: {
+  label: string;
   on: boolean;
   onLabel: string;
   offLabel: string;
@@ -529,6 +652,7 @@ function TogglePill({
   return (
     <button
       type="button"
+      aria-label={label}
       role="switch"
       aria-checked={on}
       disabled={disabled}
@@ -566,8 +690,7 @@ function ReadOnlyBanner() {
         background: "color-mix(in oklch, var(--color-ar-disabled) 10%, transparent)",
       }}
     >
-      <span>🔒</span>
-      <span>ロック中 — 編集するにはToggle Interactiveをオフにしてください</span>
+      <span>ロック中です。左下の鍵ボタンで解除できます。</span>
     </div>
   );
 }
@@ -578,6 +701,7 @@ function ReadOnlyBanner() {
  * "snaps back on backspace" problem with purely controlled number inputs.
  */
 function ChannelInput({
+  label,
   value,
   min,
   max,
@@ -585,6 +709,7 @@ function ChannelInput({
   onChange,
   className,
 }: {
+  label: string;
   value: number;
   min: number;
   max?: number;
@@ -615,9 +740,16 @@ function ChannelInput({
       type="number"
       min={min}
       max={max}
+      aria-label={label}
       value={local}
       disabled={disabled}
-      onChange={(e) => setLocal(e.target.value)}
+      onChange={(e) => {
+        setLocal(e.target.value);
+        if (e.target.validity.valid && e.target.value) {
+          externalRef.current = e.target.valueAsNumber;
+          onChange(e.target.valueAsNumber);
+        }
+      }}
       onBlur={(e) => commit(e.target.value)}
       onKeyDown={(e) => {
         if (e.key === "Enter") (e.target as HTMLInputElement).blur();

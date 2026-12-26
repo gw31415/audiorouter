@@ -39,6 +39,11 @@ and recovery, playback uses that return while the local processor warms
 up. Disconnects, stale control state and missing providers do not route
 unprocessed input to the monitor.
 
+AudioRouter's own loopbacks use an internal pass-through processor with
+zero warm-up frames. It applies the incoming mix and limiter locally and
+uses the same exclusive-writer checks and fallback as external providers.
+No library is loaded for this path.
+
 ## AudioMonitor ABI 1
 
 A top-level app in `/Applications` can bundle a standalone

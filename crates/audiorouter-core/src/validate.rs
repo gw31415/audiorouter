@@ -23,7 +23,7 @@ pub struct ResolvedDeviceRole {
 }
 
 /// A route that has passed pure validation.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct ValidatedRoute {
     pub from: String,
     pub to: String,
@@ -65,10 +65,45 @@ pub fn validate_config(mut config: Config) -> Result<ValidatedConfig, Vec<String
         errors.push("engine.buffer_size must be positive".to_string());
     }
 
+    let mut virtual_channels = HashMap::new();
+    if config.virtual_devices.len() > 32 {
+        errors.push("virtual_devices supports at most 32 devices".into());
+    }
+    if !config.virtual_devices.is_empty() && !config.engine.sample_rate_in_recommended_range() {
+        errors.push("virtual_devices requires engine.sample_rate of 44100 or 48000".into());
+    }
+    for (i, device) in config.virtual_devices.iter().enumerate() {
+        let name = device.name.as_str();
+        if name.is_empty()
+            || name.len() > 127
+            || name.trim() != name
+            || name.contains(char::is_control)
+        {
+            errors.push(format!("virtual_devices[{i}].name must be 1–127 UTF-8 bytes without surrounding whitespace or control characters"));
+        }
+        if !(1..=16).contains(&device.channels) {
+            errors.push(format!(
+                "virtual_devices[{i}].channels must be between 1 and 16"
+            ));
+        }
+        if virtual_channels
+            .insert(name, usize::from(device.channels))
+            .is_some()
+        {
+            errors.push(format!("duplicate virtual device name {name:?}"));
+        }
+    }
+
     add_implicit_route_devices(&mut config.devices, &config.routes);
 
     let mut name_map: HashMap<&str, &DeviceConfig> = HashMap::new();
     for dev in &config.devices {
+        if dev.name != dev.device && virtual_channels.contains_key(dev.name.as_str()) {
+            errors.push(format!(
+                "device alias {:?} shadows a virtual device",
+                dev.name
+            ));
+        }
         if dev.name.is_empty() {
             errors.push("device name must be non-empty".to_string());
         }
@@ -91,6 +126,30 @@ pub fn validate_config(mut config: Config) -> Result<ValidatedConfig, Vec<String
     // --- routes ---
     for (i, route) in config.routes.iter().enumerate() {
         validate_route(i, route, &name_map, &mut errors);
+        for (field, alias, channels) in [
+            ("from", &route.from, &route.from_channels),
+            ("to", &route.to, &route.to_channels),
+        ] {
+            if let Some(device) = name_map.get(alias.as_str())
+                && let Some(&limit) = virtual_channels.get(device.device.as_str())
+                && channels.iter().any(|&ch| ch > limit)
+            {
+                errors.push(format!("route[{i}].{field}_channels exceeds the {limit} channels of virtual device {:?}", device.device));
+            }
+        }
+        if route.from != route.to
+            && let (Some(from), Some(to)) = (
+                name_map.get(route.from.as_str()),
+                name_map.get(route.to.as_str()),
+            )
+            && from.device == to.device
+            && virtual_channels.contains_key(from.device.as_str())
+        {
+            errors.push(format!(
+                "route[{i}] connects virtual device {:?} to itself through aliases",
+                from.device
+            ));
+        }
     }
 
     // Return early if there are structural errors.
@@ -278,6 +337,76 @@ impl EngineConfigExt for crate::config::EngineConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn virtual_device_limits() {
+        use crate::config::VirtualDeviceConfig;
+        assert!(toml::from_str::<Config>("[[virtual_devices]]\nname='bus'").is_err());
+        let mut config: Config = toml::from_str("").unwrap();
+        config.virtual_devices = (0..32)
+            .map(|i| VirtualDeviceConfig {
+                name: format!("Bus {i}"),
+                low_latency: true,
+                channels: 1,
+            })
+            .collect();
+        config.engine.sample_rate = 44100;
+        validate_config(config.clone()).unwrap();
+        config.virtual_devices.push(VirtualDeviceConfig {
+            name: "extra".into(),
+            low_latency: true,
+            channels: 2,
+        });
+        assert!(validate_config(config.clone()).is_err());
+        config.virtual_devices.pop();
+        for name in ["", " bus", "bus ", "b\nus", "Bus 1", &"あ".repeat(43)] {
+            config.virtual_devices[0].name = name.into();
+            assert!(validate_config(config.clone()).is_err());
+        }
+        config.virtual_devices[0].name = "a".repeat(127);
+        validate_config(config.clone()).unwrap();
+        for channels in [0, 17] {
+            config.virtual_devices[0].channels = channels;
+            assert!(validate_config(config.clone()).is_err());
+        }
+        config.virtual_devices[0].channels = 16;
+        config.engine.sample_rate = 96000;
+        assert!(validate_config(config).is_err());
+    }
+
+    #[test]
+    fn virtual_channels_follow_aliases() {
+        let mut config: Config = toml::from_str(
+            r#"
+[[virtual_devices]]
+name = "Bus"
+channels = 2
+[[devices]]
+name = "alias"
+device = "Bus"
+[[routes]]
+from = "alias"
+to = "speaker"
+from_channels = [2]
+to_channels = [3]
+"#,
+        )
+        .unwrap();
+        validate_config(config.clone()).unwrap();
+        config.routes[0].from_channels = vec![3];
+        assert!(validate_config(config.clone()).is_err());
+        config.routes[0].from_channels = vec![1];
+        config.routes[0].to = "Bus".into();
+        config.routes[0].from = "mic".into();
+        assert!(validate_config(config.clone()).is_err());
+        config.routes[0].to_channels = vec![1];
+        validate_config(config.clone()).unwrap();
+        config.routes[0].from = "alias".into();
+        assert!(validate_config(config.clone()).is_err());
+        config.devices[0].name = "Bus".into();
+        config.devices[0].device = "Mic".into();
+        assert!(validate_config(config).is_err());
+    }
 
     fn make_config() -> Config {
         toml::from_str(

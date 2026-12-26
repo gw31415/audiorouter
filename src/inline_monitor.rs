@@ -190,6 +190,9 @@ impl Parameters {
 }
 
 pub(super) struct Control {
+    source: String,
+    returns: Vec<usize>,
+    cost: usize,
     id: u32,
     alias: String,
     selector: u32,
@@ -205,7 +208,11 @@ impl Control {
         // Retry a torn inventory once before handing over to the HAL feed.
         let exclusive = exclusive_writer(self.id).or_else(|| exclusive_writer(self.id));
         let data = if exclusive == Some(true) {
-            data_property(self.id, self.selector, MAX_PARAMS).unwrap_or_default()
+            if self.selector == 0 {
+                vec![1]
+            } else {
+                data_property(self.id, self.selector, MAX_PARAMS).unwrap_or_default()
+            }
         } else {
             Vec::new()
         };
@@ -376,6 +383,13 @@ pub(super) struct Alternate {
 }
 
 impl Alternate {
+    pub(super) fn restore(&mut self, route: &mut ConsumerEntry) {
+        if self.inline {
+            std::mem::swap(route, &mut self.other);
+            self.inline = false;
+        }
+    }
+
     pub(super) fn select(&mut self, route: &mut ConsumerEntry, frames: usize) {
         // A standby device that stops producing must not replay cached audio.
         if self.inline && self.other.consumer.occupied_len() == self.standby_len {
@@ -451,11 +465,180 @@ pub(super) struct Plan {
     pub(super) controls: Vec<Control>,
 }
 
+fn unique_alias(devices: &ResolvedAudioDevices, alias: &str, uid: &cpal::DeviceId) -> bool {
+    !devices.devices.values().any(|d| {
+        d.alias != alias
+            && [&d.input, &d.output]
+                .into_iter()
+                .flatten()
+                .any(|d| d.id().ok().as_ref() == Some(uid))
+    })
+}
+
+/// Control and tap order are identical within each source. Alternate order
+/// follows the output's enabled routes. Preserve all three as a unit.
+#[derive(Default)]
+pub(super) struct Retained {
+    tap_counts: HashMap<String, usize>,
+    aliases: std::collections::HashSet<String>,
+    taps: HashMap<String, Vec<usize>>,
+    returns: HashMap<usize, usize>,
+    previous_returns: std::collections::HashSet<usize>,
+}
+
+impl Retained {
+    pub(super) fn prepare(
+        engine: &AudioEngine,
+        plan: &ValidatedConfig,
+        devices: &ResolvedAudioDevices,
+        previous: &HashMap<usize, usize>,
+        budget: &mut usize,
+    ) -> Result<Self, AppError> {
+        let mut keep = Self::default();
+
+        let next: HashMap<_, _> = previous.iter().map(|(&new, &old)| (old, new)).collect();
+        for control in &engine.inline {
+            let alias = &control.alias;
+            let pos = keep.tap_counts.entry(control.source.clone()).or_insert(0);
+            let index = *pos;
+            *pos += 1;
+            keep.previous_returns.extend(&control.returns);
+            let same_mix = |r: &crate::validate::ValidatedRoute| &r.to == alias;
+            let old_inputs = engine
+                .plan
+                .routes
+                .iter()
+                .enumerate()
+                .filter(|(i, r)| engine.resolved.route_enabled(*i) && same_mix(r))
+                .map(|(i, _)| Some(i));
+            let new_inputs = plan
+                .routes
+                .iter()
+                .enumerate()
+                .filter(|(i, r)| devices.route_enabled(*i) && same_mix(r))
+                .map(|(i, _)| previous.get(&i).copied());
+            let physical_outputs = plan
+                .routes
+                .iter()
+                .enumerate()
+                .filter(|(i, r)| {
+                    devices.route_enabled(*i)
+                        && &r.from == alias
+                        && devices.devices[&r.to].output.as_ref().is_some_and(physical)
+                })
+                .count();
+            if !old_inputs.eq(new_inputs)
+                || control.returns.len() != physical_outputs
+                || !control.returns.iter().all(|i| next.contains_key(i))
+                || plan.device_by_name(alias).map(|d| d.limiter)
+                    != engine.plan.device_by_name(alias).map(|d| d.limiter)
+            {
+                continue;
+            }
+            let Some(uid) = devices
+                .devices
+                .get(alias)
+                .and_then(|d| d.input.as_ref())
+                .and_then(|d| d.id().ok())
+            else {
+                continue;
+            };
+            if device_id(uid.id()) != Some(control.id) || !unique_alias(devices, alias, &uid) {
+                continue;
+            }
+            *budget = budget
+                .checked_sub(control.cost)
+                .ok_or_else(|| AppError::config("insufficient memory for inline routes"))?;
+            keep.aliases.insert(alias.clone());
+            keep.taps
+                .entry(control.source.clone())
+                .or_default()
+                .push(index);
+            for &i in &control.returns {
+                keep.returns.insert(next[&i], i);
+            }
+        }
+        Ok(keep)
+    }
+
+    pub(super) fn taps(&self, alias: &str, added: Vec<Tap>) -> Rewire<Tap> {
+        let indices = self.taps.get(alias).map_or(&[][..], Vec::as_slice);
+        // Only selected indices and their relative order are needed; use the
+        // actual previous tap count for swap_remove when some taps disappear.
+        Rewire::new(
+            self.tap_counts.get(alias).copied().unwrap_or(0),
+            indices
+                .iter()
+                .copied()
+                .map(Err)
+                .chain(added.into_iter().map(Ok)),
+        )
+    }
+
+    pub(super) fn alternates(
+        &self,
+        old: &[usize],
+        new: &[usize],
+        added: &mut HashMap<usize, Alternate>,
+    ) -> (bool, impl FnMut(&mut OutputState) + Send + use<>) {
+        let previous: Vec<_> = old
+            .iter()
+            .filter(|i| self.previous_returns.contains(i))
+            .collect();
+        let mut indices = Vec::new();
+        let mut retained = vec![false; previous.len()];
+        let mut edit = Rewire::new(
+            previous.len(),
+            new.iter().enumerate().filter_map(|(index, i)| {
+                let entry = if let Some(old) = self.returns.get(i) {
+                    let pos = previous.iter().position(|&r| r == old).unwrap();
+                    retained[pos] = true;
+                    Err(pos)
+                } else {
+                    Ok(added.remove(i)?)
+                };
+                indices.push(index);
+                Some(entry)
+            }),
+        );
+        (edit.unchanged, move |state: &mut OutputState| {
+            for (alt, &keep) in state.alternates.iter_mut().zip(&retained) {
+                if !keep {
+                    alt.restore(&mut state.consumers[alt.index]);
+                }
+            }
+            edit.apply(&mut state.alternates);
+            for (alt, &index) in state.alternates.iter_mut().zip(&indices) {
+                alt.index = index;
+            }
+        })
+    }
+
+    pub(super) fn commit(self, controls: &mut Vec<Control>, added: Vec<Control>) {
+        let next: HashMap<_, _> = self
+            .returns
+            .into_iter()
+            .map(|(new, old)| (old, new))
+            .collect();
+        controls.retain_mut(|c| {
+            if !self.aliases.contains(&c.alias) {
+                return false;
+            }
+            for i in &mut c.returns {
+                *i = next[i];
+            }
+            true
+        });
+        controls.extend(added);
+    }
+}
+
 impl Plan {
     pub(super) fn discover(
         plan: &ValidatedConfig,
         devices: &ResolvedAudioDevices,
         budget: &mut usize,
+        keep: &Retained,
     ) -> Self {
         let mut result = Self::default();
         for dev in devices.devices.values() {
@@ -468,6 +651,9 @@ impl Plan {
                 continue;
             };
             let alias = &dev.alias;
+            if keep.aliases.contains(alias) {
+                continue;
+            }
             let enabled = || {
                 plan.routes
                     .iter()
@@ -501,13 +687,7 @@ impl Plan {
             if uid != dest || !dev_in.input.as_ref().is_some_and(physical) {
                 continue;
             }
-            if devices.devices.values().any(|d| {
-                &d.alias != alias
-                    && [&d.input, &d.output]
-                        .into_iter()
-                        .flatten()
-                        .any(|d| d.id().ok().as_ref() == Some(&uid))
-            }) {
+            if !unique_alias(devices, alias, &uid) {
                 continue;
             }
             let outgoing: Vec<_> = enabled()
@@ -540,11 +720,12 @@ impl Plan {
                 continue;
             };
             let selector = processor.selector();
-            if !advertises(id, selector) {
+            if selector != 0 && !advertises(id, selector) {
                 continue;
             }
             let gate = Arc::new(Gate::new(frames, src.config.sample_rate()));
             let mut outputs = Vec::new();
+            let mut returns = Vec::new();
             for (i, r) in outgoing {
                 let sink = devices.devices[&r.to].output_config.as_ref().unwrap();
                 let period = src
@@ -565,6 +746,7 @@ impl Plan {
                     producer,
                     input_frames: input_frames.clone(),
                 });
+                returns.push(i);
                 result.returns.insert(
                     i,
                     Alternate {
@@ -574,6 +756,8 @@ impl Plan {
                             channels,
                             input_frames,
                             surplus_blocks: 0,
+                            digital_loopback: false,
+                            priming: false,
                         },
                         gate: gate.clone(),
                         inline: false,
@@ -585,9 +769,13 @@ impl Plan {
             if outputs.is_empty() {
                 continue;
             }
+            let cost = *budget - left;
             *budget = left;
             let (tx, rx) = HeapRb::<Parameters>::new(4).split();
             let mut control = Control {
+                source: source.clone(),
+                returns,
+                cost,
                 id,
                 alias: alias.clone(),
                 selector,
@@ -652,6 +840,8 @@ mod tests {
                 input_frames,
                 channels: 1,
                 surplus_blocks: 0,
+                digital_loopback: false,
+                priming: false,
             },
         )
     }
@@ -661,6 +851,9 @@ mod tests {
         let (a, b) = stream(1024);
         (
             Control {
+                source: String::new(),
+                returns: Vec::new(),
+                cost: 0,
                 id: 0,
                 alias: "test".into(),
                 selector: 0,
@@ -772,6 +965,47 @@ mod tests {
         assert!(dst.consumer.is_empty());
         tap.push(&[0.25; 4], 2, &meters);
         assert_eq!(dst.consumer.try_pop(), Some(0.25));
+    }
+
+    #[test]
+    fn live_reindex_keeps_selected_inline_and_restores_its_standby_on_removal() {
+        let (mut dry, normal) = stream(64);
+        let (mut wet, selected) = stream(64);
+        let (_, other) = stream(64);
+        dry.producer.push_slice(&[0.25, 0.5]);
+        wet.producer.push_slice(&[1., 2.]);
+        let mut output = OutputState {
+            alternates: vec![Alternate {
+                index: 0,
+                other: normal,
+                gate: Arc::new(Gate::new(15, 48000)),
+                inline: true,
+                standby_len: 2,
+                idle_frames: 0,
+            }],
+            consumers: vec![selected],
+            routes: vec![],
+            channels: 1,
+            meters: meter(),
+            limiter: false,
+            buffer_frames: 15,
+        };
+        let mut retained = Retained::default();
+        retained.previous_returns.insert(3);
+        retained.returns.insert(6, 3);
+        let (_, mut edit) = retained.alternates(&[3], &[5, 6], &mut HashMap::new());
+        edit(&mut output);
+        Rewire::new(1, [Ok(other), Err(0)]).apply(&mut output.consumers);
+        assert!(output.alternates[0].inline);
+        assert_eq!(output.alternates[0].index, 1);
+        assert_eq!(output.consumers[1].consumer.try_pop(), Some(1.));
+        let mut removed = Retained::default();
+        removed.previous_returns.insert(6);
+        let (_, mut detach) = removed.alternates(&[5, 6], &[6], &mut HashMap::new());
+        detach(&mut output);
+        Rewire::new(2, [Err(1)]).apply(&mut output.consumers);
+        assert!(output.alternates.is_empty());
+        assert_eq!(output.consumers[0].consumer.try_pop(), Some(0.25));
     }
 
     #[test]

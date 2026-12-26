@@ -2,6 +2,7 @@ import {
   ReactFlowProvider,
   type OnConnect,
   useReactFlow,
+  useStore,
   useNodesInitialized,
 } from "@xyflow/react";
 import {
@@ -59,26 +60,19 @@ function FlowCanvasInner({
   const { fitView } = useReactFlow();
   const nodesInitialized = useNodesInitialized();
 
-  // Fire fitView after React has committed the new node positions.
-  // useEffect runs post-commit; the extra rAF waits for React Flow's
-  // own internal recalc before we ask for the bounding box.
-  useEffect(() => {
-    if (layoutVersion === 0) return;
-    const id = requestAnimationFrame(() => {
-      void fitView({ duration: 0, padding: 0.25 });
-    });
-    return () => cancelAnimationFrame(id);
-  }, [layoutVersion, fitView]);
+  const width = useStore((s) => s.width);
+  const height = useStore((s) => s.height);
+  const padding = width < 540 && height > width * 0.7 ? 0.38 : 0.25;
 
-  // After initial node measurement, the invisible interaction paths for edges
-  // are recalculated. Without this, edges can't be clicked until a node moves.
+  // Also refit when the inspector moves below the canvas or the bottom
+  // panel changes height. Wait for resize transitions to settle.
   useEffect(() => {
-    if (!nodesInitialized) return;
-    const id = requestAnimationFrame(() => {
-      void fitView({ duration: 0, padding: 0.25 });
-    });
-    return () => cancelAnimationFrame(id);
-  }, [nodesInitialized, fitView]);
+    if (!nodesInitialized || !width || !height) return;
+    const timer = window.setTimeout(() => {
+      void fitView({ duration: 0, padding, maxZoom: 1.5 });
+    }, 60);
+    return () => window.clearTimeout(timer);
+  }, [nodesInitialized, layoutVersion, fitView, width, height, padding, nodes.length]);
 
   const handleLayout = () => {
     onLayout();
@@ -104,7 +98,7 @@ function FlowCanvasInner({
           elementsSelectable={true}
           proOptions={proOptions}
           fitView
-          fitViewOptions={{ padding: 0.25 }}
+          fitViewOptions={{ padding, maxZoom: 1.5 }}
           defaultEdgeOptions={{ type: "route" }}
           colorMode="dark"
         >
@@ -116,7 +110,7 @@ function FlowCanvasInner({
           />
           <Controls
             showInteractive={false}
-            fitViewOptions={{ padding: 0.25, duration: 0 }}
+            fitViewOptions={{ padding, maxZoom: 1.5, duration: 0 }}
             className="!border-[var(--color-border)] !bg-[var(--color-card)]"
           >
             <ControlButton

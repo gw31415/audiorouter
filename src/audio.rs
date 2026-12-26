@@ -6,10 +6,13 @@
 //! where `D` is `from`. The output callback for device `O` reads from every
 //! route buffer where `O` is `to`.
 //!
-//! Hot-reload: when the config file changes on disk, the engine tears down
-//! all streams and rebuilds them from the new plan — no process
-//! restart, no TUI disruption.
+//! Live changes preserve device callbacks and move unchanged SPSC endpoints
+//! into preallocated routing tables at the next block boundary.
 
+#[path = "live_graph.rs"]
+mod live_graph;
+use crate::devices::ResolvedAudioDevices;
+use live_graph::{Callback, Changes, Live, Rewire};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -32,7 +35,7 @@ mod inline_monitor;
 
 /// The audio engine owns all streams and ring buffers for a single plan.
 ///
-/// When the config file changes, call [`AudioEngine::reload`] to swap in a
+/// When the config file changes, call [`AudioEngine::apply_plan`] to swap in a
 /// new plan without restarting the process.
 pub struct AudioEngine {
     plan: ValidatedConfig,
@@ -42,8 +45,8 @@ pub struct AudioEngine {
     monitors: Vec<crate::direct_monitor::Monitor>,
     #[cfg(target_os = "macos")]
     inline: Vec<inline_monitor::Control>,
-    input_streams: Option<Vec<Stream>>,
-    output_streams: Option<Vec<Stream>>,
+    input_streams: HashMap<String, Live<InputState>>,
+    output_streams: HashMap<String, Live<OutputState>>,
     meter_bank: Arc<MeterBank>,
     running: Arc<AtomicBool>,
     fatal_error: Arc<AtomicBool>,
@@ -111,14 +114,14 @@ impl AudioEngine {
             monitors: Vec::new(),
             #[cfg(target_os = "macos")]
             inline: Vec::new(),
-            input_streams: None,
-            output_streams: None,
+            input_streams: HashMap::new(),
+            output_streams: HashMap::new(),
             meter_bank,
             running,
             fatal_error,
         };
 
-        engine.open_all_streams()?;
+        engine.replace_streams(engine.plan.clone(), engine.resolved.clone())?;
         Ok(engine)
     }
 
@@ -188,61 +191,126 @@ impl AudioEngine {
         }
     }
 
-    /// Hot-reload: re-read config, re-validate, re-resolve devices, and
-    /// rebuild streams — all without restarting the process.
-    ///
-    /// Validate before interrupting audio. If the replacement cannot open,
-    /// reopen the previous streams using the last working settings.
-    ///
-    /// # Errors
-    ///
-    /// Returns `AppError` if the new config fails validation or device
-    /// resolution, or its streams fail to open. If recovery also fails,
-    /// the engine enters the fatal error state.
-    pub fn reload(&mut self) -> Result<(), crate::error::AppError> {
-        // Read and validate the new config.
-        let config = crate::config::read_config(&self.config_path)
-            .map_err(|e| crate::error::AppError::config(format!("{e}")))?;
-        let new_plan = crate::validate::validate_config(config).map_err(|errors| {
-            crate::error::AppError::config(format!(
-                "config validation failed:\n{}",
-                errors.join("\n")
-            ))
-        })?;
-        let new_resolved = crate::devices::resolve_devices(&new_plan)?;
-        self.replace_streams(new_plan, new_resolved, Self::open_all_streams)
+    /// Resolve and stage a plan before publishing any edits to running streams.
+    pub fn apply_plan(&mut self, plan: ValidatedConfig) -> Result<(), AppError> {
+        let resolved = crate::devices::resolve_devices(&plan)?;
+        self.replace_streams(plan, resolved)
+    }
+
+    pub fn collect_retired(&mut self) {
+        for stream in self.input_streams.values_mut() {
+            stream.collect();
+        }
+        for stream in self.output_streams.values_mut() {
+            stream.collect();
+        }
     }
 
     fn replace_streams(
         &mut self,
         plan: ValidatedConfig,
-        resolved: crate::devices::ResolvedAudioDevices,
-        mut open: impl FnMut(&mut Self) -> Result<(), AppError>,
+        mut resolved: ResolvedAudioDevices,
     ) -> Result<(), AppError> {
-        let meters = Arc::new(MeterBank::for_plan(&plan, &resolved));
-        self.teardown_streams();
-        let previous_plan = std::mem::replace(&mut self.plan, plan);
-        let previous_devices = std::mem::replace(&mut self.resolved, resolved);
-        let previous_meters = std::mem::replace(&mut self.meter_bank, meters);
-
-        // Late callbacks from discarded streams must not poison a new generation.
-        self.fatal_error = Arc::new(AtomicBool::new(false));
-        let Err(mut error) = open(self) else {
-            return Ok(());
-        };
-
-        self.plan = previous_plan;
-        self.resolved = previous_devices;
-        self.meter_bank = previous_meters;
-        self.fatal_error = Arc::new(AtomicBool::new(false));
-        if let Err(rollback) = open(self) {
-            self.fatal_error.store(true, Ordering::SeqCst);
-            return Err(AppError::runtime(format!(
-                "{error}. Failed to restore previous streams: {rollback}"
-            )));
+        let same_engine = self.plan.config.engine == plan.config.engine;
+        let mut keep_inputs = HashMap::new();
+        let mut keep_outputs = HashMap::new();
+        let mut periods = HashMap::new();
+        if same_engine {
+            for (alias, dev) in &resolved.devices {
+                let Some(old) = self.resolved.devices.get(alias) else {
+                    continue;
+                };
+                for (streams, live, device, old_device, settings, old_settings) in [
+                    (
+                        &mut keep_inputs,
+                        self.input_streams
+                            .get(alias)
+                            .map(|s| (&s.invalid, &s.routes)),
+                        &dev.input,
+                        &old.input,
+                        &dev.input_config,
+                        &old.input_config,
+                    ),
+                    (
+                        &mut keep_outputs,
+                        self.output_streams
+                            .get(alias)
+                            .map(|s| (&s.invalid, &s.routes)),
+                        &dev.output,
+                        &old.output,
+                        &dev.output_config,
+                        &old.output_config,
+                    ),
+                ] {
+                    if let (Some((invalid, routes)), Some(d), Some(o), Some(s), Some(prev)) =
+                        (live, device, old_device, settings, old_settings)
+                        && !invalid.load(Ordering::Acquire)
+                        && s.config == prev.config
+                        && let Ok(id) = d.id()
+                        && o.id().ok().as_ref() == Some(&id)
+                    {
+                        periods.insert(id, prev.frames);
+                        streams.insert(alias.clone(), routes.clone());
+                    }
+                }
+            }
         }
-        error.message.push_str(". Previous streams restored");
-        Err(error)
+        if same_engine
+            && self.plan.routes == plan.routes
+            && self.resolved.same_streams(&resolved)
+            && self.plan.devices.iter().all(|d| {
+                plan.device_by_name(&d.name)
+                    .is_some_and(|new| new.limiter == d.limiter)
+            })
+            && self.input_streams.len() == keep_inputs.len()
+            && self.output_streams.len() == keep_outputs.len()
+            && (!self.input_streams.is_empty() || self.resolved.active_route_count(&self.plan) == 0)
+        {
+            self.plan = plan;
+            self.resolved.connect_warnings = resolved.connect_warnings;
+            self.resolved.unavailable_inputs = resolved.unavailable_inputs;
+            self.resolved.unavailable_outputs = resolved.unavailable_outputs;
+            return Ok(());
+        }
+
+        // A newly connected endpoint can change the negotiation group. Never
+        // resize a running device, including when opening its other direction.
+        loop {
+            for dev in resolved.devices.values_mut() {
+                for (device, settings) in [
+                    (&dev.input, &mut dev.input_config),
+                    (&dev.output, &mut dev.output_config),
+                ] {
+                    if let (Some(d), Some(s)) = (device, settings)
+                        && let Ok(id) = d.id()
+                        && let Some(&frames) = periods.get(&id)
+                    {
+                        s.frames = frames;
+                    }
+                }
+            }
+            let Err(failure) =
+                self.try_open_streams(&plan, &mut resolved, &keep_inputs, &keep_outputs)
+            else {
+                self.plan = plan;
+                self.resolved = resolved;
+                return Ok(());
+            };
+            let Some((alias, input, reported)) = failure.retry else {
+                return Err(failure.error);
+            };
+            let dev = &resolved.devices[&alias];
+            let handle = if input { &dev.input } else { &dev.output };
+            if handle
+                .as_ref()
+                .and_then(|d| d.id().ok())
+                .is_some_and(|id| periods.contains_key(&id))
+                || !resolved.retry_period(&plan, &alias, input, reported)
+            {
+                return Err(failure.error);
+            }
+            tracing::debug!(%alias,reason=%failure.error,"retrying with a larger audio buffer");
+        }
     }
 
     /// Re-scan audio devices while running and rebuild streams if device
@@ -264,7 +332,7 @@ impl AudioEngine {
             return Ok(events);
         }
 
-        self.replace_streams(self.plan.clone(), new_resolved, Self::open_all_streams)?;
+        self.replace_streams(self.plan.clone(), new_resolved)?;
 
         Ok(events)
     }
@@ -299,57 +367,52 @@ impl AudioEngine {
         self.inline.clear();
         self.meter_bank.inline.store(false, Ordering::Relaxed);
         self.meter_bank.direct.store(false, Ordering::Relaxed);
-        self.output_streams.take();
-        self.input_streams.take();
+        self.output_streams.clear();
+        self.input_streams.clear();
     }
 
-    /// Open all input and output streams for the current plan.
-    fn open_all_streams(&mut self) -> Result<(), AppError> {
-        while let Err(failure) = self.try_open_streams() {
-            let Some((alias, input, reported)) = failure.retry else {
-                return Err(failure.error);
-            };
-            if !self
-                .resolved
-                .retry_period(&self.plan, &alias, input, reported)
+    fn try_open_streams(
+        &mut self,
+        plan: &ValidatedConfig,
+        resolved: &mut ResolvedAudioDevices,
+        keep_inputs: &HashMap<String, Vec<usize>>,
+        keep_outputs: &HashMap<String, Vec<usize>>,
+    ) -> Result<(), OpenFailure> {
+        let mut meters = MeterBank::for_plan(plan, resolved);
+        meters.inherit(&self.meter_bank);
+        let mut preserve = std::collections::HashSet::new();
+        for (alias, dev) in &resolved.devices {
+            if let Some(prev) = self.resolved.devices.get(alias)
+                && (keep_inputs.contains_key(alias)
+                    || (dev.input_config.is_none() && !self.input_streams.contains_key(alias)))
+                && (keep_outputs.contains_key(alias)
+                    || (dev.output_config.is_none() && !self.output_streams.contains_key(alias)))
+                && prev.preferred_input_channels == dev.preferred_input_channels
+                && prev.preferred_output_channels == dev.preferred_output_channels
+                && meters.preserve_alias(&self.meter_bank, alias)
             {
-                return Err(failure.error);
+                preserve.insert(alias.clone());
             }
-            tracing::debug!(%alias, reason = %failure.error, "retrying with a larger audio buffer");
-            // Drop all failed callback state, including meter writer claims.
-            self.meter_bank = Arc::new(MeterBank::for_plan(&self.plan, &self.resolved));
         }
-        Ok(())
-    }
-
-    fn try_open_streams(&mut self) -> Result<(), OpenFailure> {
-        let sample_rate = self.plan.config.engine.sample_rate;
-
-        // Use the engine rate for meter spectrum analysis.
-        for (_, meter) in &self.meter_bank.meters {
-            meter.set_sample_rate(sample_rate);
+        let signals = Arc::new(meters.signals());
+        let meters = Arc::new(meters);
+        for (_, meter) in &meters.meters {
+            meter.set_sample_rate(plan.config.engine.sample_rate);
         }
-
-        // ─── Pre-split all per-route ring buffers ───────────────────────
-        let mut route_producers = HashMap::new();
-        let mut route_consumers = HashMap::new();
-        let requested = self.plan.config.engine.buffer_size;
-        let mut inputs = Vec::new();
-        let mut outputs = Vec::new();
+        let requested = plan.config.engine.buffer_size;
+        let mut inputs = Changes::new();
+        let mut outputs = Changes::new();
         let mut remaining_samples = AUDIO_SAMPLE_BUDGET;
+        let mut previous = HashMap::new();
+        let mut producers = HashMap::new();
+        let mut consumers = HashMap::new();
 
-        for (i, route) in self.plan.routes.iter().enumerate() {
-            if !self.resolved.route_enabled(i) {
+        for (i, route) in plan.routes.iter().enumerate() {
+            if !resolved.route_enabled(i) {
                 continue;
             }
-            let input = self.resolved.devices[&route.from]
-                .input_config
-                .as_ref()
-                .unwrap();
-            let output = self.resolved.devices[&route.to]
-                .output_config
-                .as_ref()
-                .unwrap();
+            let input = resolved.devices[&route.from].input_config.as_ref().unwrap();
+            let output = resolved.devices[&route.to].output_config.as_ref().unwrap();
             let channels = usize::from(input.config.channels());
             let period = requested.max(input.frames).max(output.frames);
             let capacity = route_capacity(
@@ -358,148 +421,270 @@ impl AudioEngine {
                 usize::from(output.config.channels()),
                 &mut remaining_samples,
             )?;
+            // Match occurrences individually. Duplicate parallel routes must
+            // never claim the same SPSC endpoint.
+            if let (Some(src), Some(dst)) =
+                (keep_inputs.get(&route.from), keep_outputs.get(&route.to))
+                && let Some((a, &old)) = src.iter().enumerate().find(|(_, j)| {
+                    self.plan.routes[**j] == *route && !previous.values().any(|n| n == *j)
+                })
+                && let Some(b) = dst.iter().position(|&j| j == old)
+            {
+                previous.insert(i, old);
+                producers.insert(i, Err(a));
+                consumers.insert(i, Err(b));
+                continue;
+            }
+            let digital_loopback = [&route.from, &route.to].iter().all(|alias| {
+                let name = &resolved.devices[*alias].name;
+                plan.config.virtual_devices.iter().any(|d| &d.name == name)
+            });
             let (producer, consumer) = HeapRb::<f32>::new(capacity).split();
             let input_frames = Arc::new(AtomicUsize::new(0));
-            route_producers.insert(
+            producers.insert(
                 i,
-                RouteProducer {
+                Ok(RouteProducer {
                     producer,
                     input_frames: input_frames.clone(),
-                },
+                }),
             );
-            route_consumers.insert(
+            consumers.insert(
                 i,
-                ConsumerEntry {
+                Ok(ConsumerEntry {
                     consumer,
                     channels,
                     input_frames,
                     surplus_blocks: 0,
-                },
+                    digital_loopback,
+                    priming: digital_loopback && period <= 32,
+                }),
             );
         }
-
+        #[cfg(target_os = "macos")]
+        let retained = inline_monitor::Retained::prepare(
+            self,
+            plan,
+            resolved,
+            &previous,
+            &mut remaining_samples,
+        )?;
         #[cfg(target_os = "macos")]
         let mut inline =
-            inline_monitor::Plan::discover(&self.plan, &self.resolved, &mut remaining_samples);
+            inline_monitor::Plan::discover(plan, resolved, &mut remaining_samples, &retained);
 
-        // ─── Open input streams ─────────────────────────────────────────
-        for resolved_dev in self.resolved.devices.values() {
-            let Some(device) = &resolved_dev.input else {
-                continue;
-            };
-            let alias = resolved_dev.alias.as_str();
-
-            let route_indices: Vec<usize> = self
-                .plan
+        for (alias, dev) in &resolved.devices {
+            let indices: Vec<_> = plan
                 .routes
                 .iter()
                 .enumerate()
-                .filter(|(i, r)| self.resolved.route_enabled(*i) && r.from == alias)
+                .filter(|(i, r)| resolved.route_enabled(*i) && &r.from == alias)
                 .map(|(i, _)| i)
                 .collect();
-
-            if route_indices.is_empty() {
+            if indices.is_empty() {
                 continue;
             }
-
-            let settings = resolved_dev.input_config.as_ref().unwrap();
-            let buffer_frames = settings.frames;
-            let stream_config = settings.stream_config();
-            let sample_format = settings.config.sample_format();
-
-            let mut producers: Vec<RouteProducer> = Vec::new();
-            for &ri in &route_indices {
-                let prod = route_producers.remove(&ri).unwrap();
-                producers.push(prod);
-            }
-
-            let stream = build_input_stream(
-                device,
-                stream_config,
-                sample_format,
-                producers,
-                #[cfg(target_os = "macos")]
-                inline.taps.remove(alias).unwrap_or_default(),
-                alias.to_string(),
-                resolved_dev.preferred_input_channels as usize,
-                self.meter_bank.clone(),
-                buffer_frames as usize,
-            )
-            .map_err(|e| OpenFailure::stream(alias, true, buffer_frames, e))?;
-
-            inputs.push((alias, stream, buffer_frames));
-        }
-
-        // ─── Open output streams ────────────────────────────────────────
-        for resolved_dev in self.resolved.devices.values() {
-            let Some(device) = &resolved_dev.output else {
-                continue;
-            };
-            let alias = resolved_dev.alias.as_str();
-
-            let route_indices: Vec<usize> = self
-                .plan
-                .routes
-                .iter()
-                .enumerate()
-                .filter(|(i, r)| self.resolved.route_enabled(*i) && r.to == alias)
-                .map(|(i, _)| i)
-                .collect();
-
-            if route_indices.is_empty() {
-                continue;
-            }
-
-            let settings = resolved_dev.output_config.as_ref().unwrap();
-            let buffer_frames = settings.frames;
-            let stream_config = settings.stream_config();
-            let sample_format = settings.config.sample_format();
-            let out_channels = usize::from(stream_config.channels);
-
-            let mut consumers: Vec<ConsumerEntry> = Vec::new();
+            let settings = dev.input_config.as_ref().unwrap();
+            let channels = settings.config.channels() as usize;
+            let old = keep_inputs.get(alias);
+            let mut routes = Rewire::new(
+                old.map_or(0, Vec::len),
+                indices.iter().map(|i| producers.remove(i).unwrap()),
+            );
             #[cfg(target_os = "macos")]
-            let mut alternates = Vec::new();
-            let mut route_meta: Vec<RouteMixMeta> = Vec::new();
-            for &ri in &route_indices {
-                #[cfg(target_os = "macos")]
-                if let Some(mut switch) = inline.returns.remove(&ri) {
-                    switch.index = consumers.len();
-                    alternates.push(switch);
-                }
-                consumers.push(route_consumers.remove(&ri).unwrap());
-                route_meta.push(RouteMixMeta::from(&self.plan.routes[ri]));
+            let mut taps = retained.taps(alias, inline.taps.remove(alias).unwrap_or_default());
+            #[cfg(not(target_os = "macos"))]
+            let same_inline = true;
+            #[cfg(target_os = "macos")]
+            let same_inline = taps.unchanged;
+            if old.is_some() && preserve.contains(alias) && routes.unchanged && same_inline {
+                inputs.unchanged.insert(alias.clone(), indices);
+                continue;
             }
-
-            let limiter = self
-                .plan
-                .device_by_name(alias)
-                .map(|d| d.limiter)
-                .unwrap_or(false);
-
-            let stream = build_output_stream(
-                device,
-                stream_config,
-                sample_format,
-                out_channels,
-                consumers,
+            let mut writers = (!preserve.contains(alias)).then(|| {
+                StreamMeters::new(
+                    &meters,
+                    alias,
+                    channels,
+                    dev.preferred_input_channels as usize,
+                )
+            });
+            let mut edit = move |state: &mut InputState| {
+                routes.apply(&mut state.producers);
                 #[cfg(target_os = "macos")]
-                alternates,
-                route_meta,
-                limiter,
-                alias.to_string(),
-                resolved_dev.preferred_output_channels as usize,
-                self.meter_bank.clone(),
-                buffer_frames as usize,
-            )
-            .map_err(|e| OpenFailure::stream(alias, false, buffer_frames, e))?;
-
-            outputs.push((alias, stream, buffer_frames));
+                taps.apply(&mut state.taps);
+                if let Some(w) = writers.as_mut() {
+                    std::mem::swap(w, &mut state.meters);
+                }
+            };
+            if old.is_some() {
+                inputs
+                    .edits
+                    .insert(alias.clone(), (indices, Box::new(edit)));
+            } else {
+                let mut state = InputState {
+                    #[cfg(target_os = "macos")]
+                    taps: vec![],
+                    producers: vec![],
+                    channels,
+                    meters: StreamMeters::silent(&meters, channels),
+                };
+                edit(&mut state);
+                let stream = Live::open(state, indices, |callback, invalid| {
+                    build_input_stream(
+                        dev.input.as_ref().unwrap(),
+                        settings.stream_config(),
+                        settings.config.sample_format(),
+                        callback,
+                        invalid,
+                        signals.clone(),
+                        settings.frames as usize,
+                    )
+                })
+                .map_err(|e| OpenFailure::stream(alias, true, settings.frames, e))?;
+                inputs.opened.insert(alias.clone(), stream);
+            }
         }
-
+        for (alias, dev) in &resolved.devices {
+            let indices: Vec<_> = plan
+                .routes
+                .iter()
+                .enumerate()
+                .filter(|(i, r)| resolved.route_enabled(*i) && &r.to == alias)
+                .map(|(i, _)| i)
+                .collect();
+            if indices.is_empty() {
+                continue;
+            }
+            let settings = dev.output_config.as_ref().unwrap();
+            let channels = settings.config.channels() as usize;
+            let old = keep_outputs.get(alias);
+            let mut routes = Rewire::new(
+                old.map_or(0, Vec::len),
+                indices.iter().map(|i| consumers.remove(i).unwrap()),
+            );
+            let mut meta = indices
+                .iter()
+                .map(|&i| RouteMixMeta::from(&plan.routes[i]))
+                .collect();
+            let limiter = plan.device_by_name(alias).is_some_and(|d| d.limiter);
+            #[cfg(target_os = "macos")]
+            let (same_inline, mut alternates) = retained.alternates(
+                old.map_or(&[], Vec::as_slice),
+                &indices,
+                &mut inline.returns,
+            );
+            #[cfg(not(target_os = "macos"))]
+            let same_inline = true;
+            if old.is_some()
+                && preserve.contains(alias)
+                && routes.unchanged
+                && same_inline
+                && self
+                    .plan
+                    .device_by_name(alias)
+                    .is_some_and(|d| d.limiter == limiter)
+            {
+                outputs.unchanged.insert(alias.clone(), indices);
+                continue;
+            }
+            let mut writers = (!preserve.contains(alias)).then(|| {
+                StreamMeters::new(
+                    &meters,
+                    alias,
+                    channels,
+                    dev.preferred_output_channels as usize,
+                )
+            });
+            let mut edit = move |state: &mut OutputState| {
+                #[cfg(target_os = "macos")]
+                alternates(state);
+                routes.apply(&mut state.consumers);
+                std::mem::swap(&mut meta, &mut state.routes);
+                if let Some(w) = writers.as_mut() {
+                    std::mem::swap(w, &mut state.meters);
+                }
+                state.limiter = limiter;
+            };
+            if old.is_some() {
+                outputs
+                    .edits
+                    .insert(alias.clone(), (indices, Box::new(edit)));
+            } else {
+                let mut state = OutputState {
+                    #[cfg(target_os = "macos")]
+                    alternates: vec![],
+                    consumers: vec![],
+                    routes: vec![],
+                    channels,
+                    limiter,
+                    buffer_frames: settings.frames as usize,
+                    meters: StreamMeters::silent(&meters, channels),
+                };
+                edit(&mut state);
+                let stream = Live::open(state, indices, |callback, invalid| {
+                    build_output_stream(
+                        dev.output.as_ref().unwrap(),
+                        settings.stream_config(),
+                        settings.config.sample_format(),
+                        callback,
+                        invalid,
+                        signals.clone(),
+                        settings.frames as usize,
+                    )
+                })
+                .map_err(|e| OpenFailure::stream(alias, false, settings.frames, e))?;
+                outputs.opened.insert(alias.clone(), stream);
+            }
+        }
+        let opened = |input: bool| -> Vec<(&str, &Stream, u32)> {
+            if input {
+                inputs
+                    .opened
+                    .iter()
+                    .map(|(a, s)| {
+                        (
+                            a.as_str(),
+                            &s.stream,
+                            resolved.devices[a].input_config.as_ref().unwrap().frames,
+                        )
+                    })
+                    .collect()
+            } else {
+                outputs
+                    .opened
+                    .iter()
+                    .map(|(a, s)| {
+                        (
+                            a.as_str(),
+                            &s.stream,
+                            resolved.devices[a].output_config.as_ref().unwrap().frames,
+                        )
+                    })
+                    .collect()
+            }
+        };
+        let new_inputs = opened(true);
+        let new_outputs = opened(false);
+        for alias in inputs.edits.keys() {
+            if !self.input_streams.get_mut(alias).unwrap().collect() {
+                return Err(AppError::runtime(format!(
+                    "{alias}: input has not consumed previous routing change"
+                ))
+                .into());
+            }
+        }
+        for alias in outputs.edits.keys() {
+            if !self.output_streams.get_mut(alias).unwrap().collect() {
+                return Err(AppError::runtime(format!(
+                    "{alias}: output has not consumed previous routing change"
+                ))
+                .into());
+            }
+        }
         // CoreAudio applies frame sizes device-wide. Check after building both
         // directions, then start sinks before sources so setup time never queues audio.
         let mut actual_sizes = Vec::new();
-        for (input, streams) in [(false, &outputs), (true, &inputs)] {
+        for (input, streams) in [(false, &new_outputs), (true, &new_inputs)] {
             for (alias, stream, buffer_frames) in streams {
                 match stream.buffer_size() {
                     Ok(actual) => {
@@ -531,7 +716,7 @@ impl AudioEngine {
                 }
             }
         }
-        for (direction, streams) in [("output", &outputs), ("input", &inputs)] {
+        for (direction, streams) in [("output", &new_outputs), ("input", &new_inputs)] {
             for (alias, stream, _) in streams {
                 stream.play().map_err(|e| {
                     AppError::runtime(format!(
@@ -540,10 +725,11 @@ impl AudioEngine {
                 })?;
             }
         }
-        self.output_streams = Some(outputs.into_iter().map(|(_, stream, _)| stream).collect());
-        self.input_streams = Some(inputs.into_iter().map(|(_, stream, _)| stream).collect());
+        outputs.commit(&mut self.output_streams);
+        inputs.commit(&mut self.input_streams);
+        self.meter_bank = meters;
         for (alias, input, requested, actual) in actual_sizes {
-            let device = self.resolved.devices.get_mut(&alias).unwrap();
+            let device = resolved.devices.get_mut(&alias).unwrap();
             let settings = if input {
                 &mut device.input_config
             } else {
@@ -552,12 +738,12 @@ impl AudioEngine {
             settings.as_mut().unwrap().frames = actual;
             let message = format!("{alias}: requested {requested} frames, device reports {actual}");
             tracing::warn!("{message}");
-            self.resolved.connect_warnings.push(message);
+            resolved.connect_warnings.push(message);
         }
         #[cfg(target_os = "macos")]
         {
-            self.inline = inline.controls;
-            self.monitors = crate::direct_monitor::Monitor::open(&self.plan, &self.resolved);
+            retained.commit(&mut self.inline, inline.controls);
+            crate::direct_monitor::Monitor::reconcile(&mut self.monitors, plan, resolved);
         }
         Ok(())
     }
@@ -600,6 +786,8 @@ struct ConsumerEntry {
     input_frames: Arc<AtomicUsize>,
     channels: usize,
     surplus_blocks: u16,
+    digital_loopback: bool,
+    priming: bool,
 }
 
 // Cap aggregate ring storage plus one output block per route at 128 MiB.
@@ -728,29 +916,28 @@ fn build_input_stream(
     device: &Device,
     config: StreamConfig,
     sample_format: SampleFormat,
-    producers: Vec<RouteProducer>,
-    #[cfg(target_os = "macos")] taps: Vec<inline_monitor::Tap>,
-    device_alias: String,
-    preferred_channels: usize,
+    mut state: Callback<InputState>,
+    invalid: Arc<AtomicBool>,
     meter_bank: Arc<MeterBank>,
     buffer_frames: usize,
 ) -> Result<Stream, cpal::Error> {
     let channels = config.channels as usize;
-    let mut state = InputState {
-        #[cfg(target_os = "macos")]
-        taps,
-        producers,
-        channels,
-        meters: StreamMeters::new(&meter_bank, &device_alias, channels, preferred_channels),
+    let err_fn = move |err: cpal::Error| {
+        if matches!(
+            err.kind(),
+            cpal::ErrorKind::DeviceNotAvailable | cpal::ErrorKind::StreamInvalidated
+        ) {
+            invalid.store(true, Ordering::Release);
+        }
+        stream_error(&meter_bank, true, err)
     };
-    let err_fn = move |err| stream_error(&meter_bank, true, err);
     macro_rules! integer_stream {
         ($ty:ty) => {{
             let mut scratch = vec![0.; buffer_frames * channels];
             device.build_input_stream(
                 config,
                 move |data: &[$ty], _: &InputCallbackInfo| {
-                    state.process_integer(data, &mut scratch)
+                    state.begin().process_integer(data, &mut scratch)
                 },
                 err_fn,
                 None,
@@ -760,7 +947,7 @@ fn build_input_stream(
     match sample_format {
         SampleFormat::F32 => device.build_input_stream(
             config,
-            move |data: &[f32], _: &InputCallbackInfo| state.process(data),
+            move |data: &[f32], _: &InputCallbackInfo| state.begin().process(data),
             err_fn,
             None,
         ),
@@ -798,11 +985,14 @@ impl ConsumerEntry {
             return false;
         }
         let (a, b) = self.consumer.as_slices();
+        // Loopbacks share the host clock. A quiet *signal* can still contain
+        // meaningful bits. Reclaim a spare period only at digital silence.
+        let threshold = if self.digital_loopback { 0. } else { 0.001 };
         let quiet = a
             .iter()
             .chain(b)
             .take(2 * frames * self.channels)
-            .all(|x| x.abs() <= 0.001);
+            .all(|x| x.abs() <= threshold);
         if quiet {
             self.surplus_blocks = 0;
         }
@@ -857,6 +1047,18 @@ impl OutputState {
             } else {
                 period
             };
+            // Tiny loopback blocks can arrive a callback late during a device
+            // change. Start once with a spare block and keep it through edits.
+            // Only the new route waits. Never pause an already running route.
+            if route.priming {
+                if queued < reserve && period <= 32 {
+                    continue;
+                }
+                route.priming = false;
+            }
+            if route.digital_loopback && period <= 32 && queued <= reserve + tolerance {
+                continue;
+            }
             if route.quiet_surplus(frames, tolerance == 0 && queued == reserve) {
                 route.recover(frames, frames);
                 self.meters.trimmed(frames);
@@ -870,6 +1072,9 @@ impl OutputState {
     fn mix(&mut self, data: &mut [f32]) {
         data.fill(0.);
         for (route, meta) in self.consumers.iter_mut().zip(&self.routes) {
+            if route.priming {
+                continue;
+            }
             let (first, second) = route.consumer.as_slices();
             let mut dst = &mut *data;
             for src in [first, second] {
@@ -932,34 +1137,28 @@ fn build_output_stream(
     device: &Device,
     config: StreamConfig,
     sample_format: SampleFormat,
-    out_channels: usize,
-    consumers: Vec<ConsumerEntry>,
-    #[cfg(target_os = "macos")] alternates: Vec<inline_monitor::Alternate>,
-    route_meta: Vec<RouteMixMeta>,
-    limiter: bool,
-    device_alias: String,
-    preferred_channels: usize,
+    mut state: Callback<OutputState>,
+    invalid: Arc<AtomicBool>,
     meter_bank: Arc<MeterBank>,
     buffer_frames: usize,
 ) -> Result<Stream, cpal::Error> {
-    let mut state = OutputState {
-        #[cfg(target_os = "macos")]
-        alternates,
-        consumers,
-        routes: route_meta,
-        channels: out_channels,
-        limiter,
-        buffer_frames,
-        meters: StreamMeters::new(&meter_bank, &device_alias, out_channels, preferred_channels),
+    let channels = config.channels as usize;
+    let err_fn = move |err: cpal::Error| {
+        if matches!(
+            err.kind(),
+            cpal::ErrorKind::DeviceNotAvailable | cpal::ErrorKind::StreamInvalidated
+        ) {
+            invalid.store(true, Ordering::Release);
+        }
+        stream_error(&meter_bank, false, err)
     };
-    let err_fn = move |err| stream_error(&meter_bank, false, err);
     macro_rules! integer_stream {
         ($ty:ty) => {{
-            let mut scratch = vec![0.; buffer_frames * out_channels];
+            let mut scratch = vec![0.; buffer_frames * channels];
             device.build_output_stream(
                 config,
                 move |data: &mut [$ty], _: &OutputCallbackInfo| {
-                    state.process_integer(data, &mut scratch)
+                    state.begin().process_integer(data, &mut scratch)
                 },
                 err_fn,
                 None,
@@ -969,7 +1168,7 @@ fn build_output_stream(
     match sample_format {
         SampleFormat::F32 => device.build_output_stream(
             config,
-            move |data: &mut [f32], _: &OutputCallbackInfo| state.process(data),
+            move |data: &mut [f32], _: &OutputCallbackInfo| state.begin().process(data),
             err_fn,
             None,
         ),
@@ -1057,6 +1256,8 @@ mod callback_tests {
                         channels: 2,
                         input_frames,
                         surplus_blocks: 0,
+                        digital_loopback: false,
+                        priming: false,
                     }],
                     routes: vec![RouteMixMeta {
                         from_channels: vec![1, 2],
@@ -1071,6 +1272,63 @@ mod callback_tests {
             })
             .collect();
         (input, outputs)
+    }
+
+    #[test]
+    fn continuous_samples_across_live_fanout_and_fanin_edits() {
+        let (input, mut outputs) = streams(1);
+        let (mut tx, mut input, mut retired_in) = live_graph::channel(input);
+        let (mut rx, mut output, mut retired_out) = live_graph::channel(outputs.remove(0));
+        let block = |n: usize| std::array::from_fn::<_, 8, _>(|i| (8 * n + i) as f32);
+        input.begin().process(&block(0));
+        let mut sink = [0.; 8];
+        for n in 0..128 {
+            // Add a second sink for the same input and a silent source for
+            // the same output. Both are inserted before the live route.
+            let add = n % 2 == 0;
+            let (mut extra, _sink) = streams(1);
+            let (_silent, mut extra_outputs) = streams(1);
+            let mut extra_sink = extra_outputs.remove(0);
+            let mut src = if add {
+                Rewire::new(1, [Ok(extra.producers.remove(0)), Err(0)])
+            } else {
+                Rewire::new(2, [Err(1)])
+            };
+            let mut dst = if add {
+                Rewire::new(1, [Ok(extra_sink.consumers.remove(0)), Err(0)])
+            } else {
+                Rewire::new(2, [Err(1)])
+            };
+            let mut meta: Vec<_> = (0..if add { 2 } else { 1 })
+                .map(|_| RouteMixMeta {
+                    from_channels: vec![1, 2],
+                    to_channels: vec![1, 2],
+                    gain: 1.,
+                })
+                .collect();
+            assert!(
+                tx.try_push(Box::new(move |state| src.apply(&mut state.producers)))
+                    .is_ok()
+            );
+            assert!(
+                rx.try_push(Box::new(move |state| {
+                    dst.apply(&mut state.consumers);
+                    std::mem::swap(&mut state.routes, &mut meta);
+                }))
+                .is_ok()
+            );
+            // The two callback clocks can observe their edits in either order.
+            if n % 4 < 2 {
+                input.begin().process(&block(n + 1));
+                output.begin().process(&mut sink);
+            } else {
+                output.begin().process(&mut sink);
+                input.begin().process(&block(n + 1));
+            }
+            assert_eq!(sink, block(n));
+            assert!(retired_in.try_pop().is_some());
+            assert!(retired_out.try_pop().is_some());
+        }
     }
 
     #[test]
@@ -1125,6 +1383,40 @@ mod callback_tests {
         assert_eq!(out, [5.; 8]);
         outputs[0].process(&mut out);
         assert_eq!(out, [6.; 8]);
+    }
+
+    #[test]
+    fn tiny_loopback_absorbs_one_late_callback_without_restarting() {
+        let (mut input, mut outputs) = streams(1);
+        let output = &mut outputs[0];
+        output.consumers[0].digital_loopback = true;
+        output.consumers[0].priming = true;
+        let mut out = [0.; 8];
+        input.process(&[1.; 8]);
+        output.process(&mut out);
+        assert_eq!(out, [0.; 8]);
+        input.process(&[2.; 8]);
+        output.process(&mut out);
+        assert_eq!(out, [1.; 8]);
+        output.process(&mut out);
+        assert_eq!(out, [2.; 8]);
+        input.process(&[3.; 8]);
+        output.process(&mut out);
+        assert_eq!(out, [3.; 8]);
+    }
+
+    #[test]
+    fn quiet_digital_loopback_keeps_nonzero_pcm() {
+        let (mut input, mut outputs) = streams(1);
+        let output = &mut outputs[0];
+        output.consumers[0].digital_loopback = true;
+        let mut out = [0.; 8];
+        input.process(&[0.; 8]);
+        for i in 1..1152 {
+            input.process(&[i as f32 * 1e-7; 8]);
+            output.process(&mut out);
+            assert_eq!(out, [(i - 1) as f32 * 1e-7; 8]);
+        }
     }
 
     #[test]
@@ -1311,53 +1603,58 @@ mod tests {
     }
 
     #[test]
-    fn replacement_failure_restores_state_or_reports_fatal_rollback_failure() {
-        for recover in [true, false] {
-            let plan = headset_plan();
-            let resolved = crate::devices::ResolvedAudioDevices {
-                devices: HashMap::new(),
-                connect_warnings: vec!["original".into()],
-                disabled_route_indices: (0..plan.routes.len()).collect(),
-                unavailable_inputs: Default::default(),
-                unavailable_outputs: Default::default(),
+    fn failed_staging_preserves_the_running_graph() {
+        let plan = headset_plan();
+        let resolved = ResolvedAudioDevices {
+            devices: HashMap::new(),
+            connect_warnings: vec!["original".into()],
+            disabled_route_indices: (0..plan.routes.len()).collect(),
+            unavailable_inputs: Default::default(),
+            unavailable_outputs: Default::default(),
+        };
+        let mut engine = AudioEngine::new(plan, resolved, Path::new("unused")).unwrap();
+        let meters = engine.meter_bank.clone();
+        let mut next = engine.plan.clone();
+        engine
+            .replace_streams(next.clone(), engine.resolved.clone())
+            .unwrap();
+        assert!(Arc::ptr_eq(&meters, &engine.meter_bank));
+        next.config.engine.buffer_size = u32::MAX;
+        let mut devices = engine.resolved.clone();
+        devices.connect_warnings.clear();
+        devices.disabled_route_indices.clear();
+        for d in &next.devices {
+            let settings = crate::devices::StreamSettings {
+                config: cpal::SupportedStreamConfig::new(
+                    2,
+                    48000,
+                    cpal::SupportedBufferSize::Unknown,
+                    SampleFormat::F32,
+                ),
+                frames: 64,
             };
-            let mut engine = AudioEngine::new(plan, resolved, Path::new("unused")).unwrap();
-            let meters = engine.meter_bank.clone();
-            let old_frames = engine.plan.config.engine.buffer_size;
-            let mut next = engine.plan.clone();
-            next.config.engine.buffer_size = old_frames * 2;
-            let mut devices = engine.resolved.clone();
-            devices.connect_warnings.clear();
-            let mut attempts = 0;
-            let error = engine
-                .replace_streams(next, devices, |engine| {
-                    attempts += 1;
-                    if attempts == 1 {
-                        assert_eq!(engine.plan.config.engine.buffer_size, old_frames * 2);
-                        engine.fatal_error.store(true, Ordering::SeqCst);
-                        return Err(AppError::runtime("replacement failed"));
-                    }
-                    assert_eq!(engine.plan.config.engine.buffer_size, old_frames);
-                    assert_eq!(engine.resolved.connect_warnings, ["original"]);
-                    assert!(Arc::ptr_eq(&engine.meter_bank, &meters));
-                    if recover {
-                        engine.open_all_streams()
-                    } else {
-                        Err(AppError::runtime("device disconnected"))
-                    }
-                })
-                .unwrap_err();
-            assert_eq!(attempts, 2);
-            assert!(error.message.contains("replacement failed"));
-            if recover {
-                assert!(matches!(engine.state(), EngineState::Running));
-                assert!(engine.input_streams.is_some() && engine.output_streams.is_some());
-                assert!(error.message.contains("restored"));
-            } else {
-                assert!(matches!(engine.state(), EngineState::FatalError));
-                assert!(error.message.contains("device disconnected"));
-            }
+            devices.devices.insert(
+                d.name.clone(),
+                crate::devices::ResolvedDevice {
+                    alias: d.name.clone(),
+                    name: d.device.clone(),
+                    input: None,
+                    output: None,
+                    input_config: Some(settings.clone()),
+                    output_config: Some(settings),
+                    max_input_channels: 2,
+                    max_output_channels: 2,
+                    preferred_input_channels: 2,
+                    preferred_output_channels: 2,
+                },
+            );
         }
+        let error = engine.replace_streams(next, devices).unwrap_err();
+        assert!(error.message.contains("excessive audio buffer"));
+        assert!(Arc::ptr_eq(&meters, &engine.meter_bank));
+        assert_eq!(engine.resolved.connect_warnings, ["original"]);
+        assert_ne!(engine.plan.config.engine.buffer_size, u32::MAX);
+        assert!(matches!(engine.state(), EngineState::Running));
     }
 
     #[test]

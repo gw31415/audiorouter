@@ -36,16 +36,19 @@ use std::collections::HashSet;
 
 use crate::config::{
     Config, DEFAULT_BUFFER_SIZE, DEFAULT_SAMPLE_RATE, DeviceConfig, EngineConfig, RouteConfig,
+    VirtualDeviceConfig,
 };
 use crate::device_inventory::list_audio_devices;
 use crate::devices::resolve_devices;
 use crate::error::ErrorKind;
 use crate::validate::validate_config;
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct DashboardConfig {
     #[serde(default)]
     pub engine: EngineConfig,
+    #[serde(default)]
+    pub virtual_devices: Vec<VirtualDeviceConfig>,
     #[serde(default)]
     pub devices: Vec<DashboardDeviceConfig>,
     #[serde(default)]
@@ -65,6 +68,7 @@ impl From<DashboardConfig> for Config {
     fn from(value: DashboardConfig) -> Self {
         Self {
             engine: value.engine,
+            virtual_devices: value.virtual_devices,
             devices: value
                 .devices
                 .into_iter()
@@ -88,6 +92,8 @@ impl From<DashboardConfig> for Config {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ConfigLoadResponse {
+    pub supports_virtual_devices: bool,
+    pub exists: bool,
     pub config: DashboardConfig,
     pub raw: String,
     pub path: String,
@@ -95,6 +101,8 @@ pub struct ConfigLoadResponse {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct ConfigSaveRequest {
+    #[serde(default)]
+    pub create_only: bool,
     pub config: DashboardConfig,
 }
 
@@ -163,6 +171,13 @@ pub fn stringify_dashboard_config(config: &DashboardConfig) -> anyhow::Result<St
     }
     if !engine.is_empty() {
         root.insert("engine".to_string(), toml::Value::Table(engine));
+    }
+
+    if !config.virtual_devices.is_empty() {
+        root.insert(
+            "virtual_devices".into(),
+            toml::Value::try_from(&config.virtual_devices)?,
+        );
     }
 
     let route_aliases: HashSet<&str> = config
@@ -373,8 +388,59 @@ mod tests {
     }
 
     #[test]
+    fn virtual_devices_round_trip_without_routes() {
+        let config: DashboardConfig = toml::from_str(
+            r#"
+[[virtual_devices]]
+name = "配信用"
+channels = 16
+"#,
+        )
+        .unwrap();
+        let raw = stringify_dashboard_config(&config).unwrap();
+        assert!(raw.contains("[[virtual_devices]]"));
+        let runtime: Config = toml::from_str(&raw).unwrap();
+        assert_eq!(runtime.virtual_devices, config.virtual_devices);
+        assert!(validate_config(runtime).unwrap().routes.is_empty());
+        assert_eq!(Config::from(config).virtual_devices[0].channels, 16);
+    }
+
+    #[test]
+    fn virtual_latency_defaults_to_auto_and_preserves_explicit_opt_out() {
+        let config: DashboardConfig = toml::from_str(
+            r#"
+[[virtual_devices]]
+name = "Legacy"
+channels = 2
+[[virtual_devices]]
+name = "Auto"
+channels = 2
+low_latency = true
+[[virtual_devices]]
+name = "Recording"
+channels = 2
+low_latency = false
+"#,
+        )
+        .unwrap();
+        assert!(config.virtual_devices[0].low_latency);
+        assert!(config.virtual_devices[1].low_latency);
+        assert!(!config.virtual_devices[2].low_latency);
+        let raw = stringify_dashboard_config(&config).unwrap();
+        assert_eq!(raw.matches("low_latency").count(), 1);
+        assert!(raw.contains("low_latency = false"));
+        let runtime: Config = toml::from_str(&raw).unwrap();
+        assert_eq!(runtime.virtual_devices, config.virtual_devices);
+        assert_eq!(
+            Config::from(config).virtual_devices,
+            runtime.virtual_devices
+        );
+    }
+
+    #[test]
     fn stringify_omits_engine_when_defaults() {
         let config = DashboardConfig {
+            virtual_devices: Vec::new(),
             engine: EngineConfig::default(),
             devices: Vec::new(),
             routes: Vec::new(),
@@ -389,6 +455,7 @@ mod tests {
     #[test]
     fn stringify_keeps_only_non_default_engine_keys() {
         let config = DashboardConfig {
+            virtual_devices: Vec::new(),
             engine: EngineConfig {
                 sample_rate: 96_000,
                 buffer_size: DEFAULT_BUFFER_SIZE,
@@ -406,6 +473,7 @@ mod tests {
     #[test]
     fn stringify_omits_implicit_devices_but_keeps_custom_or_non_default_devices() {
         let config = DashboardConfig {
+            virtual_devices: Vec::new(),
             engine: EngineConfig::default(),
             devices: vec![
                 DashboardDeviceConfig {
@@ -450,6 +518,7 @@ mod tests {
         non_default.gain_db = -6.0;
         non_default.mute = true;
         let config = DashboardConfig {
+            virtual_devices: Vec::new(),
             engine: EngineConfig::default(),
             devices: Vec::new(),
             routes: vec![route("x", "y"), non_default],
@@ -465,6 +534,7 @@ mod tests {
     #[test]
     fn minified_output_round_trips_through_runtime_validation() {
         let config = DashboardConfig {
+            virtual_devices: Vec::new(),
             engine: EngineConfig::default(),
             devices: vec![DashboardDeviceConfig {
                 name: String::new(),

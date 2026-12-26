@@ -20,6 +20,8 @@ export interface ValidationWarning {
 }
 
 export interface ConfigLoadResponse {
+  supports_virtual_devices: boolean;
+  exists: boolean;
   config: AudiorouterConfig;
   /** Raw TOML text for the editor view. */
   raw: string;
@@ -27,6 +29,7 @@ export interface ConfigLoadResponse {
 }
 
 export interface ConfigSaveRequest {
+  create_only?: boolean;
   config: AudiorouterConfig;
 }
 
@@ -81,7 +84,13 @@ async function fetchJSON<T>(url: string, init?: RequestInit): Promise<T> {
   });
   if (!res.ok) {
     const text = await res.text().catch(() => res.statusText);
-    throw new Error(`${res.status}: ${text}`);
+    let message = text;
+    try {
+      message = (JSON.parse(text) as { error?: string }).error ?? text;
+    } catch {
+      // Some HTTP errors have plain-text bodies.
+    }
+    throw new Error(message || res.statusText);
   }
   return (await res.json()) as T;
 }
@@ -89,10 +98,10 @@ async function fetchJSON<T>(url: string, init?: RequestInit): Promise<T> {
 export const api = {
   loadConfig: () => fetchJSON<ConfigLoadResponse>("/config"),
 
-  saveConfig: (config: AudiorouterConfig) =>
+  saveConfig: (config: AudiorouterConfig, createOnly: boolean) =>
     fetchJSON<ConfigSaveResponse>("/config", {
       method: "PUT",
-      body: JSON.stringify({ config } satisfies ConfigSaveRequest),
+      body: JSON.stringify({ config, create_only: createOnly } satisfies ConfigSaveRequest),
     }),
 
   previewConfig: (config: AudiorouterConfig) =>

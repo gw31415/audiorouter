@@ -58,7 +58,7 @@ export function DeviceNode({ data, selected }: NodeProps) {
 
   // Dim variants: color-mix blends each original hue with the card background
   // to produce an opaque faded color without any transparency.
-  const dimOf = (c: string) => `color-mix(in oklch, ${c} 40%, var(--color-card))`;
+  const dimOf = (c: string) => `color-mix(in oklch, ${c} 82%, var(--color-card))`;
 
   const channelUpColor = unavailable || upDim ? dimOf("var(--color-ar-in)") : "var(--color-ar-in)";
   const channelDownColor =
@@ -75,14 +75,14 @@ export function DeviceNode({ data, selected }: NodeProps) {
   const showOutputHandle = unavailable || d.channels.totalOut > 0 || d.channels.chOut > 0;
 
   // Missing label — shown when the device is not connected
-  const missingLabel = unavailable ? "(device missing)" : null;
+  const missingLabel = unavailable ? "デバイス未検出" : null;
 
   return (
     <div
       className="relative w-[220px] rounded-lg bg-[var(--color-card)] shadow-lg transition-all duration-150"
       style={{
         borderWidth: "1px",
-        borderStyle: "solid",
+        borderStyle: unavailable ? "dashed" : "solid",
         borderColor,
         boxShadow: selected
           ? "0 0 14px var(--color-ring-glow), 0 0 36px var(--color-ring-glow-far)"
@@ -92,6 +92,7 @@ export function DeviceNode({ data, selected }: NodeProps) {
       {/* Output/playback target handle (left) — route.to */}
       {showOutputHandle && (
         <Handle
+          title="出力先"
           id="in"
           type="target"
           position={Position.Left}
@@ -120,18 +121,16 @@ export function DeviceNode({ data, selected }: NodeProps) {
         <div className="min-w-0 flex-1">
           <div className="truncate text-sm font-semibold" style={{ color: nameFgColor }}>
             {/* Show effective name (alias if set, else device name) */}
-            {d.name || d.device}
+            {d.name || d.device || "名前未設定"}
           </div>
           {(() => {
             const subtitle = missingLabel ?? (d.name && d.name !== d.device ? d.device : null);
             return (
               <div
                 className={`truncate text-xs${subtitle ? "" : " invisible"}`}
-                style={
-                  missingLabel
-                    ? { color: "var(--color-ar-disabled)", fontStyle: "italic" }
-                    : { color: "var(--color-muted-foreground)" }
-                }
+                style={{
+                  color: missingLabel ? "var(--color-ar-gain)" : "var(--color-muted-foreground)",
+                }}
               >
                 {subtitle ?? " "}
               </div>
@@ -152,6 +151,7 @@ export function DeviceNode({ data, selected }: NodeProps) {
       {/* Input/capture source handle (right) — route.from */}
       {showInputHandle && (
         <Handle
+          title="入力から出力先へドラッグ"
           id="out"
           type="source"
           position={Position.Right}

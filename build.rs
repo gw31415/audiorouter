@@ -1,4 +1,5 @@
 fn main() {
+    println!("cargo:rerun-if-env-changed=APP_VERSION");
     // If APP_VERSION is explicitly set (e.g. by the release workflow), use it
     // directly.  This avoids a false "dirty" flag caused by the Cargo.toml
     // version-bump that the release workflow performs via set-version.sh.
@@ -23,7 +24,7 @@ fn main() {
 
     // Verify consistency: if a git tag exists, it must match Cargo.toml.
     let git_tag = std::process::Command::new("git")
-        .args(["describe", "--tags", "--abbrev=0"])
+        .args(["describe", "--tags", "--exact-match", "--match", "v[0-9]*"])
         .output()
         .ok()
         .filter(|o| o.status.success())

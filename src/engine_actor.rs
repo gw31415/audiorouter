@@ -80,6 +80,7 @@ fn engine_loop(
     let mut reload_deadline: Option<Instant> = None;
 
     loop {
+        engine.collect_retired();
         // Process pending commands (non-blocking).
         loop {
             match cmd_rx.try_recv() {
@@ -147,11 +148,12 @@ fn engine_loop(
         // Execute pending reload if debounce window has passed.
         if reload_deadline.is_some_and(|d| Instant::now() >= d) {
             reload_deadline = None;
-            match engine.reload() {
+            match reload(&mut engine) {
                 Ok(()) => {
                     let _ = log_tx.send("config reloaded".to_string());
                 }
                 Err(e) => {
+                    tracing::warn!("reload error: {e}");
                     let _ = log_tx.send(format!("reload error: {}", e.message));
                 }
             }
@@ -198,6 +200,18 @@ fn engine_loop(
 
         std::thread::sleep(Duration::from_millis(50));
     }
+}
+
+fn reload(engine: &mut AudioEngine) -> Result<(), crate::error::AppError> {
+    use crate::error::AppError;
+    let path = engine.config_path();
+    let config = crate::config::read_config(path).map_err(|e| AppError::config(e.to_string()))?;
+    let plan = crate::validate::validate_config(config)
+        .map_err(|errors| AppError::config(errors.join("\n")))?;
+    let publication = crate::virtual_devices::begin(path, &plan)?;
+    engine.apply_plan(plan)?;
+    publication.commit();
+    Ok(())
 }
 
 fn update_shared(engine: &AudioEngine, shared: &Arc<RwLock<EngineView>>) {

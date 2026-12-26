@@ -58,35 +58,34 @@ export function RouteEdge({
 
   // ── Path geometry ──────────────────────────────────────────────────
   //
-  // Single cubic bezier from handle to handle.
-  // Three-segment paths cause G2 discontinuities (visible kinks) at the
-  // junction points even when G1-continuous.  A single bezier distributes
-  // the vertical movement of parallelOffset evenly over the full span so
-  // the curve stays smooth everywhere.
-  //
-  // Control-point horizontal reach = 50 % of span (standard S-curve).
-  // Control-point Y is shifted by parallelOffset so parallel routes on the
-  // same pair arc away from each other in the middle.
-  // Both handles are at the exact node handle coordinates. ✓
+  // A return route between stacked devices would otherwise run behind the
+  // nodes and share a midpoint with the outgoing route. Give each direction
+  // a separate lane between the nodes, with turns outside their bounds.
   const span = targetX - sourceX;
   const cpX = Math.abs(span) * 0.5;
-  const edgePath = [
-    `M ${sourceX} ${sourceY}`,
-    `C ${sourceX + cpX} ${sourceY + parallelOffset}`,
-    `  ${targetX - cpX} ${targetY + parallelOffset}`,
-    `  ${targetX} ${targetY}`,
-  ].join(" ");
-
-  // Exact bezier midpoint at t = 0.5:
-  //   x = ⅛·P0 + ⅜·CP1 + ⅜·CP2 + ⅛·P3
-  //     = (sourceX + targetX) / 2  (symmetric control points)
-  //   y = (sourceY + targetY) / 2 + 0.75 · parallelOffset
+  const stacked = span < 0 && Math.abs(targetY - sourceY) >= 125;
   const gainLabelX = (sourceX + targetX) / 2;
-  const gainLabelY = (sourceY + targetY) / 2 + parallelOffset * 0.75;
+  const middle = (sourceY + targetY) / 2;
+  const lane = Math.sign(sourceY - targetY) * 16;
+  const gainLabelY = middle + (stacked ? lane + parallelOffset : parallelOffset * 0.75);
+  const bend = 72;
+  const edgePath = stacked
+    ? [
+        `M ${sourceX} ${sourceY}`,
+        `C ${sourceX + bend} ${sourceY} ${sourceX + bend} ${gainLabelY} ${sourceX} ${gainLabelY}`,
+        `H ${targetX}`,
+        `C ${targetX - bend} ${gainLabelY} ${targetX - bend} ${targetY} ${targetX} ${targetY}`,
+      ].join(" ")
+    : [
+        `M ${sourceX} ${sourceY}`,
+        `C ${sourceX + cpX} ${sourceY + parallelOffset}`,
+        `  ${targetX - cpX} ${targetY + parallelOffset}`,
+        `  ${targetX} ${targetY}`,
+      ].join(" ");
 
   // Channel label X: small fixed inset from each handle (capped so labels
   // stay on the correct side for very short edges).
-  const labelInset = Math.min(44, Math.abs(span) * 0.2);
+  const labelInset = stacked ? 30 : Math.min(44, Math.abs(span) * 0.2);
   const srcLabelX = sourceX + labelInset;
   const tgtLabelX = targetX - labelInset;
 
@@ -143,10 +142,9 @@ export function RouteEdge({
   // ── Colors ─────────────────────────────────────────────────────────
   // Dim variants: color-mix blends the original hue with the background
   // to produce an opaque faded color that doesn't bleed underlying objects.
-  const dimRoute = "color-mix(in oklch, var(--color-ar-route) 40%, var(--color-background))";
-  const dimIn = "color-mix(in oklch, var(--color-ar-in)    40%, var(--color-card))";
-  const dimOut = "color-mix(in oklch, var(--color-ar-out)   40%, var(--color-card))";
-  const dimGain = "color-mix(in oklch, var(--color-ar-gain)  40%, var(--color-card))";
+  const dimRoute = "color-mix(in oklch, var(--color-ar-route) 68%, var(--color-background))";
+  const dimIn = "color-mix(in oklch, var(--color-ar-in) 84%, var(--color-card))";
+  const dimOut = "color-mix(in oklch, var(--color-ar-out) 84%, var(--color-card))";
 
   const selectedColor = dim ? "var(--color-ring-dim)" : "var(--color-ring)";
   const strokeColor = selected ? selectedColor : dim ? dimRoute : "var(--color-ar-route)";
@@ -221,8 +219,6 @@ export function RouteEdge({
           disabled={disabled}
           selected={selected ?? false}
           selectedColor={selectedColor}
-          dimGain={dimGain}
-          routeColor={strokeColor}
           edgeId={id}
         />
 
@@ -256,12 +252,12 @@ function channelFmt(channels: number[]): string {
 // channel labels, but interactive.
 //
 //   click         → toggle mute
-//   drag ↕        → adjust gain (-20 … +20 dB, 0.5 dB steps)
+//   drag ↕        → adjust gain (-60 … +20 dB, 0.5 dB steps)
 //   wheel         → fine-adjust gain (1 dB steps)
 //
 // Click vs drag is disambiguated by a 3px movement threshold.
 
-const GAIN_MIN = -20;
+const GAIN_MIN = -60;
 const GAIN_MAX = 20;
 const DRAG_THRESHOLD = 3;
 
@@ -274,8 +270,6 @@ interface GainLabelProps {
   disabled: boolean;
   selected: boolean;
   selectedColor: string;
-  dimGain: string;
-  routeColor: string;
   edgeId: string;
 }
 
@@ -288,8 +282,6 @@ function GainLabel({
   disabled,
   selected,
   selectedColor,
-  dimGain,
-  routeColor,
   edgeId,
 }: GainLabelProps) {
   const update = useRouteUpdate();
@@ -349,29 +341,24 @@ function GainLabel({
     [edgeId, gainDb, disabled, update],
   );
 
-  const dim = disabled || mute;
   const textColor = disabled
-    ? "var(--color-ar-disabled)"
+    ? "var(--color-muted-foreground)"
     : mute
       ? "var(--color-ar-clip)"
       : selected
         ? selectedColor
-        : dim
-          ? dimGain
-          : "var(--color-ar-gain)";
-
-  // 0 dB + not mute + not disabled → show a dot in the route color
-  const isDot = gainDb === 0 && !mute && !disabled;
-  // Dot uses the same color as the edge path
-  const dotColor = selected ? selectedColor : dim ? dimGain : routeColor;
+        : "var(--color-ar-gain)";
 
   return (
     <div
       className="nodrag nopan absolute cursor-ns-resize"
+      title="クリックでミュート切替・上下ドラッグでゲイン調整"
       onPointerDown={onPointerDown}
       onPointerMove={onPointerMove}
       onPointerUp={onPointerUp}
-      onPointerCancel={onPointerUp}
+      onPointerCancel={() => {
+        dragRef.current = null;
+      }}
       onWheel={onWheel}
       style={{
         transform: `translate(-50%, -50%) translate(${x}px, ${y}px)`,
@@ -379,20 +366,16 @@ function GainLabel({
         userSelect: "none",
       }}
     >
-      {isDot ? (
-        <div className="rounded-full" style={{ width: 8, height: 8, background: dotColor }} />
-      ) : (
-        <div
-          className="rounded px-1.5 py-0.5 font-mono text-[11px]"
-          style={{
-            color: textColor,
-            background: "var(--color-card)",
-            fontWeight: 600,
-          }}
-        >
-          {label}
-        </div>
-      )}
+      <div
+        className="rounded px-1.5 py-0.5 font-mono text-[11px]"
+        style={{
+          color: textColor,
+          background: "var(--color-card)",
+          fontWeight: 600,
+        }}
+      >
+        {label}
+      </div>
     </div>
   );
 }

@@ -94,7 +94,13 @@ jobs:
         run: |
           mkdir -p dist
           cp target/${{ matrix.target }}/release/audiorouter dist/
-          tar czf audiorouter-${{ matrix.target }}.tar.gz -C dist audiorouter
+          if [ "$RUNNER_OS" = macOS ]; then
+            driver/test.sh
+            cp -R driver/build/AudioRouter.driver dist/
+            mkdir -p dist/scripts
+            cp scripts/install-driver.sh dist/scripts/
+          fi
+          tar czf audiorouter-${{ matrix.target }}.tar.gz -C dist .
 
       - name: Package (Windows)
         if: matrix.archive == 'zip'

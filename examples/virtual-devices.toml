@@ -1,0 +1,15 @@
+# macOS: choose "Program" as a player's output and "Stream" as a recorder's input.
+# The player sends stereo audio through this route without using the speakers.
+[[virtual_devices]]
+name = "Program"
+channels = 2
+
+[[virtual_devices]]
+name = "Stream"
+channels = 2
+
+[[routes]]
+from = "Program"
+to = "Stream"
+from_channels = [1, 2]
+to_channels = [1, 2]

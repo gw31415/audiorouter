@@ -247,7 +247,38 @@ impl Drop for Library {
     }
 }
 
-pub(crate) struct Processor {
+// A local loopback needs the existing channel mix only. It never loads a
+// library and still uses the same exclusive-writer gate and HAL fallback.
+pub(crate) enum Processor {
+    Loopback,
+    External(ExternalProcessor),
+}
+
+impl Processor {
+    pub fn selector(&self) -> u32 {
+        match self {
+            Self::Loopback => 0,
+            Self::External(provider) => provider.selector,
+        }
+    }
+
+    pub fn latency_frames(&self) -> usize {
+        match self {
+            Self::Loopback => 0,
+            Self::External(provider) => provider.latency as usize,
+        }
+    }
+
+    pub fn process(&mut self, samples: &mut [f32], params: &[u8]) {
+        match self {
+            Self::Loopback if params.is_empty() => samples.fill(0.),
+            Self::Loopback => (),
+            Self::External(provider) => provider.process(samples, params),
+        }
+    }
+}
+
+pub(crate) struct ExternalProcessor {
     _library: Library,
     context: NonNull<c_void>,
     render: Process,
@@ -260,17 +291,9 @@ pub(crate) struct Processor {
 
 // SAFETY: ABI v1 contexts allow exclusive transfer between threads.
 // Calls require &mut self and the context is never shared.
-unsafe impl Send for Processor {}
+unsafe impl Send for ExternalProcessor {}
 
-impl Processor {
-    pub fn selector(&self) -> u32 {
-        self.selector
-    }
-
-    pub fn latency_frames(&self) -> usize {
-        self.latency as usize
-    }
-
+impl ExternalProcessor {
     pub fn process(&mut self, samples: &mut [f32], params: &[u8]) {
         let Ok(len) = u32::try_from(params.len()) else {
             samples.fill(0.);
@@ -296,7 +319,7 @@ impl Processor {
     }
 }
 
-impl Drop for Processor {
+impl Drop for ExternalProcessor {
     fn drop(&mut self) {
         // SAFETY: unique successful create, destroyed before dropping _library.
         unsafe {
@@ -319,6 +342,11 @@ pub(crate) fn load(
         || max_frames == 0
     {
         return None;
+    }
+    if driver_bundle_id == crate::virtual_devices::BUNDLE_ID
+        && uid.starts_with(crate::virtual_devices::UID_PREFIX)
+    {
+        return Some(Processor::Loopback);
     }
     let max_samples = (channels as usize).checked_mul(max_frames as usize)?;
     // Probe just one fixed relative name per top-level application. No device,
@@ -371,7 +399,7 @@ pub(crate) fn load(
                     destroy(context.as_ptr());
                     return None;
                 }
-                Some(Processor {
+                Some(Processor::External(ExternalProcessor {
                     _library: lib,
                     context,
                     render,
@@ -380,7 +408,7 @@ pub(crate) fn load(
                     latency,
                     channels: channels as usize,
                     max_samples,
-                })
+                }))
             }
         })
 }
@@ -388,6 +416,25 @@ pub(crate) fn load(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn built_in_monitor_needs_no_provider_or_warmup() {
+        let mut p = load(
+            "dev.amas.audiorouter.0123456789abcdef.Test",
+            crate::virtual_devices::BUNDLE_ID,
+            48000,
+            2,
+            15,
+        )
+        .unwrap();
+        assert_eq!(p.latency_frames(), 0);
+        assert_eq!(p.selector(), 0);
+        let mut block = [0.125, -0.75];
+        p.process(&mut block, &[1]);
+        assert_eq!(block, [0.125, -0.75]);
+        p.process(&mut block, &[]);
+        assert_eq!(block, [0., 0.]);
+    }
 
     #[test]
     fn rejects_unrelated_or_malformed_manifests() {

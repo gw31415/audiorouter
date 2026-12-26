@@ -355,6 +355,14 @@ pub fn resolve_devices(
         crate::error::AppError::runtime(format!("failed to enumerate output devices: {e}"))
     })?;
 
+    // Never fall back to a same-named physical device when a declared
+    // loopback is missing or the system inventory is changing.
+    let matches = |d: &Device, name: &str| {
+        d.to_string() == name
+            && (!plan.config.virtual_devices.iter().any(|v| v.name == name)
+                || d.id()
+                    .is_ok_and(|uid| uid.id().starts_with("dev.amas.audiorouter.")))
+    };
     let sample_rate = plan.config.engine.sample_rate;
 
     let mut resolved: HashMap<String, ResolvedDevice> = HashMap::new();
@@ -369,7 +377,7 @@ pub fn resolve_devices(
     for role in &plan.devices {
         let dev_name = &role.device;
 
-        if role.needs_input && !input_devices.iter().any(|d| &d.to_string() == dev_name) {
+        if role.needs_input && !input_devices.iter().any(|d| matches(d, dev_name)) {
             unavailable_inputs.insert(role.name.clone());
             connect_warnings.push(format!(
                 "device \"{}\" (\"{}\") is not currently connected as input; related routes disabled",
@@ -377,7 +385,7 @@ pub fn resolve_devices(
             ));
         }
 
-        if role.needs_output && !output_devices.iter().any(|d| &d.to_string() == dev_name) {
+        if role.needs_output && !output_devices.iter().any(|d| matches(d, dev_name)) {
             unavailable_outputs.insert(role.name.clone());
             connect_warnings.push(format!(
                 "device \"{}\" (\"{}\") is not currently connected as output; related routes disabled",
@@ -464,7 +472,7 @@ pub fn resolve_devices(
         };
 
         if needs_input {
-            let Some(d) = input_devices.iter().find(|d| &d.to_string() == dev_name) else {
+            let Some(d) = input_devices.iter().find(|d| matches(d, dev_name)) else {
                 continue;
             };
             let settings = negotiate(d, true, required_input_channels)?;
@@ -475,7 +483,7 @@ pub fn resolve_devices(
         }
 
         if needs_output {
-            let Some(d) = output_devices.iter().find(|d| &d.to_string() == dev_name) else {
+            let Some(d) = output_devices.iter().find(|d| matches(d, dev_name)) else {
                 continue;
             };
             let settings = negotiate(d, false, required_output_channels)?;
@@ -490,8 +498,8 @@ pub fn resolve_devices(
             if unavailable_inputs.contains(&role.name) || unavailable_outputs.contains(&role.name) {
                 continue;
             }
-            let found_as_input = input_devices.iter().any(|d| &d.to_string() == dev_name);
-            let found_as_output = output_devices.iter().any(|d| &d.to_string() == dev_name);
+            let found_as_input = input_devices.iter().any(|d| matches(d, dev_name));
+            let found_as_output = output_devices.iter().any(|d| matches(d, dev_name));
             if !found_as_input && !found_as_output {
                 connect_warnings.push(format!(
                     "device \"{}\" (\"{}\") is not currently connected",
@@ -503,13 +511,13 @@ pub fn resolve_devices(
 
         // Probe physical channel counts for the unused direction (display only, never fails).
         if max_in_ch == 0
-            && let Some(d) = input_devices.iter().find(|d| &d.to_string() == dev_name)
+            && let Some(d) = input_devices.iter().find(|d| matches(d, dev_name))
         {
             max_in_ch = max_channels(d, true).unwrap_or(0);
             pref_in_ch = preferred_channels(d, true);
         }
         if max_out_ch == 0
-            && let Some(d) = output_devices.iter().find(|d| &d.to_string() == dev_name)
+            && let Some(d) = output_devices.iter().find(|d| matches(d, dev_name))
         {
             max_out_ch = max_channels(d, false).unwrap_or(0);
             pref_out_ch = preferred_channels(d, false);
@@ -812,6 +820,7 @@ mod tests {
             ("other", "sink"),
         ];
         let config = crate::Config {
+            virtual_devices: vec![],
             engine: Default::default(),
             devices: vec![],
             routes: routes
