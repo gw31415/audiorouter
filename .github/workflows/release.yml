@@ -64,6 +64,33 @@ jobs:
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y libasound2-dev libxkbcommon-x11-dev libwayland-dev libvulkan-dev libfontconfig1-dev libxcb1-dev libx11-xcb-dev libxkbcommon-dev libx11-dev libclang-dev libssl-dev
 
+      - name: Select Xcode 26 (macOS)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          xcode=$(python3 - <<'PYTHON'
+          import re
+          from pathlib import Path
+
+          versions = {}
+          for app in Path("/Applications").glob("Xcode_26*.app"):
+              match = re.fullmatch(r"Xcode_(26(?:\.\d+)*)\.app", app.name)
+              if match:
+                  versions[tuple(map(int, match[1].split(".")))] = app
+          if not versions:
+              raise SystemExit("No stable Xcode 26 installation found")
+          print(versions[max(versions)])
+          PYTHON
+          )
+          export DEVELOPER_DIR="$xcode/Contents/Developer"
+          xcodebuild -version
+          sdk=$(xcrun --sdk macosx --show-sdk-version)
+          echo "macOS SDK $sdk"
+          test "${sdk%%.*}" -ge 26
+          echo "DEVELOPER_DIR=$DEVELOPER_DIR" >> "$GITHUB_ENV"
+          echo "MACOSX_DEPLOYMENT_TARGET=15.0" >> "$GITHUB_ENV"
+
       - name: Install Rust target
         run: rustup target add ${{ matrix.target }}
 
