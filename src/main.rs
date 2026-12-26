@@ -5,6 +5,8 @@ mod cli;
 #[cfg(target_os = "macos")]
 mod direct_monitor;
 mod engine_actor;
+#[cfg(target_os = "macos")]
+mod inline_loader;
 pub use audiorouter_core::{RuntimeSnapshot, RuntimeState, config, devices, error, validate};
 mod graph;
 mod log_buffer;

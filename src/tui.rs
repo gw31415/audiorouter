@@ -346,7 +346,7 @@ fn draw(
                 resolved,
                 start_time,
                 config_path,
-                meter_bank.direct.load(std::sync::atomic::Ordering::Relaxed),
+                meter_bank.monitor_label(),
             );
             draw_routing_graph(
                 f,
@@ -382,7 +382,7 @@ fn draw_status_bar(
     resolved: &crate::devices::ResolvedAudioDevices,
     start_time: Instant,
     config_path: &std::path::Path,
-    direct: bool,
+    monitor_label: &str,
 ) {
     let elapsed = start_time.elapsed();
     let mins = elapsed.as_secs() / 60;
@@ -393,7 +393,7 @@ fn draw_status_bar(
         "  \u{2502}  \u{1f3b5} {}kHz  \u{2502}  \u{1f39a} buf {}{}  \u{2502}  \u{23f1} {}m{:02}s  \u{2502}  \u{1f517} {}/{} ",
         plan.config.engine.sample_rate / 1000,
         resolved.buffer_label(),
-        if direct { " Direct" } else { "" },
+        monitor_label,
         mins,
         secs,
         resolved.active_route_count(plan),
@@ -454,11 +454,7 @@ fn draw_compact(
     let mut lines = vec![Line::from(Span::styled(
         format!(
             "audiorouter{} · {}/{} routes · {} Hz · ↑{}s",
-            if meter_bank.direct.load(std::sync::atomic::Ordering::Relaxed) {
-                " Direct"
-            } else {
-                ""
-            },
+            meter_bank.monitor_label(),
             resolved.active_route_count(plan),
             plan.routes.len(),
             plan.config.engine.sample_rate,

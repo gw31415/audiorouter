@@ -24,6 +24,10 @@ use crate::meter::MeterBank;
 use crate::mixer::{db_to_linear, hard_limit_buffer, mix_route_interleaved};
 use crate::validate::ValidatedConfig;
 
+#[cfg(target_os = "macos")]
+#[path = "inline_monitor.rs"]
+mod inline_monitor;
+
 // ─── AudioEngine ───────────────────────────────────────────────────────────
 
 /// The audio engine owns all streams and ring buffers for a single plan.
@@ -36,6 +40,8 @@ pub struct AudioEngine {
     config_path: PathBuf,
     #[cfg(target_os = "macos")]
     monitors: Vec<crate::direct_monitor::Monitor>,
+    #[cfg(target_os = "macos")]
+    inline: Vec<inline_monitor::Control>,
     input_streams: Option<Vec<Stream>>,
     output_streams: Option<Vec<Stream>>,
     meter_bank: Arc<MeterBank>,
@@ -103,6 +109,8 @@ impl AudioEngine {
             config_path: config_path.to_path_buf(),
             #[cfg(target_os = "macos")]
             monitors: Vec::new(),
+            #[cfg(target_os = "macos")]
+            inline: Vec::new(),
             input_streams: None,
             output_streams: None,
             meter_bank,
@@ -262,7 +270,19 @@ impl AudioEngine {
     }
 
     #[cfg(target_os = "macos")]
+    pub fn refresh_inline(&mut self) {
+        let mut active = false;
+        for control in &mut self.inline {
+            active |= control.refresh();
+        }
+        self.meter_bank.inline.store(active, Ordering::Relaxed);
+    }
+
+    #[cfg(target_os = "macos")]
     pub fn poll_monitors(&mut self) {
+        for control in &self.inline {
+            control.report();
+        }
         let mut direct = false;
         for monitor in &mut self.monitors {
             direct |= monitor.poll();
@@ -275,6 +295,9 @@ impl AudioEngine {
         // Drop output first, then input, to minimise clicks.
         #[cfg(target_os = "macos")]
         self.monitors.clear();
+        #[cfg(target_os = "macos")]
+        self.inline.clear();
+        self.meter_bank.inline.store(false, Ordering::Relaxed);
         self.meter_bank.direct.store(false, Ordering::Relaxed);
         self.output_streams.take();
         self.input_streams.take();
@@ -355,6 +378,10 @@ impl AudioEngine {
             );
         }
 
+        #[cfg(target_os = "macos")]
+        let mut inline =
+            inline_monitor::Plan::discover(&self.plan, &self.resolved, &mut remaining_samples);
+
         // ─── Open input streams ─────────────────────────────────────────
         for resolved_dev in self.resolved.devices.values() {
             let Some(device) = &resolved_dev.input else {
@@ -391,6 +418,8 @@ impl AudioEngine {
                 stream_config,
                 sample_format,
                 producers,
+                #[cfg(target_os = "macos")]
+                inline.taps.remove(alias).unwrap_or_default(),
                 alias.to_string(),
                 resolved_dev.preferred_input_channels as usize,
                 self.meter_bank.clone(),
@@ -428,20 +457,17 @@ impl AudioEngine {
             let out_channels = usize::from(stream_config.channels);
 
             let mut consumers: Vec<ConsumerEntry> = Vec::new();
+            #[cfg(target_os = "macos")]
+            let mut alternates = Vec::new();
             let mut route_meta: Vec<RouteMixMeta> = Vec::new();
             for &ri in &route_indices {
+                #[cfg(target_os = "macos")]
+                if let Some(mut switch) = inline.returns.remove(&ri) {
+                    switch.index = consumers.len();
+                    alternates.push(switch);
+                }
                 consumers.push(route_consumers.remove(&ri).unwrap());
-
-                let route = &self.plan.routes[ri];
-                route_meta.push(RouteMixMeta {
-                    from_channels: route.from_channels.clone(),
-                    to_channels: route.to_channels.clone(),
-                    gain: if route.mute {
-                        0.0
-                    } else {
-                        db_to_linear(route.gain_db)
-                    },
-                });
+                route_meta.push(RouteMixMeta::from(&self.plan.routes[ri]));
             }
 
             let limiter = self
@@ -456,6 +482,8 @@ impl AudioEngine {
                 sample_format,
                 out_channels,
                 consumers,
+                #[cfg(target_os = "macos")]
+                alternates,
                 route_meta,
                 limiter,
                 alias.to_string(),
@@ -528,6 +556,7 @@ impl AudioEngine {
         }
         #[cfg(target_os = "macos")]
         {
+            self.inline = inline.controls;
             self.monitors = crate::direct_monitor::Monitor::open(&self.plan, &self.resolved);
         }
         Ok(())
@@ -549,6 +578,20 @@ struct RouteMixMeta {
     from_channels: Vec<usize>,
     to_channels: Vec<usize>,
     gain: f32,
+}
+
+impl From<&crate::validate::ValidatedRoute> for RouteMixMeta {
+    fn from(route: &crate::validate::ValidatedRoute) -> Self {
+        Self {
+            from_channels: route.from_channels.clone(),
+            to_channels: route.to_channels.clone(),
+            gain: if route.mute {
+                0.0
+            } else {
+                db_to_linear(route.gain_db)
+            },
+        }
+    }
 }
 
 /// Consumer side of a per-route ring buffer.
@@ -610,7 +653,19 @@ struct RouteProducer {
     input_frames: Arc<AtomicUsize>,
 }
 
+impl RouteProducer {
+    fn period(&self, frames: usize) {
+        // Preserve full device periods across integer conversion chunks.
+        let previous = self.input_frames.load(Ordering::Relaxed);
+        if frames > previous || (frames < previous && self.producer.is_empty()) {
+            self.input_frames.store(frames, Ordering::Relaxed);
+        }
+    }
+}
+
 struct InputState {
+    #[cfg(target_os = "macos")]
+    taps: Vec<inline_monitor::Tap>,
     producers: Vec<RouteProducer>,
     channels: usize,
     meters: StreamMeters,
@@ -620,13 +675,11 @@ impl InputState {
     fn begin_block(&self, frames: usize) {
         self.meters.input_callback(frames);
         for route in &self.producers {
-            // Publish the device period, not the size of a conversion scratch chunk.
-            // A shorter block must not make a preceding burst look stale.
-            // Relearn a smaller period once that output has caught up.
-            let previous = route.input_frames.load(Ordering::Relaxed);
-            if frames > previous || (frames < previous && route.producer.is_empty()) {
-                route.input_frames.store(frames, Ordering::Relaxed);
-            }
+            route.period(frames);
+        }
+        #[cfg(target_os = "macos")]
+        for tap in &self.taps {
+            tap.period(frames);
         }
     }
 
@@ -639,6 +692,10 @@ impl InputState {
                 self.meters
                     .dropped((samples.len() - written) / self.channels);
             }
+        }
+        #[cfg(target_os = "macos")]
+        for tap in &mut self.taps {
+            tap.push(samples, self.channels, &self.meters);
         }
         self.meters.update(samples);
     }
@@ -672,6 +729,7 @@ fn build_input_stream(
     config: StreamConfig,
     sample_format: SampleFormat,
     producers: Vec<RouteProducer>,
+    #[cfg(target_os = "macos")] taps: Vec<inline_monitor::Tap>,
     device_alias: String,
     preferred_channels: usize,
     meter_bank: Arc<MeterBank>,
@@ -679,6 +737,8 @@ fn build_input_stream(
 ) -> Result<Stream, cpal::Error> {
     let channels = config.channels as usize;
     let mut state = InputState {
+        #[cfg(target_os = "macos")]
+        taps,
         producers,
         channels,
         meters: StreamMeters::new(&meter_bank, &device_alias, channels, preferred_channels),
@@ -714,6 +774,8 @@ fn build_input_stream(
 // ─── Output stream ───────────────────────────────────────────────────────
 
 struct OutputState {
+    #[cfg(target_os = "macos")]
+    alternates: Vec<inline_monitor::Alternate>,
     consumers: Vec<ConsumerEntry>,
     routes: Vec<RouteMixMeta>,
     channels: usize,
@@ -780,6 +842,10 @@ impl ConsumerEntry {
 impl OutputState {
     fn begin_block(&mut self, frames: usize) {
         self.meters.output_callback(frames);
+        #[cfg(target_os = "macos")]
+        for alt in &mut self.alternates {
+            alt.select(&mut self.consumers[alt.index], frames);
+        }
         for route in &mut self.consumers {
             let queued = route.consumer.occupied_len() / route.channels;
             // Allow one jitter period, plus a partial burst for unequal periods.
@@ -868,6 +934,7 @@ fn build_output_stream(
     sample_format: SampleFormat,
     out_channels: usize,
     consumers: Vec<ConsumerEntry>,
+    #[cfg(target_os = "macos")] alternates: Vec<inline_monitor::Alternate>,
     route_meta: Vec<RouteMixMeta>,
     limiter: bool,
     device_alias: String,
@@ -876,6 +943,8 @@ fn build_output_stream(
     buffer_frames: usize,
 ) -> Result<Stream, cpal::Error> {
     let mut state = OutputState {
+        #[cfg(target_os = "macos")]
+        alternates,
         consumers,
         routes: route_meta,
         channels: out_channels,
@@ -966,6 +1035,8 @@ mod callback_tests {
     fn streams(count: usize) -> (InputState, Vec<OutputState>) {
         let meters = || StreamMeters::new(&MeterBank::empty(), "test", 2, 2);
         let mut input = InputState {
+            #[cfg(target_os = "macos")]
+            taps: Vec::new(),
             producers: vec![],
             channels: 2,
             meters: meters(),
@@ -979,6 +1050,8 @@ mod callback_tests {
                     input_frames: input_frames.clone(),
                 });
                 OutputState {
+                    #[cfg(target_os = "macos")]
+                    alternates: Vec::new(),
                     consumers: vec![ConsumerEntry {
                         consumer,
                         channels: 2,

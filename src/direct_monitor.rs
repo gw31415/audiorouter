@@ -12,7 +12,7 @@ use std::ptr::{NonNull, null, null_mut};
 
 use crate::{devices::ResolvedAudioDevices, validate::ValidatedConfig};
 
-const fn address(selector: u32) -> AudioObjectPropertyAddress {
+pub(crate) const fn address(selector: u32) -> AudioObjectPropertyAddress {
     AudioObjectPropertyAddress {
         mSelector: selector,
         mScope: kAudioObjectPropertyScopeGlobal,
@@ -22,7 +22,7 @@ const fn address(selector: u32) -> AudioObjectPropertyAddress {
 const MONITOR: AudioObjectPropertyAddress = address(u32::from_be_bytes(*b"dmon"));
 const PTR_SIZE: u32 = size_of::<*const CFType>() as u32;
 
-fn device_id(uid: &str) -> Option<u32> {
+pub(crate) fn device_id(uid: &str) -> Option<u32> {
     let name = CFString::from_str(uid);
     let ptr = CFRetained::as_ptr(&name);
     let mut id = 0u32;
@@ -65,7 +65,7 @@ impl Status {
 
 // The same fourcc might refer to an unrelated scalar on a different device.
 // Require the HAL custom-property descriptor before interpreting any CF pointer.
-fn advertises_monitor(id: u32) -> bool {
+pub(crate) fn advertises(id: u32, selector: u32) -> bool {
     let list = address(u32::from_be_bytes(*b"cust"));
     let mut entries = [[0u32; 3]; 128];
     let mut size = size_of_val(&entries) as u32;
@@ -84,11 +84,7 @@ fn advertises_monitor(id: u32) -> bool {
     err == 0
         && size.is_multiple_of(12)
         && size as usize <= size_of_val(&entries)
-        && entries[..size as usize / 12].contains(&[
-            MONITOR.mSelector,
-            u32::from_be_bytes(*b"plst"),
-            0,
-        ])
+        && entries[..size as usize / 12].contains(&[selector, u32::from_be_bytes(*b"plst"), 0])
 }
 
 fn is_bridge<'a>(alias: &str, routes: impl Iterator<Item = (&'a str, &'a str)>) -> bool {
@@ -102,15 +98,15 @@ fn is_bridge<'a>(alias: &str, routes: impl Iterator<Item = (&'a str, &'a str)>) 
     incoming && outgoing
 }
 
-fn read(id: u32) -> Option<Status> {
+pub(crate) fn data_property(id: u32, selector: u32, max: usize) -> Option<Vec<u8>> {
     let mut ptr: *mut CFType = null_mut();
     let mut size = PTR_SIZE;
-    // SAFETY: dmon is a CFPropertyList custom property. HAL returns a
+    // SAFETY: caller checked the CFPropertyList descriptor. HAL returns a
     // retained reference. Check both the dynamic type and exact wire format.
     let err = unsafe {
         AudioObjectGetPropertyData(
             id,
-            NonNull::from(&MONITOR),
+            NonNull::from(&address(selector)),
             0,
             null(),
             NonNull::from(&mut size),
@@ -122,10 +118,14 @@ fn read(id: u32) -> Option<Status> {
     }
     let value = unsafe { CFRetained::from_raw(NonNull::new(ptr)?) };
     let data = value.downcast_ref::<CFData>()?;
-    if data.len() != 16 {
+    if data.len() > max {
         return None;
     }
-    Status::parse(&data.to_vec())
+    Some(data.to_vec())
+}
+
+fn read(id: u32) -> Option<Status> {
+    Status::parse(&data_property(id, MONITOR.mSelector, 16)?)
 }
 
 fn request(id: u32, enable: bool) -> bool {
@@ -190,7 +190,7 @@ impl Monitor {
             // SAFETY: a global address on a live device. Unsupported devices
             // are never written to, even if the selector happens to collide.
             if !unsafe { AudioObjectHasProperty(id, NonNull::from(&MONITOR)) }
-                || !advertises_monitor(id)
+                || !advertises(id, MONITOR.mSelector)
             {
                 continue;
             }

@@ -382,12 +382,23 @@ fn fixed_to_lin(x: usize) -> f32 {
 /// keyed by `"device_alias:channel_1based"` (e.g. `"vt4:3"`).
 pub struct MeterBank {
     pub direct: AtomicBool,
+    pub inline: AtomicBool,
     enabled: Arc<AtomicBool>,
     counters: Arc<RouteCounters>,
     pub meters: Vec<(String, Arc<ChannelMeter>)>,
 }
 
 impl MeterBank {
+    pub fn monitor_label(&self) -> &'static str {
+        if self.inline.load(Ordering::Relaxed) {
+            " Inline"
+        } else if self.direct.load(Ordering::Relaxed) {
+            " Direct"
+        } else {
+            ""
+        }
+    }
+
     // A callback from an old generation only signals its own bank.
     pub fn invalidate_streams(&self) {
         self.counters.invalidated.store(true, Ordering::Relaxed);
@@ -434,6 +445,7 @@ impl MeterBank {
             enabled: Default::default(),
             counters: Default::default(),
             direct: Default::default(),
+            inline: Default::default(),
             meters: vec![],
         }
     }
@@ -484,6 +496,7 @@ impl MeterBank {
         Self {
             meters,
             direct: Default::default(),
+            inline: Default::default(),
             enabled: Default::default(),
             counters: Default::default(),
         }

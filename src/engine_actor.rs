@@ -105,6 +105,9 @@ fn engine_loop(
             }
         }
 
+        #[cfg(target_os = "macos")]
+        engine.refresh_inline();
+
         // Config file changed on disk?
         if config_watcher.poll() {
             let _ = log_tx.send("config file changed on disk".to_string());

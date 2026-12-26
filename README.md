@@ -340,10 +340,10 @@ the sizes reported by the streams when available. If audio crackles, set
 `buffer_size` to 32, 64 or 128 to request that size explicitly. On macOS,
 changing the device buffer size can affect other apps using it.
 
-On macOS, routing into and back out of a compatible device automatically
-requests [direct monitoring](docs/src/reference/direct-monitor.md). The TUI
-shows `Direct` when the device is delivering a newer postmix block. No
-configuration changes are required.
+On macOS, compatible [monitor paths](docs/src/reference/direct-monitor.md)
+activate automatically. `Inline` renders the monitor locally with a signed
+provider while a call can keep using the virtual mic. `Direct` indicates
+an early block returned by the device. The usual routes work in all modes.
 
 #### `[[devices]]`
 
