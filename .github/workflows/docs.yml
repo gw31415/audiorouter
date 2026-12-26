@@ -26,9 +26,12 @@ jobs:
       - uses: actions/checkout@v6
 
       - name: Install mdBook
-        uses: peaceiris/actions-mdbook@a6f333f62c4b46ed5190d00cab3b7f9a6996274c # main (Node 24)
-        with:
-          mdbook-version: "0.4.51"
+        working-directory: ${{ runner.temp }}
+        run: |
+          curl -fsSL --retry 3 https://github.com/rust-lang/mdBook/releases/download/v0.4.51/mdbook-v0.4.51-x86_64-unknown-linux-gnu.tar.gz -o mdbook.tar.gz
+          echo "d611bcde080f1ab9932ca1724197ac2c23bb8c5d64581bb5da238bfbb4d39184  mdbook.tar.gz" | sha256sum --check
+          tar -xzf mdbook.tar.gz mdbook
+          echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
 
       - name: Build
         working-directory: docs

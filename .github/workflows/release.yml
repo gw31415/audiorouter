@@ -1,20 +1,28 @@
 name: Release
 
 on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing release tag to rebuild (e.g. v0.3.0)
+        type: string
+        required: true
   push:
     tags:
       - "v*"
 
 concurrency:
-  group: release-${{ github.ref }}
+  group: release-${{ inputs.tag || github.ref_name }}
   cancel-in-progress: true
 
 env:
+  RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
   CARGO_TERM_COLOR: always
 
 jobs:
   # ── Build cross-platform binaries ──────────────────────────────────
   build:
+    if: github.event_name == 'push' || (github.ref == 'refs/heads/main' && startsWith(inputs.tag, 'v'))
     name: Build ${{ matrix.target }}
     runs-on: ${{ matrix.os }}
     strategy:
@@ -43,30 +51,29 @@ jobs:
     steps:
       - uses: actions/checkout@v5
         with:
+          ref: refs/tags/${{ env.RELEASE_TAG }}
           fetch-depth: 0   # needed so git describe resolves the tag in build.rs
 
       - name: Set version env
         shell: bash
         run: |
-          VERSION="${GITHUB_REF_NAME#v}"
+          VERSION="${RELEASE_TAG#v}"
           echo "APP_VERSION=${VERSION}" >> "$GITHUB_ENV"
 
       - name: Install ALSA headers (Linux)
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y libasound2-dev
 
-      - name: Setup pnpm
-        uses: pnpm/action-setup@v6.1.0
-        with:
-          version: 11.9.0
-
       - name: Setup Node
         uses: actions/setup-node@v6
         with:
           package-manager-cache: false
           node-version: 24
-          cache: pnpm
-          cache-dependency-path: crates/audiorouter-dashboard/dashboard/pnpm-lock.yaml
+
+      # Install the pinned version directly, avoiding a second pnpm bootstrap
+      # that requires a native executable entry in the lock on Intel Macs.
+      - name: Setup pnpm
+        run: npm install --global pnpm@11.9.0
 
       - name: Install dashboard deps
         run: pnpm install --frozen-lockfile
@@ -114,11 +121,12 @@ jobs:
     steps:
       - uses: actions/checkout@v5
         with:
+          ref: refs/tags/${{ env.RELEASE_TAG }}
           fetch-depth: 0
 
       - name: Set version from tag
         run: |
-          VERSION="${GITHUB_REF_NAME#v}"
+          VERSION="${RELEASE_TAG#v}"
           echo "Setting version to ${VERSION}"
           bash scripts/set-version.sh "${VERSION}"
 
@@ -133,7 +141,7 @@ jobs:
         env:
           CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
         run: |
-          VERSION="${GITHUB_REF_NAME#v}"
+          VERSION="${RELEASE_TAG#v}"
           # publish in dependency order: core -> dashboard -> main
           for crate in audiorouter-core audiorouter-dashboard audiorouter; do
             if curl -fsS -A "audiorouter release workflow" \
@@ -154,6 +162,8 @@ jobs:
       contents: write
     steps:
       - uses: actions/checkout@v5
+        with:
+          ref: refs/tags/${{ env.RELEASE_TAG }}
 
       - name: Download all artifacts
         uses: actions/download-artifact@v7
@@ -164,6 +174,7 @@ jobs:
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v3.0.3
         with:
-          name: ${{ github.ref_name }}
+          tag_name: ${{ env.RELEASE_TAG }}
+          name: ${{ env.RELEASE_TAG }}
           generate_release_notes: true
           files: artifacts/*
