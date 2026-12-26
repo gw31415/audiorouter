@@ -10,7 +10,7 @@ mdbook build docs
 ```
 
 The root package provides the CLI, IPC client and service. The core crate
-covers graph validation and devices. The policy crate contains sandboxed
+covers graph validation and devices. The root package's `policy` module contains sandboxed
 Luau, scene persistence, example presets and the standard dashboard tree.
 The dashboard crate renders the native client using GPUI.
 

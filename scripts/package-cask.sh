@@ -30,7 +30,7 @@ for item in AudioRouter.app AudioRouter.driver; do
     codesign --verify --strict "$stage/$item"
 done
 codesign --verify --deep --strict "$stage/AudioRouter.app"
-codesign --display --entitlements - "$daemon" > "$temp/daemon-entitlements.plist"
+codesign --display --xml --entitlements - "$daemon" > "$temp/daemon-entitlements.plist"
 test "$(/usr/libexec/PlistBuddy -c 'Print :com.apple.security.device.audio-input' "$temp/daemon-entitlements.plist")" = true
 zip="$PWD/target/AudioRouter-macos-arm64.zip"
 ditto -c -k --keepParent --noextattr "$stage" "$temp/release.zip"
