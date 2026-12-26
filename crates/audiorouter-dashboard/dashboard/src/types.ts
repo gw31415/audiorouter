@@ -80,7 +80,7 @@ export interface ValidatedConfig {
 
 export const DEFAULT_ENGINE: EngineConfig = {
   sample_rate: 48000,
-  buffer_size: 256,
+  buffer_size: 15,
 };
 
 export const DEFAULT_DEVICE: Omit<DeviceConfig, "device"> = {

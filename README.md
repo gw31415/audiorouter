@@ -59,7 +59,7 @@ Create a TOML config at that path, for example:
 ```toml
 [engine]
 sample_rate = 48000
-buffer_size = 256
+buffer_size = 15
 
 [[devices]]
 name = "mic"
@@ -117,7 +117,7 @@ Options:
   -v, --verbose...
           Print extra diagnostics. Repeat for more detail.
           
-          -v:   debug-level tracing (open/close device, route resolution) -vv:  trace-level (per-callback timing, underrun counts)
+          -v:   debug-level tracing (open/close device, route resolution) -vv:  trace-level (audio frame counts every second)
 
   -h, --help
           Print help (see a summary with '-h')
@@ -160,7 +160,7 @@ Options:
   -v, --verbose...
           Print extra diagnostics. Repeat for more detail.
           
-          -v:   debug-level tracing (open/close device, route resolution) -vv:  trace-level (per-callback timing, underrun counts)
+          -v:   debug-level tracing (open/close device, route resolution) -vv:  trace-level (audio frame counts every second)
 
   -h, --help
           Print help (see a summary with '-h')
@@ -196,7 +196,7 @@ Options:
   -v, --verbose...
           Print extra diagnostics. Repeat for more detail.
           
-          -v:   debug-level tracing (open/close device, route resolution) -vv:  trace-level (per-callback timing, underrun counts)
+          -v:   debug-level tracing (open/close device, route resolution) -vv:  trace-level (audio frame counts every second)
 
   -h, --help
           Print help (see a summary with '-h')
@@ -216,8 +216,20 @@ Increase diagnostics:
 ```sh
 audiorouter -v check
 # -v  = debug-level tracing
-# -vv = trace-level diagnostics
+audiorouter -vv run
 ```
+
+With `-vv`, each second the engine reports callback counts across all streams
+in each direction. `last_input_callback_frames` and `last_output_callback_frames`
+show the most recent nonempty block observed in each direction, which can
+differ from the requested buffer size and persists between reports.
+
+The same report counts input frames dropped when queues
+were full (`dropped`), missing output frames (`starved`), and stale frames
+discarded to reduce latency (`trimmed`). Counts sum across routes, so routing
+one input to two outputs can count the same frame twice. Separate xrun warnings
+count device-reported underrun or overrun events, which can occur even when
+all three route counters are zero.
 
 Generate shell completions:
 
@@ -312,9 +324,26 @@ Relative paths passed with `--config` are resolved against the current working d
 | Key | Default | Description |
 |-----|---------|-------------|
 | `sample_rate` | `48000` | Sample rate in Hz |
-| `buffer_size` | `256` | Buffer size in frames |
+| `buffer_size` | `15` | Automatic at 15, otherwise a requested period in frames |
 
 The entire `[engine]` table is optional. Missing fields use their defaults.
+
+Omit `buffer_size` or set it to `15` for automatic selection. At 48 kHz,
+15 frames take 0.3125 ms per block. Device and routing delays add to this.
+AudioRouter picks the smallest common period starting at 15 for each group
+of devices linked by active routes. A device with an unknown range starts
+at 64. If ranges do not overlap, each stream stays within its own limits.
+
+Connecting or disconnecting a device recalculates the periods. Unused devices
+do not raise latency. `check` shows the planned sizes and the running TUI shows
+the sizes reported by the streams when available. If audio crackles, set
+`buffer_size` to 32, 64 or 128 to request that size explicitly. On macOS,
+changing the device buffer size can affect other apps using it.
+
+On macOS, routing into and back out of a compatible device automatically
+requests [direct monitoring](docs/src/reference/direct-monitor.md). The TUI
+shows `Direct` when the device is delivering a newer postmix block. No
+configuration changes are required.
 
 #### `[[devices]]`
 
@@ -343,6 +372,20 @@ to_channels   = [1, 2]
 ```
 
 That maps mono input channel 1 to stereo output channels 1 and 2.
+
+### Headset monitoring through a virtual effect
+
+[This example](examples/kraken-koe.toml) sends the Kraken microphone to Koe and
+returns the processed mono signal to both headphone channels at −12 dB. Start
+Koe with its processing driver installed, then run the following command.
+
+```sh
+audiorouter run -c examples/kraken-koe.toml
+```
+
+The microphone and headphones can share a device name even when Core Audio
+assigns them separate IDs. AudioRouter opens each direction independently.
+Use headphones and keep the monitoring level low to avoid acoustic feedback.
 
 ### Larger Example
 

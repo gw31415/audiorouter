@@ -27,7 +27,7 @@ pub struct Cli {
     /// Print extra diagnostics. Repeat for more detail.
     ///
     /// -v:   debug-level tracing (open/close device, route resolution)
-    /// -vv:  trace-level (per-callback timing, underrun counts)
+    /// -vv:  trace-level (audio frame counts every second)
     #[arg(short, long, global = true, action = clap::ArgAction::Count)]
     pub verbose: u8,
 

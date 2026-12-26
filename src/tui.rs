@@ -318,6 +318,7 @@ fn draw(
     show_help: bool,
     config_path: &std::path::Path,
 ) -> Result<(), crate::error::AppError> {
+    meter_bank.enable();
     terminal
         .draw(|f| {
             let area = f.area();
@@ -338,7 +339,15 @@ fn draw(
                 ])
                 .split(area);
 
-            draw_status_bar(f, chunks[0], plan, resolved, start_time, config_path);
+            draw_status_bar(
+                f,
+                chunks[0],
+                plan,
+                resolved,
+                start_time,
+                config_path,
+                meter_bank.direct.load(std::sync::atomic::Ordering::Relaxed),
+            );
             draw_routing_graph(
                 f,
                 chunks[1],
@@ -373,6 +382,7 @@ fn draw_status_bar(
     resolved: &crate::devices::ResolvedAudioDevices,
     start_time: Instant,
     config_path: &std::path::Path,
+    direct: bool,
 ) {
     let elapsed = start_time.elapsed();
     let mins = elapsed.as_secs() / 60;
@@ -380,9 +390,10 @@ fn draw_status_bar(
 
     let app_label = format!("audiorouter v{APP_VERSION}");
     let stats = format!(
-        "  \u{2502}  \u{1f3b5} {}kHz  \u{2502}  \u{1f39a} buf {}  \u{2502}  \u{23f1} {}m{:02}s  \u{2502}  \u{1f517} {}/{} ",
+        "  \u{2502}  \u{1f3b5} {}kHz  \u{2502}  \u{1f39a} buf {}{}  \u{2502}  \u{23f1} {}m{:02}s  \u{2502}  \u{1f517} {}/{} ",
         plan.config.engine.sample_rate / 1000,
-        plan.config.engine.buffer_size,
+        resolved.buffer_label(),
+        if direct { " Direct" } else { "" },
         mins,
         secs,
         resolved.active_route_count(plan),
@@ -442,7 +453,12 @@ fn draw_compact(
 ) {
     let mut lines = vec![Line::from(Span::styled(
         format!(
-            "audiorouter · {}/{} routes · {} Hz · ↑{}s",
+            "audiorouter{} · {}/{} routes · {} Hz · ↑{}s",
+            if meter_bank.direct.load(std::sync::atomic::Ordering::Relaxed) {
+                " Direct"
+            } else {
+                ""
+            },
             resolved.active_route_count(plan),
             plan.routes.len(),
             plan.config.engine.sample_rate,
@@ -455,7 +471,7 @@ fn draw_compact(
 
     for (i, route) in plan.routes.iter().enumerate() {
         let meter = meter_bank.get(&route.from, 1);
-        let level = meter.map(|m| m.snapshot().peak).unwrap_or(0.0);
+        let level = meter.map(|m| m.peak()).unwrap_or(0.0);
         let bar_len = ((level * 10.0) as usize).min(10);
         let bar: String = "█".repeat(bar_len);
         let prefix = if resolved.route_enabled(i) {
@@ -1094,16 +1110,17 @@ fn draw_device_node(
         f.buffer_mut()
             .set_string(x + w.saturating_sub(5), y + 1, "🧱", style);
     }
-    if let (false, Some(meter)) = (unavailable, meter_bank.get(&node.alias, 0)) {
-        let snap = meter.snapshot();
-        if snap.clipped {
-            f.buffer_mut().set_string(
-                x + w.saturating_sub(3),
-                y + 1,
-                "⚡",
-                Style::default().fg(COLOR_CLIP),
-            );
-        }
+    let snapshot = meter_bank
+        .get(&node.alias, 0)
+        .filter(|_| !unavailable)
+        .map(|meter| meter.snapshot());
+    if snapshot.as_ref().is_some_and(|snap| snap.clipped) {
+        f.buffer_mut().set_string(
+            x + w.saturating_sub(3),
+            y + 1,
+            "⚡",
+            Style::default().fg(COLOR_CLIP),
+        );
     }
 
     // Inner lines: spectrum bars or missing-device message.
@@ -1121,8 +1138,7 @@ fn draw_device_node(
                 .fg(Color::White)
                 .add_modifier(Modifier::DIM | Modifier::ITALIC),
         );
-    } else if let Some(meter) = meter_bank.get(&node.alias, 0) {
-        let snap = meter.snapshot();
+    } else if let Some(snap) = snapshot {
         draw_spectrum(f, inner_x, y + 2, inner_w, spectrum_rows, &snap.bands);
     }
 

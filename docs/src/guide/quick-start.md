@@ -17,7 +17,7 @@ Create a TOML config at that path, for example:
 ```toml
 [engine]
 sample_rate = 48000
-buffer_size = 256
+buffer_size = 15
 
 [[devices]]
 name = "mic"

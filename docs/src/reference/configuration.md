@@ -27,9 +27,21 @@ directory.
 | Key | Default | Description |
 |-----|---------|-------------|
 | `sample_rate` | `48000` | Sample rate in Hz |
-| `buffer_size` | `256` | Buffer size in frames |
+| `buffer_size` | `15` | Automatic at 15, otherwise a requested period in frames |
 
 The entire `[engine]` table is optional. Missing fields use their defaults.
+
+Omit `buffer_size` or set it to `15` for automatic selection. At 48 kHz,
+15 frames take 0.3125 ms per block. Device and routing delays add to this.
+AudioRouter picks the smallest common period starting at 15 for each group
+of devices linked by active routes. A device with an unknown range starts
+at 64. If ranges do not overlap, each stream stays within its own limits.
+
+Connecting or disconnecting a device recalculates the periods. Unused devices
+do not raise latency. `check` shows the planned sizes and the running TUI shows
+the sizes reported by the streams when available. If audio crackles, set
+`buffer_size` to 32, 64 or 128 to request that size explicitly. On macOS,
+changing the device buffer size can affect other apps using it.
 
 ### `[[devices]]`
 
@@ -65,7 +77,7 @@ That maps mono input channel 1 to stereo output channels 1 and 2.
 ```toml
 [engine]
 sample_rate = 48000
-buffer_size = 256
+buffer_size = 15
 
 [[devices]]
 name = "vt4"

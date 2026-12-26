@@ -1,0 +1,13 @@
+# Send only the headset microphone to Koe, then monitor its mono return in both ears.
+[[routes]]
+from = "Razer Kraken X USB"
+from_channels = [1]
+to = "Koe"
+to_channels = [1]
+
+[[routes]]
+from = "Koe"
+from_channels = [1, 1]
+to = "Razer Kraken X USB"
+to_channels = [1, 2]
+gain_db = -12.0

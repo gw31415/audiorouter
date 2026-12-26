@@ -5,7 +5,8 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 pub const DEFAULT_SAMPLE_RATE: u32 = 48000;
-pub const DEFAULT_BUFFER_SIZE: u32 = 256;
+/// The default requests the smallest common period from 15 frames up.
+pub const DEFAULT_BUFFER_SIZE: u32 = 15;
 
 /// Top-level config structure.
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -291,7 +292,7 @@ to_channels = [1]
         .unwrap();
 
         assert_eq!(config.engine.sample_rate, DEFAULT_SAMPLE_RATE);
-        assert_eq!(config.engine.buffer_size, DEFAULT_BUFFER_SIZE);
+        assert_eq!(config.engine.buffer_size, 15);
     }
 
     #[test]

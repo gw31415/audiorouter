@@ -83,7 +83,7 @@ Options:
   -v, --verbose
       Print extra diagnostics. Repeat for more detail.
       -v:   debug-level tracing (open/close device, route resolution)
-      -vv:  trace-level (per-callback timing, underrun counts)
+      -vv:  trace-level (audio frame counts every second)
 
   -h, --help
       Print help.
@@ -298,7 +298,7 @@ Exit codes:
 ```toml
 [engine]
 sample_rate = 48000
-buffer_size = 256
+buffer_size = 15
 
 [[devices]]
 name = "vt4"
@@ -346,14 +346,14 @@ Optional table. If omitted, the engine uses the defaults below.
 | Field | Type | Required | Default | Description |
 |---|---:|---:|---:|---|
 | `sample_rate` | integer | no | `48000` | Engine sample rate in Hz. v0.1 requires all opened devices to support this rate. |
-| `buffer_size` | integer | no | `256` | Desired audio buffer size in frames. |
+| `buffer_size` | integer | no | `15` | Automatic at 15, otherwise a requested period in frames. |
 
 Validation:
 
 - `sample_rate` must be positive.
 - Recommended sample rates are `44100` and `48000`, but do not hard-code only these if the device reports others.
 - `buffer_size` must be positive.
-- Recommended `buffer_size` range is `64..=2048`.
+- Values above 2048 frames produce a latency warning.
 - v0.1 may warn outside the recommended range instead of failing.
 
 ### 6.3 `[[devices]]`
@@ -432,7 +432,7 @@ Validation:
 - Both arrays must be non-empty.
 - Every channel number must be `>= 1`.
 - `from` and `to` may be the same only if the implementation can safely avoid feedback; for v0.1, reject same-device routes with a clear error.
-- `gain_db` should be finite. Reject NaN and infinity.
+- `gain_db` should be finite. Reject NaN, infinity, and values that overflow linear gain.
 - If `mute = true`, still validate all device/channel references.
 
 ## 7. Device role inference
@@ -565,14 +565,12 @@ Do not silently resample in v0.1 unless a proper resampler is implemented and te
 
 ### 8.8 Buffer size handling
 
-Use `engine.buffer_size` as the requested stream buffer size when CPAL supports it.
-
-If the host/device refuses the requested fixed buffer size, either:
-
-- fall back to the device default and print a warning, or
-- fail with a clear error.
-
-For v0.1, prefer fail-fast during `--check`/run if validation can detect unsupported buffer size; otherwise report the actual stream config during run.
+With `engine.buffer_size` omitted or set to 15, choose a common period for
+each connected component of active routes. Start at 15 frames, raise to the
+largest advertised minimum (64 for unknown ranges), and clamp to each stream's
+limits. Recompute after hotplug and config reload. In automatic mode, retry
+rejected periods at progressively larger sizes in the affected group.
+Other positive values request a specific period, clamped to hardware limits.
 
 ### 8.9 Ring buffer sizing
 

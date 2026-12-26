@@ -5,8 +5,12 @@
 use std::collections::{HashMap, HashSet};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use cpal::{Device, Host, SupportedStreamConfig, SupportedStreamConfigRange};
+use cpal::{
+    Device, Host, SampleFormat, SupportedBufferSize, SupportedStreamConfig,
+    SupportedStreamConfigRange,
+};
 
+use crate::config::DEFAULT_BUFFER_SIZE;
 use crate::validate::ValidatedConfig;
 
 /// Print all available audio devices with their input and output channel counts.
@@ -48,21 +52,36 @@ pub struct ResolvedDevice {
     pub alias: String,
     /// Actual CPAL device name.
     pub name: String,
-    /// The CPAL device handle.
-    pub device: Device,
-    /// Whether this device is used as an input.
-    pub is_input: bool,
-    /// Whether this device is used as an output.
-    pub is_output: bool,
-    /// Max input channels available.
+    /// A headset can expose two distinct CPAL handles under one name.
+    /// Each active direction must use the handle whose formats were checked.
+    pub input: Option<Device>,
+    pub output: Option<Device>,
+    /// Negotiated physical layouts for the active handles, including fixed periods.
+    pub input_config: Option<StreamSettings>,
+    pub output_config: Option<StreamSettings>,
+    /// Physical input width at the configured rate when active.
     pub max_input_channels: u16,
-    /// Max output channels available.
+    /// Physical output width at the configured rate when active.
     pub max_output_channels: u16,
     /// Preferred (default) input channel count reported by the OS
     /// (CoreAudio `kAudioDevicePropertyStreamFormat`).
     pub preferred_input_channels: u16,
     /// Preferred (default) output channel count reported by the OS.
     pub preferred_output_channels: u16,
+}
+
+#[derive(Clone)]
+pub struct StreamSettings {
+    pub config: SupportedStreamConfig,
+    pub frames: u32,
+}
+
+impl StreamSettings {
+    pub fn stream_config(&self) -> cpal::StreamConfig {
+        let mut config = self.config.config();
+        config.buffer_size = cpal::BufferSize::Fixed(self.frames);
+        config
+    }
 }
 
 /// A fully resolved set of devices, ready for stream opening.
@@ -80,6 +99,152 @@ pub struct ResolvedAudioDevices {
 }
 
 impl ResolvedAudioDevices {
+    /// Report the periods actually selected, including different independent routes.
+    pub fn buffer_label(&self) -> String {
+        let mut sizes: Vec<_> = self
+            .devices
+            .values()
+            .flat_map(|d| {
+                d.input_config
+                    .iter()
+                    .chain(&d.output_config)
+                    .map(|s| s.frames)
+            })
+            .collect();
+        sizes.sort_unstable();
+        sizes.dedup();
+        if sizes.is_empty() {
+            return "idle".into();
+        }
+        sizes
+            .iter()
+            .map(u32::to_string)
+            .collect::<Vec<_>>()
+            .join("/")
+    }
+
+    /// Compare capabilities, not the period a backend rounded or accepted on retry.
+    /// An unrelated hotplug must not restart a working graph.
+    pub fn same_streams(&self, next: &Self) -> bool {
+        self.disabled_route_indices == next.disabled_route_indices
+            && self.devices.len() == next.devices.len()
+            && self.devices.iter().all(|(alias, a)| {
+                next.devices.get(alias).is_some_and(|b| {
+                    let id = |d: &Option<Device>| d.as_ref().and_then(|d| d.id().ok());
+                    let format = |s: &Option<StreamSettings>| s.as_ref().map(|s| s.config);
+                    id(&a.input) == id(&b.input)
+                        && id(&a.output) == id(&b.output)
+                        && format(&a.input_config) == format(&b.input_config)
+                        && format(&a.output_config) == format(&b.output_config)
+                })
+            })
+    }
+
+    /// Group by physical name so two aliases of one device never compete for
+    /// different periods. Only active routes link groups.
+    fn buffer_groups(&self, plan: &ValidatedConfig) -> Vec<Vec<String>> {
+        let mut edges: HashMap<&str, Vec<&str>> = HashMap::new();
+        let mut aliases: HashMap<&str, Vec<String>> = HashMap::new();
+        for d in self.devices.values() {
+            aliases.entry(&d.name).or_default().push(d.alias.clone());
+        }
+        for (i, r) in plan.routes.iter().enumerate() {
+            if self.route_enabled(i) {
+                let from = self.devices[&r.from].name.as_str();
+                let to = self.devices[&r.to].name.as_str();
+                edges.entry(from).or_default().push(to);
+                edges.entry(to).or_default().push(from);
+            }
+        }
+        let mut groups = Vec::new();
+        for &root in edges.keys() {
+            if !aliases.contains_key(root) {
+                continue;
+            }
+            let mut group = Vec::new();
+            let mut stack = vec![root];
+            while let Some(name) = stack.pop() {
+                if let Some(names) = aliases.remove(name) {
+                    group.extend(names);
+                    stack.extend(edges[name].iter().copied());
+                }
+            }
+            groups.push(group);
+        }
+        groups
+    }
+
+    fn select_periods(&mut self, plan: &ValidatedConfig) {
+        if plan.config.engine.buffer_size != DEFAULT_BUFFER_SIZE {
+            return;
+        }
+        for group in self.buffer_groups(plan) {
+            // The largest minimum is the shortest period every endpoint can
+            // share. With disjoint ranges, clamp each side and let the route
+            // ring bridge different callback sizes.
+            let frames = group
+                .iter()
+                .flat_map(|alias| {
+                    let d = &self.devices[alias];
+                    d.input_config.iter().chain(&d.output_config)
+                })
+                .map(|s| preferred_frames(s.config.buffer_size(), DEFAULT_BUFFER_SIZE))
+                .max()
+                .unwrap_or(DEFAULT_BUFFER_SIZE);
+            self.set_group_period(&group, frames);
+        }
+    }
+
+    fn set_group_period(&mut self, group: &[String], frames: u32) {
+        for alias in group {
+            let d = self.devices.get_mut(alias).unwrap();
+            for stream in d.input_config.iter_mut().chain(&mut d.output_config) {
+                stream.frames = fixed_frames(stream.config.buffer_size(), frames);
+            }
+        }
+    }
+
+    /// Drivers can advertise a continuous range but accept only specific sizes.
+    /// Raise just this component and never retry a rejected period.
+    pub fn retry_period(
+        &mut self,
+        plan: &ValidatedConfig,
+        alias: &str,
+        input: bool,
+        reported: Option<u32>,
+    ) -> bool {
+        if plan.config.engine.buffer_size != DEFAULT_BUFFER_SIZE {
+            return false;
+        }
+        let d = &self.devices[alias];
+        let Some(s) = (if input {
+            &d.input_config
+        } else {
+            &d.output_config
+        }) else {
+            return false;
+        };
+        let next = reported.or_else(|| {
+            [16, 32, 64, 128, 256, 512, 1024, 2048]
+                .into_iter()
+                .find(|&n| n > s.frames)
+        });
+        let Some(target) = next else { return false };
+        let target = fixed_frames(s.config.buffer_size(), target);
+        if target <= s.frames {
+            return false;
+        }
+        let Some(group) = self
+            .buffer_groups(plan)
+            .into_iter()
+            .find(|g| g.iter().any(|a| a == alias))
+        else {
+            return false;
+        };
+        self.set_group_period(&group, target);
+        true
+    }
+
     /// All device aliases that are currently missing (not connected).
     /// Combines unavailable inputs and outputs.
     pub fn missing_device_aliases(&self) -> HashSet<String> {
@@ -106,7 +271,7 @@ impl ResolvedAudioDevices {
     pub fn input_device_names(&self) -> Vec<&str> {
         self.devices
             .values()
-            .filter(|d| d.is_input)
+            .filter(|d| d.input.is_some())
             .map(|d| d.alias.as_str())
             .collect()
     }
@@ -115,7 +280,7 @@ impl ResolvedAudioDevices {
     pub fn output_device_names(&self) -> Vec<&str> {
         self.devices
             .values()
-            .filter(|d| d.is_output)
+            .filter(|d| d.output.is_some())
             .map(|d| d.alias.as_str())
             .collect()
     }
@@ -245,6 +410,8 @@ pub fn resolve_devices(
         let dev_name = &role.device;
 
         let mut cpal_input_device: Option<Device> = None;
+        let mut input_config = None;
+        let mut output_config = None;
         let mut max_in_ch: u16 = 0;
         let mut pref_in_ch: u16 = 0;
         let mut cpal_output_device: Option<Device> = None;
@@ -280,56 +447,42 @@ pub fn resolve_devices(
             .max()
             .unwrap_or(0);
 
-        if needs_input {
-            let found = input_devices.iter().find(|d| &d.to_string() == dev_name);
-            match found {
-                Some(d) => {
-                    let max_ch = max_channels(d, true).unwrap_or(0);
-                    if max_ch < required_input_channels as u16 {
-                        return Err(crate::error::AppError::config(format!(
-                            "device alias \"{}\" uses audio device \"{}\" as input requiring {} channel(s), \
-                             but only {} input channel(s) are available",
-                            role.name, dev_name, required_input_channels, max_ch
-                        )));
-                    }
-                    if !supports_sample_rate(d, true, sample_rate) {
-                        return Err(crate::error::AppError::config(format!(
-                            "device \"{}\" does not support the configured sample rate {} Hz",
-                            dev_name, sample_rate
-                        )));
-                    }
-                    max_in_ch = max_ch;
-                    pref_in_ch = preferred_channels(d, true);
-                    cpal_input_device = Some(d.clone());
-                }
-                None => continue,
+        let mut negotiate = |device: &Device, is_input, required| {
+            let requested = plan.config.engine.buffer_size;
+            let config = find_config_for(device, is_input, sample_rate, required, requested)
+                .map_err(|e| {
+                    crate::error::AppError::config(format!("device alias {:?}: {e}", role.name))
+                })?;
+            let frames = preferred_frames(config.buffer_size(), requested);
+            if frames != requested && requested != DEFAULT_BUFFER_SIZE {
+                let side = if is_input { "input" } else { "output" };
+                connect_warnings.push(format!(
+                    "{dev_name} ({side}): requested engine.buffer_size {requested} frames, using {frames} frames"
+                ));
             }
+            Ok::<_, crate::error::AppError>(StreamSettings { config, frames })
+        };
+
+        if needs_input {
+            let Some(d) = input_devices.iter().find(|d| &d.to_string() == dev_name) else {
+                continue;
+            };
+            let settings = negotiate(d, true, required_input_channels)?;
+            max_in_ch = settings.config.channels();
+            input_config = Some(settings);
+            pref_in_ch = preferred_channels(d, true);
+            cpal_input_device = Some(d.clone());
         }
 
         if needs_output {
-            let found = output_devices.iter().find(|d| &d.to_string() == dev_name);
-            match found {
-                Some(d) => {
-                    let max_ch = max_channels(d, false).unwrap_or(0);
-                    if max_ch < required_output_channels as u16 {
-                        return Err(crate::error::AppError::config(format!(
-                            "output device \"{}\" resolved to \"{}\", \
-                             but route requires output channel {}",
-                            role.name, dev_name, required_output_channels
-                        )));
-                    }
-                    if !supports_sample_rate(d, false, sample_rate) {
-                        return Err(crate::error::AppError::config(format!(
-                            "device \"{}\" does not support the configured sample rate {} Hz",
-                            dev_name, sample_rate
-                        )));
-                    }
-                    max_out_ch = max_ch;
-                    pref_out_ch = preferred_channels(d, false);
-                    cpal_output_device = Some(d.clone());
-                }
-                None => continue,
-            }
+            let Some(d) = output_devices.iter().find(|d| &d.to_string() == dev_name) else {
+                continue;
+            };
+            let settings = negotiate(d, false, required_output_channels)?;
+            max_out_ch = settings.config.channels();
+            output_config = Some(settings);
+            pref_out_ch = preferred_channels(d, false);
+            cpal_output_device = Some(d.clone());
         }
 
         // Devices not used by any route: check connectivity, warn if absent.
@@ -362,18 +515,15 @@ pub fn resolve_devices(
             pref_out_ch = preferred_channels(d, false);
         }
 
-        let device = cpal_input_device
-            .or(cpal_output_device)
-            .expect("at least one role must be active");
-
         resolved.insert(
             role.name.clone(),
             ResolvedDevice {
                 alias: role.name.clone(),
                 name: role.device.clone(),
-                device,
-                is_input: needs_input,
-                is_output: needs_output,
+                input: cpal_input_device,
+                output: cpal_output_device,
+                input_config,
+                output_config,
                 max_input_channels: max_in_ch,
                 max_output_channels: max_out_ch,
                 preferred_input_channels: pref_in_ch,
@@ -382,38 +532,84 @@ pub fn resolve_devices(
         );
     }
 
-    Ok(ResolvedAudioDevices {
+    let mut result = ResolvedAudioDevices {
         devices: resolved,
         connect_warnings,
         disabled_route_indices,
         unavailable_inputs,
         unavailable_outputs,
-    })
+    };
+    result.select_periods(plan);
+    Ok(result)
 }
 
-/// Find the best supported stream config for a device at the given sample rate.
-#[allow(dead_code)]
+/// Choose the widest usable physical layout for the active routes.
+/// Unknown hardware ranges are tried with a fixed size when opening the stream.
+pub fn find_config_for(
+    device: &Device,
+    is_input: bool,
+    sample_rate: u32,
+    required_channels: usize,
+    buffer_frames: u32,
+) -> anyhow::Result<SupportedStreamConfig> {
+    let direction = if is_input { "input" } else { "output" };
+    let configs = supported_configs(device, is_input)?;
+    select_config(&configs, sample_rate, required_channels, buffer_frames)
+        .map_err(|e| anyhow::anyhow!("{device} ({direction}): {e}"))
+}
+
+fn preferred_frames(range: &SupportedBufferSize, requested: u32) -> u32 {
+    match range {
+        SupportedBufferSize::Unknown if requested == DEFAULT_BUFFER_SIZE => 64,
+        _ => fixed_frames(range, requested),
+    }
+}
+
+fn fixed_frames(range: &SupportedBufferSize, requested: u32) -> u32 {
+    match *range {
+        SupportedBufferSize::Range { min, max } if min <= max => requested.clamp(min, max),
+        _ => requested,
+    }
+}
+
+fn select_config(
+    configs: &[SupportedStreamConfigRange],
+    rate: u32,
+    required: usize,
+    frames: u32,
+) -> anyhow::Result<SupportedStreamConfig> {
+    configs
+        .iter()
+        .filter(|c| {
+            (c.min_sample_rate()..=c.max_sample_rate()).contains(&rate)
+                && usize::from(c.channels()) >= required.max(1)
+                && matches!(
+                    c.sample_format(),
+                    SampleFormat::F32 | SampleFormat::I32 | SampleFormat::I16 | SampleFormat::U16
+                )
+                && !matches!(c.buffer_size(), SupportedBufferSize::Range { min, max } if min > max || *max == 0)
+                && frames > 0
+        })
+        .max_by_key(|c| {
+            (
+                c.channels(),
+                std::cmp::Reverse(preferred_frames(c.buffer_size(), frames).abs_diff(frames)),
+                c.sample_format() == SampleFormat::F32,
+            )
+        })
+        .map(|c| c.with_sample_rate(rate))
+        .ok_or_else(|| {
+            anyhow::anyhow!("no supported config at {rate} Hz with >= {required} channels")
+        })
+}
+
 pub fn find_stream_config(
     device: &Device,
     is_input: bool,
     sample_rate: u32,
-    _desired_buffer_size: u32,
+    desired_buffer_size: u32,
 ) -> anyhow::Result<SupportedStreamConfig> {
-    let supported_configs = supported_configs(device, is_input)?;
-
-    for config_range in supported_configs {
-        let min = config_range.min_sample_rate();
-        let max = config_range.max_sample_rate();
-        if sample_rate >= min && sample_rate <= max {
-            return Ok(config_range.with_sample_rate(sample_rate));
-        }
-    }
-
-    anyhow::bail!(
-        "no supported config found for device \"{}\" at {} Hz",
-        device,
-        sample_rate
-    )
+    find_config_for(device, is_input, sample_rate, 1, desired_buffer_size)
 }
 
 pub(crate) fn collect_devices(host: &Host, is_input: bool) -> anyhow::Result<Vec<Device>> {
@@ -453,18 +649,6 @@ pub(crate) fn preferred_channels(device: &Device, is_input: bool) -> u16 {
     }
 }
 
-fn supports_sample_rate(device: &Device, is_input: bool, rate: u32) -> bool {
-    let Ok(configs) = supported_configs(device, is_input) else {
-        return true;
-    };
-    for c in configs {
-        if rate >= c.min_sample_rate() && rate <= c.max_sample_rate() {
-            return true;
-        }
-    }
-    false
-}
-
 /// Collect supported stream config ranges into a Vec, handling the
 /// input/output type mismatch by collecting eagerly.
 fn supported_configs(
@@ -488,11 +672,19 @@ pub fn verify_device_openable(
     is_input: bool,
     sample_rate: u32,
 ) -> anyhow::Result<()> {
-    let config = find_stream_config(device, is_input, sample_rate, 256)?;
+    let config = find_stream_config(
+        device,
+        is_input,
+        sample_rate,
+        crate::config::DEFAULT_BUFFER_SIZE,
+    )?;
     let stream_config = cpal::StreamConfig {
         channels: config.channels(),
         sample_rate,
-        buffer_size: cpal::BufferSize::Default,
+        buffer_size: cpal::BufferSize::Fixed(preferred_frames(
+            config.buffer_size(),
+            crate::config::DEFAULT_BUFFER_SIZE,
+        )),
     };
 
     let err_fn = |err| tracing::error!("stream error: {err}");
@@ -508,6 +700,12 @@ pub fn verify_device_openable(
             cpal::SampleFormat::I16 => device.build_input_stream::<i16, _, _>(
                 stream_config,
                 |_d: &[i16], _i: &cpal::InputCallbackInfo| {},
+                err_fn,
+                None,
+            )?,
+            cpal::SampleFormat::I32 => device.build_input_stream::<i32, _, _>(
+                stream_config,
+                |_d: &[i32], _i: &cpal::InputCallbackInfo| {},
                 err_fn,
                 None,
             )?,
@@ -535,6 +733,12 @@ pub fn verify_device_openable(
                 err_fn,
                 None,
             )?,
+            cpal::SampleFormat::I32 => device.build_output_stream::<i32, _, _>(
+                stream_config,
+                |_d: &mut [i32], _i: &cpal::OutputCallbackInfo| {},
+                err_fn,
+                None,
+            )?,
             cpal::SampleFormat::U16 => device.build_output_stream::<u16, _, _>(
                 stream_config,
                 |_d: &mut [u16], _i: &cpal::OutputCallbackInfo| {},
@@ -548,4 +752,202 @@ pub fn verify_device_openable(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn range(channels: u16, rate: u32, format: SampleFormat) -> SupportedStreamConfigRange {
+        SupportedStreamConfigRange::new(
+            channels,
+            rate,
+            rate,
+            SupportedBufferSize::Range { min: 32, max: 512 },
+            format,
+        )
+    }
+
+    #[test]
+    fn rate_width_and_format_must_be_supported_together() {
+        let configs = [
+            range(8, 44100, SampleFormat::F32),
+            range(2, 48000, SampleFormat::F32),
+            range(2, 48000, SampleFormat::I16),
+            range(1, 48000, SampleFormat::F32),
+        ];
+        let chosen = select_config(&configs, 48000, 1, 64).unwrap();
+        assert_eq!(chosen.channels(), 2);
+        assert_eq!(chosen.sample_format(), SampleFormat::F32);
+        assert!(select_config(&configs, 48000, 3, 64).is_err());
+        assert!(select_config(&configs, 48000, 65537, 64).is_err());
+    }
+
+    #[test]
+    fn clamps_outside_known_ranges_and_prefers_matching_periods() {
+        let c = range(2, 48000, SampleFormat::F32);
+        assert_eq!(fixed_frames(c.buffer_size(), 31), 32);
+        assert_eq!(fixed_frames(c.buffer_size(), 513), 512);
+        assert_eq!(fixed_frames(c.buffer_size(), 64), 64);
+        let unknown = SupportedStreamConfigRange::new(
+            2,
+            48000,
+            48000,
+            SupportedBufferSize::Unknown,
+            SampleFormat::I16,
+        );
+        assert_eq!(
+            select_config(&[c, unknown], 48000, 2, 16)
+                .unwrap()
+                .sample_format(),
+            SampleFormat::I16
+        );
+    }
+
+    fn mock_graph() -> (ValidatedConfig, ResolvedAudioDevices) {
+        let routes = [
+            ("mic", "koe"),
+            ("koe", "monitor"),
+            ("mic", "usb"),
+            ("other", "sink"),
+        ];
+        let config = crate::Config {
+            engine: Default::default(),
+            devices: vec![],
+            routes: routes
+                .iter()
+                .map(|&(from, to)| crate::RouteConfig {
+                    from: from.into(),
+                    to: to.into(),
+                    from_channels: vec![1],
+                    to_channels: vec![1],
+                    gain_db: 0.,
+                    mute: false,
+                })
+                .collect(),
+        };
+        let plan = crate::validate_config(config).unwrap();
+        let devices = plan
+            .devices
+            .iter()
+            .map(|role| {
+                let min = match role.name.as_str() {
+                    "usb" => 128,
+                    "sink" => 32,
+                    _ => 15,
+                };
+                let settings = || StreamSettings {
+                    config: SupportedStreamConfigRange::new(
+                        1,
+                        48000,
+                        48000,
+                        SupportedBufferSize::Range { min, max: 512 },
+                        SampleFormat::F32,
+                    )
+                    .with_sample_rate(48000),
+                    frames: min,
+                };
+                (
+                    role.name.clone(),
+                    ResolvedDevice {
+                        alias: role.name.clone(),
+                        name: role.device.clone(),
+                        input: None,
+                        output: None,
+                        input_config: role.needs_input.then(settings),
+                        output_config: role.needs_output.then(settings),
+                        max_input_channels: 1,
+                        max_output_channels: 1,
+                        preferred_input_channels: 1,
+                        preferred_output_channels: 1,
+                    },
+                )
+            })
+            .collect();
+        (
+            plan,
+            ResolvedAudioDevices {
+                devices,
+                disabled_route_indices: HashSet::new(),
+                connect_warnings: vec![],
+                unavailable_inputs: HashSet::new(),
+                unavailable_outputs: HashSet::new(),
+            },
+        )
+    }
+
+    #[test]
+    fn hotplug_negotiates_only_connected_routes_and_returns_to_minimum() {
+        let (plan, mut graph) = mock_graph();
+        let usb = graph.devices.remove("usb").unwrap();
+        graph.disabled_route_indices.insert(2);
+        graph.select_periods(&plan);
+        assert_eq!(graph.buffer_label(), "15/32");
+        let initial = graph.clone();
+        graph.disabled_route_indices.clear();
+        graph.devices.insert("usb".into(), usb);
+        graph.select_periods(&plan);
+        assert!(!initial.same_streams(&graph));
+        assert_eq!(graph.buffer_label(), "32/128");
+        assert_eq!(
+            graph.devices["monitor"]
+                .output_config
+                .as_ref()
+                .unwrap()
+                .frames,
+            128
+        );
+        graph.disabled_route_indices.insert(2);
+        graph.devices.remove("usb");
+        graph.select_periods(&plan);
+        assert_eq!(graph.buffer_label(), "15/32");
+        assert!(initial.same_streams(&graph));
+    }
+
+    #[test]
+    fn alias_links_components_and_disjoint_limits_are_respected() {
+        let (plan, mut graph) = mock_graph();
+        graph.devices.get_mut("other").unwrap().name = "mic".into();
+        let sink = graph
+            .devices
+            .get_mut("sink")
+            .unwrap()
+            .output_config
+            .as_mut()
+            .unwrap();
+        sink.config = SupportedStreamConfigRange::new(
+            1,
+            48000,
+            48000,
+            SupportedBufferSize::Range { min: 32, max: 64 },
+            SampleFormat::F32,
+        )
+        .with_sample_rate(48000);
+        graph.select_periods(&plan);
+        assert_eq!(graph.buffer_label(), "64/128");
+        assert_eq!(
+            graph.devices["other"].input_config.as_ref().unwrap().frames,
+            128
+        );
+        assert!(!graph.retry_period(&plan, "sink", false, None));
+    }
+
+    #[test]
+    fn failed_opens_are_bounded_and_manual_requests_are_preserved() {
+        let (mut plan, mut graph) = mock_graph();
+        graph.select_periods(&plan);
+        let original = graph.clone();
+        assert!(graph.retry_period(&plan, "sink", false, None));
+        assert_eq!(graph.buffer_label(), "64/128");
+        assert!(graph.retry_period(&plan, "other", true, Some(512)));
+        assert_eq!(graph.buffer_label(), "128/512");
+        assert!(!graph.retry_period(&plan, "other", true, None));
+        assert!(graph.same_streams(&original));
+        plan.config.engine.buffer_size = 256;
+        assert!(!graph.retry_period(&plan, "mic", true, None));
+        graph.select_periods(&plan);
+        assert_eq!(graph.buffer_label(), "128/512");
+        assert_eq!(preferred_frames(&SupportedBufferSize::Unknown, 15), 64);
+        assert_eq!(preferred_frames(&SupportedBufferSize::Unknown, 256), 256);
+    }
 }

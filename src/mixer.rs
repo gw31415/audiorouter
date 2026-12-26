@@ -48,34 +48,36 @@ pub fn mix_route_interleaved(
     to_channels_1based: &[usize],
     gain: f32,
 ) {
-    if input_channels == 0 || output_channels == 0 {
+    if gain == 0.0 || input_channels == 0 || output_channels == 0 {
         return;
     }
 
-    let in_frames = input.len() / input_channels;
-    let out_frames = output.len() / output_channels;
-    let frames = in_frames.min(out_frames);
+    let frames = (input.len() / input_channels).min(output.len() / output_channels);
+    let input = &input[..frames * input_channels];
+    let output = &mut output[..frames * output_channels];
 
-    let pairs = from_channels_1based.len().min(to_channels_1based.len());
+    // Contiguous passthrough can use SIMD, including common mono and stereo routes.
+    if input_channels == output_channels
+        && from_channels_1based == to_channels_1based
+        && from_channels_1based.iter().copied().eq(1..=input_channels)
+    {
+        for (dst, src) in output.iter_mut().zip(input) {
+            *dst += if src.is_finite() { *src * gain } else { 0. };
+        }
+        return;
+    }
 
-    for frame in 0..frames {
-        let in_base = frame * input_channels;
-        let out_base = frame * output_channels;
-
-        for pair in 0..pairs {
-            let from_ch = from_channels_1based[pair];
-            let to_ch = to_channels_1based[pair];
-
-            if from_ch == 0 || to_ch == 0 {
-                continue;
-            }
-
-            // 1-based to 0-based
-            let in_idx = in_base + (from_ch - 1);
-            let out_idx = out_base + (to_ch - 1);
-
-            if in_idx < input.len() && out_idx < output.len() {
-                output[out_idx] += input[in_idx] * gain;
+    // Validate each pair once. An out-of-range index must never reach a later frame.
+    for (&from, &to) in from_channels_1based.iter().zip(to_channels_1based) {
+        if !(1..=input_channels).contains(&from) || !(1..=output_channels).contains(&to) {
+            continue;
+        }
+        let src = input.chunks_exact(input_channels);
+        let dst = output.chunks_exact_mut(output_channels);
+        for (src, dst) in src.zip(dst) {
+            let sample = src[from - 1];
+            if sample.is_finite() {
+                dst[to - 1] += sample * gain;
             }
         }
     }
@@ -84,6 +86,30 @@ pub fn mix_route_interleaved(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn invalid_pairs_and_partial_frames_cannot_bleed_into_neighbors() {
+        let mut output = [0.; 5];
+        mix_route_interleaved(
+            &[1., 2., 3., 4., 5.],
+            2,
+            &mut output,
+            2,
+            &[3, 1, 0, usize::MAX, 2, 1],
+            &[1, 3, 2, 1, 2, 2],
+            1.,
+        );
+        assert_eq!(output, [0., 3., 0., 7., 0.]);
+    }
+
+    #[test]
+    fn nonfinite_sources_do_not_poison_other_routes() {
+        let mut output = [0.5; 4];
+        let input = [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.25];
+        mix_route_interleaved(&input, 2, &mut output, 2, &[1, 2], &[1, 2], 1.);
+        mix_route_interleaved(&input, 2, &mut output, 2, &[2, 1], &[1, 2], 1.);
+        assert_eq!(output, [0.5, 0.5, 0.75, 0.75]);
+    }
 
     #[test]
     fn db_to_linear_zero_db() {

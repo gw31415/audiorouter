@@ -28,13 +28,13 @@ export function EngineBar({ engine, onChange, readOnly = false }: Props) {
       <input
         type="number"
         value={engine.buffer_size}
-        min={16}
+        min={1}
         max={8192}
-        step={16}
+        step={1}
         disabled={readOnly}
         onChange={(e) => onChange({ ...engine, buffer_size: Number(e.target.value) })}
         className="h-7 w-16 rounded-md border border-[var(--color-input)] bg-[var(--color-background)] px-2 text-xs text-[var(--color-foreground)] outline-none transition focus:border-[var(--color-ring)] disabled:opacity-50 disabled:cursor-not-allowed"
-        title="Buffer Size"
+        title="Buffer size in frames (15 selects the lowest common size automatically)"
       />
       <span className="text-[10px] text-[var(--color-muted-foreground)]">buf</span>
     </div>

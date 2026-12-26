@@ -144,9 +144,9 @@ pub fn validate_config(mut config: Config) -> Result<ValidatedConfig, Vec<String
             config.engine.sample_rate
         ));
     }
-    if !config.engine.buffer_size_in_recommended_range() {
+    if config.engine.buffer_size > 2048 {
         warnings.push(format!(
-            "engine.buffer_size {} is outside the recommended range (64..=2048)",
+            "engine.buffer_size {} exceeds 2048 frames and may increase latency",
             config.engine.buffer_size
         ));
     }
@@ -258,6 +258,8 @@ fn validate_route(
         errors.push(format!(
             "route[{i}].gain_db is not a finite number (NaN or infinity rejected)"
         ));
+    } else if !10f32.powf(route.gain_db / 20.0).is_finite() {
+        errors.push(format!("route[{i}].gain_db overflows linear gain"));
     }
 }
 
@@ -265,16 +267,11 @@ fn validate_route(
 
 trait EngineConfigExt {
     fn sample_rate_in_recommended_range(&self) -> bool;
-    fn buffer_size_in_recommended_range(&self) -> bool;
 }
 
 impl EngineConfigExt for crate::config::EngineConfig {
     fn sample_rate_in_recommended_range(&self) -> bool {
         matches!(self.sample_rate, 44100 | 48000)
-    }
-
-    fn buffer_size_in_recommended_range(&self) -> bool {
-        (64..=2048).contains(&self.buffer_size)
     }
 }
 
@@ -363,6 +360,14 @@ to_channels = [1, 2]
         assert!(result.is_err());
         let errors = result.unwrap_err();
         assert!(errors.iter().any(|e| e.contains("not a finite number")));
+    }
+
+    #[test]
+    fn finite_db_overflow_fails() {
+        let mut config = make_config();
+        config.routes[0].gain_db = 800.;
+        let errors = validate_config(config).unwrap_err();
+        assert!(errors.iter().any(|e| e.contains("overflows linear gain")));
     }
 
     #[test]
@@ -581,6 +586,13 @@ device = "DevA"
         let mut config = make_config();
         config.engine.sample_rate = 0;
         assert!(validate_config(config).is_err());
+    }
+
+    #[test]
+    fn low_latency_buffer_is_valid_without_a_warning() {
+        let mut config = make_config();
+        config.engine.buffer_size = 15;
+        assert!(validate_config(config).unwrap().warnings.is_empty());
     }
 
     #[test]

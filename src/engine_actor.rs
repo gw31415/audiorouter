@@ -75,6 +75,8 @@ fn engine_loop(
 ) {
     let config_watcher = ConfigFileWatcher::new(engine.config_path());
     let mut device_poller = DevicePoller::new(Duration::from_secs(1));
+    let mut last_report = Instant::now();
+    let mut refresh_retry: Option<Instant> = None;
     let mut reload_deadline: Option<Instant> = None;
 
     loop {
@@ -111,6 +113,34 @@ fn engine_loop(
             }
         }
 
+        if last_report.elapsed() >= Duration::from_secs(1) {
+            #[cfg(target_os = "macos")]
+            engine.poll_monitors();
+            let bank = engine.meter_bank();
+            let (input_xruns, output_xruns) = bank.take_xruns();
+            if input_xruns != 0 || output_xruns != 0 {
+                tracing::warn!(input_xruns, output_xruns, "device xruns since last report");
+            }
+            let (dropped, starved, trimmed) = bank.take_route_counts();
+            if tracing::enabled!(tracing::Level::TRACE) {
+                let (
+                    (input_callbacks, last_input_callback_frames),
+                    (output_callbacks, last_output_callback_frames),
+                ) = bank.callback_stats();
+                tracing::trace!(
+                    input_callbacks,
+                    last_input_callback_frames,
+                    output_callbacks,
+                    last_output_callback_frames,
+                    dropped,
+                    starved,
+                    trimmed,
+                    "audio callbacks and route frames since last report"
+                );
+            }
+            last_report = Instant::now();
+        }
+
         // Execute pending reload if debounce window has passed.
         if reload_deadline.is_some_and(|d| Instant::now() >= d) {
             reload_deadline = None;
@@ -125,15 +155,29 @@ fn engine_loop(
             update_shared(&engine, &shared);
         }
 
-        // Device connectivity polling.
-        if let Some(events) = device_poller.poll() {
-            for event in &events {
-                let _ = log_tx.send(event.clone());
+        // CPAL reports a lost stream immediately, even if a quick reconnect
+        // leaves the inventory looking identical at the next one-second poll.
+        let invalidated = engine.meter_bank().take_invalidation();
+        let events = device_poller.poll();
+        let retry = refresh_retry.is_some_and(|at| Instant::now() >= at);
+        if invalidated || events.is_some() || retry {
+            for event in events.into_iter().flatten() {
+                let _ = log_tx.send(event);
             }
-            // refresh_devices handles its own rebuild; update shared state after.
-            match engine.refresh_devices() {
-                Ok(_) => {}
+            let before = engine.resolved().buffer_label();
+            refresh_retry = None;
+            match engine.refresh_devices(invalidated) {
+                Ok(_) => {
+                    let after = engine.resolved().buffer_label();
+                    if after != before {
+                        let _ = log_tx.send(format!("audio buffer: {before} → {after}"));
+                    }
+                }
                 Err(e) => {
+                    // A newly listed USB device can still be initializing.
+                    if !retry {
+                        refresh_retry = Some(Instant::now() + Duration::from_secs(1));
+                    }
                     let _ = log_tx.send(format!("device refresh error: {}", e.message));
                 }
             }

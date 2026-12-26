@@ -2,6 +2,8 @@
 
 mod audio;
 mod cli;
+#[cfg(target_os = "macos")]
+mod direct_monitor;
 mod engine_actor;
 pub use audiorouter_core::{RuntimeSnapshot, RuntimeState, config, devices, error, validate};
 mod graph;
@@ -230,7 +232,7 @@ fn run_check(cli: &Cli) -> Result<(), AppError> {
         resolved.devices.len(),
         resolved.active_route_count(&plan),
         plan.config.engine.sample_rate,
-        plan.config.engine.buffer_size,
+        resolved.buffer_label(),
     ));
 
     ui::separator();
