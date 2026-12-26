@@ -7,17 +7,164 @@ pub fn db_to_linear(db: f32) -> f32 {
     10f32.powf(db / 20.0)
 }
 
-/// Hard-clip a single sample to `[-1.0, 1.0]`.
-///
-/// v0.1 uses hard clipping. A look-ahead limiter can be added later.
-pub fn hard_limit_sample(x: f32) -> f32 {
-    x.clamp(-1.0, 1.0)
+/// Channel-linked sample-peak limiter. Each callback already owns the whole
+/// mixed block, so even its first frame can use the block peak without queuing
+/// audio. Keep one instance per output stream, after the final sum.
+#[derive(Debug)]
+pub(crate) struct PeakLimiter {
+    gain: f64,
+    has_history: bool,
+    attack_frames: usize,
+    hold_left: usize,
+    hold_frames: usize,
+    release: f64,
 }
 
-/// Apply [`hard_limit_sample`] to every element of a buffer in place.
-pub fn hard_limit_buffer(buf: &mut [f32]) {
-    for s in buf.iter_mut() {
-        *s = hard_limit_sample(*s);
+impl PeakLimiter {
+    pub(crate) fn new(sample_rate: u32) -> Self {
+        let rate = f64::from(sample_rate.max(1));
+        Self {
+            gain: 1.,
+            has_history: false,
+            attack_frames: (rate * 0.001).round().max(1.) as usize,
+            hold_left: 0,
+            hold_frames: (rate * 0.025).ceil() as usize,
+            release: -(-1. / (rate * 0.080)).exp_m1(),
+        }
+    }
+
+    pub(crate) fn reset(&mut self) {
+        self.has_history = false;
+        self.gain = 1.;
+        self.hold_left = 0;
+    }
+
+    pub(crate) fn process(&mut self, data: &mut [f32], channels: usize) {
+        if channels == 0 {
+            data.fill(0.);
+            return;
+        }
+        if data.is_empty() {
+            return;
+        }
+        let continuing = self.has_history;
+        self.has_history = true;
+        let mut peak = 0f32;
+        for sample in &mut *data {
+            if !sample.is_finite() {
+                *sample = 0.;
+            }
+            peak = peak.max(sample.abs());
+        }
+        if peak <= 1. && self.gain == 1. {
+            return;
+        }
+
+        let ceiling = 1. / f64::from(peak.max(1.));
+        if ceiling <= self.gain {
+            // Smooth the transition only when a previous block exists. Use
+            // at most 1 ms already available before the first unsafe frame.
+            // An overload at frame zero still requires immediate attenuation.
+            let mut start = 0;
+            if continuing && ceiling < self.gain {
+                let first = data
+                    .iter()
+                    .position(|x| f64::from(x.abs()) * self.gain > 1.)
+                    .unwrap_or(0)
+                    / channels;
+                let ramp = first.min(self.attack_frames);
+                start = first * channels;
+                let before = start - ramp * channels;
+                if self.gain != 1. {
+                    Self::scale(&mut data[..before], self.gain);
+                }
+                for (i, frame) in data[before..start].chunks_mut(channels).enumerate() {
+                    let t = i as f64 / ramp as f64;
+                    let eased = t * t * (3. - 2. * t);
+                    Self::scale(frame, self.gain + (ceiling - self.gain) * eased);
+                }
+            }
+            self.gain = ceiling;
+            self.hold_left = self.hold_frames;
+            Self::scale(&mut data[start..], self.gain);
+            return;
+        }
+
+        // Count frames, not callbacks. A release may start partway through a
+        // block. Use f64 for the envelope so it converges even at high rates.
+        for frame in data.chunks_mut(channels) {
+            if self.hold_left > 0 {
+                self.hold_left -= 1;
+            } else {
+                self.gain += (1. - self.gain) * self.release;
+                if ceiling == 1. && self.gain as f32 == 1. {
+                    // Unity is a bypass, not a new peak or a stream reset.
+                    self.gain = 1.;
+                    break;
+                }
+                if self.gain >= ceiling {
+                    self.gain = ceiling;
+                    self.hold_left = self.hold_frames;
+                }
+            }
+            Self::scale(frame, self.gain);
+        }
+    }
+
+    #[inline]
+    fn scale(samples: &mut [f32], gain: f64) {
+        // The peak already bounds every product. Guard rounding of the f32
+        // reciprocal, including subnormal gains on extreme finite input.
+        for sample in samples {
+            *sample = (*sample * gain as f32).clamp(-1., 1.);
+        }
+    }
+}
+
+/// Initialize a fresh output block, including every unmapped channel and tail.
+/// Common first routes write each destination once without a pre-clear or read.
+#[inline]
+pub fn write_route_interleaved(
+    input: &[f32],
+    input_channels: usize,
+    output: &mut [f32],
+    output_channels: usize,
+    from: &[usize],
+    to: &[usize],
+    gain: f32,
+) {
+    if gain == 0. || !gain.is_finite() {
+        output.fill(0.);
+        return;
+    }
+    let scale = |x: f32| if x.is_finite() { x * gain } else { 0. };
+    match (input_channels, output_channels, from, to) {
+        (1, 1, [1], [1]) | (2, 2, [1, 2], [1, 2]) => {
+            let n = input.len().min(output.len()) / input_channels * input_channels;
+            for (dst, &src) in output[..n].iter_mut().zip(&input[..n]) {
+                *dst = scale(src);
+            }
+            output[n..].fill(0.);
+        }
+        (1, 2, [1, 1], [1, 2] | [2, 1]) => {
+            let n = input.len().min(output.len() / 2);
+            for (dst, &src) in output[..2 * n].chunks_exact_mut(2).zip(&input[..n]) {
+                dst.fill(scale(src));
+            }
+            output[2 * n..].fill(0.);
+        }
+        _ => {
+            output.fill(0.);
+            mix_route_interleaved(
+                input,
+                input_channels,
+                output,
+                output_channels,
+                from,
+                to,
+                gain,
+            );
+        }
     }
 }
 
@@ -88,6 +235,37 @@ mod tests {
     use super::*;
 
     #[test]
+    fn initial_route_replaces_garbage_and_clears_tail() {
+        let input = [0.25, f32::NAN, -0.5, f32::INFINITY, 0.75];
+        for &(width, channels, from, to) in &[
+            (1, 1, &[1][..], &[1][..]),
+            (2, 2, &[1, 2], &[1, 2]),
+            (1, 2, &[1, 1], &[1, 2]),
+            (1, 2, &[1, 1], &[2, 1]),
+            (2, 2, &[0, 3, 2, 1], &[1, 2, 1, 1]),
+            (0, 2, &[], &[]),
+        ] {
+            for gain in [0., 0.5, 1.] {
+                for n in 0..=11 {
+                    let mut out = [f32::NAN; 11];
+                    let mut expected = [0.; 11];
+                    write_route_interleaved(&input, width, &mut out[..n], channels, from, to, gain);
+                    mix_route_interleaved(
+                        &input,
+                        width,
+                        &mut expected[..n],
+                        channels,
+                        from,
+                        to,
+                        gain,
+                    );
+                    assert_eq!(&out[..n], &expected[..n]);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn invalid_pairs_and_partial_frames_cannot_bleed_into_neighbors() {
         let mut output = [0.; 5];
         mix_route_interleaved(
@@ -132,26 +310,141 @@ mod tests {
     }
 
     #[test]
-    fn hard_limit_above_one() {
-        assert_eq!(hard_limit_sample(1.5), 1.0);
+    fn limiter_bypasses_clean_audio_bit_exactly_and_resets() {
+        let mut limiter = PeakLimiter::new(48000);
+        let clean = [-1., -0., f32::from_bits(1), 0.314, 1.];
+        let mut data = clean;
+        limiter.process(&mut data, 1);
+        assert_eq!(data.map(f32::to_bits), clean.map(f32::to_bits));
+        limiter.process(&mut [8.], 1);
+        limiter.reset();
+        limiter.process(&mut data, 1);
+        assert_eq!(data.map(f32::to_bits), clean.map(f32::to_bits));
     }
 
     #[test]
-    fn hard_limit_below_minus_one() {
-        assert_eq!(hard_limit_sample(-2.0), -1.0);
+    fn limiter_preserves_stereo_balance_and_impulse_timing() {
+        let mut limiter = PeakLimiter::new(48000);
+        let mut data = [0.2, -0.4, 0., 0., -4., 1., 0., 0.];
+        limiter.process(&mut data, 2);
+        assert_eq!(data, [0.05, -0.1, 0., 0., -1., 0.25, 0., 0.]);
+        let mut first = [2., 8.];
+        limiter.process(&mut first, 2);
+        assert_eq!(first, [0.25, 1.]);
+        let mut silence = [0.; 256];
+        limiter.process(&mut silence, 2);
+        assert_eq!(silence, [0.; 256]);
     }
 
     #[test]
-    fn hard_limit_passthrough() {
-        assert!((hard_limit_sample(0.5) - 0.5).abs() < 1e-6);
-        assert!((hard_limit_sample(-0.3) - (-0.3)).abs() < 1e-6);
+    fn limiter_smooths_late_overload_without_shifting_or_unlinking_frames() {
+        let mut limiter = PeakLimiter::new(48000);
+        limiter.process(&mut [0.8; 32], 2);
+        let mut block = [0.8, -0.4].repeat(128);
+        block.extend([0.8, 1.5, 2., -0.5]);
+        limiter.process(&mut block, 2);
+        assert_eq!(&block[..160], &[0.8, -0.4].repeat(80));
+        for pair in block[..256].chunks_exact(2) {
+            assert_eq!(pair[0], -2. * pair[1]);
+        }
+        for i in 81..=128 {
+            let step = block[2 * i - 2] - block[2 * i];
+            assert!((0.0..0.013).contains(&step));
+        }
+        assert_eq!(&block[256..], &[0.4, 0.75, 1., -0.25]);
+        limiter.reset();
+        limiter.process(&mut [], 1);
+        let mut first = [0.8, 0.8, 2.];
+        limiter.process(&mut first, 1);
+        assert_eq!(first, [0.4, 0.4, 1.]);
     }
 
     #[test]
-    fn hard_limit_buffer_in_place() {
-        let mut buf = vec![-2.0f32, -0.5, 0.0, 0.5, 2.0];
-        hard_limit_buffer(&mut buf);
-        assert_eq!(buf, vec![-1.0, -0.5, 0.0, 0.5, 1.0]);
+    fn limiter_keeps_history_after_release_to_unity() {
+        let mut limiter = PeakLimiter::new(48000);
+        limiter.process(&mut [2.], 1);
+        limiter.process(&mut vec![0.; 96000], 1);
+        assert_eq!((limiter.gain, limiter.hold_left), (1., 0));
+        let mut data = [0.8, 0.8, 0.8, 2.];
+        limiter.process(&mut data, 1);
+        assert_eq!(data[0], 0.8);
+        assert!(data[0] > data[1] && data[1] > data[2] && data[2] > 0.4);
+        assert_eq!(data[3], 1.);
+    }
+
+    #[test]
+    fn limiter_hold_and_release_follow_elapsed_frames_across_variable_blocks() {
+        for rate in [8000, 44100, 48000, 96000, 192000] {
+            let mut limiter = PeakLimiter::new(rate);
+            limiter.process(&mut [2., -2.], 2);
+            let hold = (rate as usize).div_ceil(40);
+            let tau = rate as usize * 80 / 1000;
+            let mut samples = vec![1.; (hold + tau) * 2];
+            let mut rest = samples.as_mut_slice();
+            for size in [1, 31, 127, 256, 64].into_iter().cycle() {
+                if rest.is_empty() {
+                    break;
+                }
+                let (block, tail) = rest.split_at_mut(rest.len().min(size * 2));
+                limiter.process(block, 2);
+                rest = tail;
+            }
+            assert!(samples[..hold * 2].iter().all(|&v| v == 0.5));
+            assert!(samples[hold * 2] > 0.5);
+            assert!(samples.chunks_exact(2).all(|c| c[0] == c[1]));
+            assert!(
+                samples
+                    .windows(2)
+                    .all(|w| w[1] >= w[0] && w[1] - w[0] < 0.001)
+            );
+            assert!((samples.last().unwrap() - (1. - 0.5 / std::f32::consts::E)).abs() < 1e-6);
+            limiter.process(&mut vec![0.; rate as usize * 2], 1);
+            assert_eq!(limiter.gain, 1.);
+        }
+    }
+
+    #[test]
+    fn limiter_protects_all_samples_during_release_and_rejects_nonfinite_values() {
+        let mut limiter = PeakLimiter::new(48000);
+        let mut input = [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -0.3];
+        limiter.process(&mut input, 2);
+        assert_eq!(input, [0., 0., 0., -0.3]);
+        for peak in [8., 1.9, 1.0001, 7.1, f32::MAX, 4.] {
+            let mut block = vec![0.5; 24001];
+            *block.last_mut().unwrap() = -peak;
+            limiter.process(&mut block, 2);
+            assert!(block.iter().all(|v| v.is_finite() && v.abs() <= 1.));
+        }
+        limiter.process(&mut input, 0);
+        assert_eq!(input, [0.; 4]);
+    }
+
+    #[test]
+    fn limiter_sine_error_relative_to_linear_attenuation_vs_clipping() {
+        // A 50 Hz sine at 2x full scale. Peak spacing is longer than each
+        // callback, so a per-block normalizer without hold would distort it.
+        let reference: Vec<f32> = (0..48000)
+            .map(|i| (std::f64::consts::TAU * (i % 960) as f64 / 960.).cos() as f32)
+            .collect();
+        let input: Vec<_> = reference.iter().map(|x| 2. * x).collect();
+        let mut limited = input.clone();
+        let mut limiter = PeakLimiter::new(48000);
+        for block in limited.chunks_mut(64) {
+            limiter.process(block, 1);
+        }
+        let rms_error = |signal: &[f32]| {
+            (signal
+                .iter()
+                .zip(&reference)
+                .map(|(x, r)| f64::from(x - r).powi(2))
+                .sum::<f64>()
+                / signal.len() as f64)
+                .sqrt()
+        };
+        let clipped: Vec<_> = input.iter().map(|x| x.clamp(-1., 1.)).collect();
+        let (new, old) = (rms_error(&limited), rms_error(&clipped));
+        eprintln!("50 Hz, 2x full scale RMS error: limited={new:.8}, clipped={old:.8}");
+        assert!(new < 1e-7 && old > 0.2);
     }
 
     #[test]

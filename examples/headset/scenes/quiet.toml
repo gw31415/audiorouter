@@ -1,0 +1,6 @@
+preset = "record"
+version = 1
+
+[params]
+gain_db = -24
+muted = false

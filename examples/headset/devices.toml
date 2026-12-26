@@ -1,0 +1,3 @@
+[roles]
+headset_mic = "demo-headset"
+headset_out = "demo-headset"

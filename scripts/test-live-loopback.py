@@ -2,12 +2,12 @@
 """macOS only. Requires the installed driver and cargo build --release.
 
 Run scripts/test-live-loopback.py [cycles]. Opens only the three test UIDs.
-AR_TEST_VERBOSE=1 logs the engine's negotiated stream sizes.
+All routing and virtual device edits use the resident IPC API.
 """
 import ctypes
 import os
 from pathlib import Path
-import signal
+from live_session import Session
 import subprocess
 import sys
 import tempfile
@@ -29,41 +29,35 @@ def run(directory):
                     "-framework", "CoreFoundation", "-o", str(library)], check=True)
     probe = ctypes.CDLL(str(library))
     probe.find_uid.restype = ctypes.c_uint
-    config = directory / "live.toml"
-    owner = 0xcbf29ce484222325
-    for byte in os.fsencode(config):
-        owner = ((owner ^ byte) * 0x100000001b3) & 0xffffffffffffffff
     names = [f"AR-{uuid.uuid4().hex[:16]}-{letter}" for letter in "ABC"]
-    uids = [f"dev.amas.audiorouter.{owner:016x}.{n}".encode() for n in names]
+    uids = [b""] * 3
+    session = Session(ROUTER, directory)
 
     def publish(count):
-        text = f"[engine]\nsample_rate = 48000\nbuffer_size = {PERIOD}\n"
-        for name in names[:count]:
-            text += f'[[virtual_devices]]\nname = "{name}"\nchannels = 2\n'
+        for i, name in enumerate(names[:count]):
+            if name not in session.devices:
+                uids[i] = session.create(name)
+        source = session.devices[names[0]]
+        routes = []
         for name in names[1:count]:
-            text += (f'[[routes]]\nfrom = "{names[0]}"\nto = "{name}"\n'
-                     'from_channels = [1, 2]\nto_channels = [1, 2]\n')
-        temp = directory / "pending"
-        temp.write_text(text)
-        temp.replace(config)
-
-    def spawn():
-        verbose = os.environ.get("AR_TEST_VERBOSE") == "1"
-        args = [ROUTER, "--config", config, "run"]
-        if verbose:
-            args.insert(1, "-v")
-        return subprocess.Popen(args, stdin=subprocess.DEVNULL,
-                                stdout=None if verbose else subprocess.DEVNULL)
+            target = session.devices[name]
+            session.call("policy.grant", **{"from": source, "to": target})
+            routes.append({"from": source, "to": target, "from_channels": [1, 2],
+                           "to_channels": [1, 2]})
+        session.call("graph.apply", graph={"engine": {"sample_rate": 48000,
+                                                        "buffer_size": PERIOD}, "routes": routes})
+        for name in names[count:]:
+            if name in session.devices:
+                session.remove(name)
 
     def check():
-        if router.poll() is not None:
-            raise RuntimeError(f"router exited unexpectedly ({router.returncode})")
+        session.call("service.status")
 
     def wait_devices(count):
         deadline = time.monotonic() + 8
         while True:
             check()
-            ids = [probe.find_uid(uid) for uid in uids]
+            ids = [probe.find_uid(uid) if uid else 0 for uid in uids]
             if all(ids[:count]) and not any(ids[count:]):
                 print(f"visible device IDs {ids}", flush=True)
                 return ids
@@ -107,10 +101,9 @@ def run(directory):
         if frames < 4800 or silent or jumps or corrupt:
             failures.append(label)
 
-    print(f"config {config}, test devices {names}", flush=True)
-    publish(2)
-    router = spawn()
+    print(f"test devices {names}", flush=True)
     try:
+        publish(2)
         original = wait_devices(2)
         start(0, original[0])
         start(1, original[1])
@@ -141,26 +134,11 @@ def run(directory):
         for index in reversed(range(3)):
             if probe.stop_stream(index):
                 failures.append(f"stop {names[index]}")
-        publish(0)
-        try:
-            if router.poll() is not None:
-                router = spawn()
-                time.sleep(.5)
-            wait_devices(0)
-        finally:
-            if router.poll() is None:
-                router.send_signal(signal.SIGINT)
-            try:
-                router.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                router.kill()
-                router.wait()
-            if router.returncode:
-                failures.append(f"shutdown ({router.returncode})")
+        session.close()
     if failures:
         sys.exit("failure: " + ", ".join(failures))
     print("live loopback passed")
 
 
-with tempfile.TemporaryDirectory(prefix="audiorouter-live-") as tmp:
+with tempfile.TemporaryDirectory(dir="/tmp", prefix="ar-live-") as tmp:
     run(Path(tmp).resolve())

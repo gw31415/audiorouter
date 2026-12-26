@@ -1,7 +1,7 @@
 [book]
 title = "audiorouter"
 authors = ["gw31415"]
-description = "Cross-platform command-line audio router with a terminal UI"
+description = "Audio routing service, native dashboard and automation CLI"
 language = "en"
 src = "src"
 multilingual = false

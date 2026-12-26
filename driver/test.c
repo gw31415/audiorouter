@@ -14,7 +14,7 @@
 
 static AudioServerPlugInDriverRef driver;
 #define D (*driver)
-static const AudioObjectPropertyAddress table = {'arv1', kAudioObjectPropertyScopeGlobal, 0};
+static const AudioObjectPropertyAddress table = {'arv2', kAudioObjectPropertyScopeGlobal, 0};
 static const AudioObjectPropertyAddress list = {kAudioPlugInPropertyDeviceList,
                                                 kAudioObjectPropertyScopeGlobal, 0};
 // Simulate a HAL caller that cannot service a notification until the
@@ -66,6 +66,7 @@ typedef struct {
     UInt8 owner[8];
     UInt32 rate, channels;
     char name[128];
+    UInt8 uuid[16];
 } Record;
 
 static OSStatus update(UInt8 owner, const Record *records, int count) {
@@ -73,7 +74,7 @@ static OSStatus update(UInt8 owner, const Record *records, int count) {
     CFMutableDataRef request = CFDataCreateMutable(NULL, 0);
     CFDataAppendBytes(request, token, 8);
     if (count)
-        CFDataAppendBytes(request, (const UInt8 *)records, count * 144);
+        CFDataAppendBytes(request, (const UInt8 *)records, count * sizeof(Record));
     OSStatus result = D->SetPropertyData(driver, 1, 0, &table, 0, NULL, sizeof request, &request);
     CFRelease(request);
     return result;
@@ -82,7 +83,7 @@ static UInt32 devices(AudioObjectID *ids, int desired) {
     UInt32 size;
     CFDataRef snapshot;
     assert(!D->GetPropertyData(driver, 1, 0, &table, 0, NULL, sizeof snapshot, &size, &snapshot));
-    assert(size == sizeof snapshot && CFDataGetLength(snapshot) == 144 * desired);
+    assert(size == sizeof snapshot && CFDataGetLength(snapshot) == (CFIndex)sizeof(Record) * desired);
     CFRelease(snapshot);
     assert(!D->GetPropertyData(driver, 1, 0, &list, 0, NULL, 64 * 4, &size, ids));
     return size / 4;
@@ -209,7 +210,7 @@ static void splitWords(AudioObjectID id, unsigned channels) {
 // Force a full table edit between writing and reading each block, even for
 // periods outside the HAL client's negotiated range on this machine.
 static void liveEdits(UInt32 frames) {
-    Record pair[] = {{{3}, 48000, 2, "Keep"}, {{3}, 48000, 2, "Toggle"}};
+    Record pair[] = {{{3}, 48000, 2, "Keep", {1}}, {{3}, 48000, 2, "Toggle", {2}}};
     AudioObjectID ids[64];
     assert(!update(3, pair, 1));
     assert(devices(ids, 1) == 1);
@@ -236,7 +237,7 @@ static void liveEdits(UInt32 frames) {
 // output is one block ahead of input, never the as-yet unwritten current mix.
 static void lowLatency(void) {
     enum { Frames = 512, Samples = Frames * 2 };
-    Record pair[] = {{{4}, 48000, 2, "Latency"}, {{4}, 48000, 2, "Unrelated"}};
+    Record pair[] = {{{4}, 48000, 2, "Latency", {3}}, {{4}, 48000, 2, "Unrelated", {4}}};
     AudioObjectID ids[64];
     assert(!update(4, pair, 1));
     assert(devices(ids, 1) == 1);
@@ -295,7 +296,7 @@ static void lowLatency(void) {
 // An input client may start at 512 frames before the real writer joins
 // with much smaller blocks. Never copy the unwritten part of a future block.
 static void mixedPeriods(void) {
-    Record d = {{5}, 48000, 2, "Mixed"};
+    Record d = {{5}, 48000, 2, "Mixed", {5}};
     AudioObjectID ids[64];
     assert(!update(5, &d, 1) && devices(ids, 1) == 1);
     AudioObjectID id = ids[0];
@@ -324,7 +325,7 @@ static void mixedPeriods(void) {
 // least one extra period of the faster side. The surplus varies with the relative phase.
 // Compare both stereo channels against one continuous ramp across two wraps.
 static void stableMixedPeriods(unsigned writer, unsigned reader, unsigned phase, bool sync) {
-    Record d = {{6}, 48000, 2 | (sync ? 0x80000000u : 0), "Stable mixed"};
+    Record d = {{6}, 48000, 2 | (sync ? 0x80000000u : 0), "Stable mixed", {6}};
     AudioObjectID ids[64];
     assert(!update(6, &d, 1) && devices(ids, 1) == 1);
     AudioObjectID id = ids[0];
@@ -427,7 +428,7 @@ int main(void) {
     assert(driver && !D->Initialize(driver, &host));
     AudioObjectID ids[64];
     assert(!devices(ids, 0));
-    Record a = {{0xab}, 44100, 2, "音声"}, b = {{2}, 48000, 2, "Second"};
+    Record a = {{0xab}, 44100, 2, "音声", {7}}, b = {{2}, 48000, 2, "Second", {8}};
     assert(!update(0xab, &a, 1));
     assert(!update(2, &b, 1));
     assert(update(2, &a, 1));
@@ -443,7 +444,7 @@ int main(void) {
     CFStringRef uid;
     UInt32 size;
     assert(!D->GetPropertyData(driver, first, 0, &uidAddr, 0, NULL, sizeof uid, &size, &uid));
-    assert(CFEqual(uid, CFSTR("dev.amas.audiorouter.ab00000000000000.音声")));
+    assert(CFEqual(uid, CFSTR("dev.amas.audiorouter.07000000000000000000000000000000")));
     CFRelease(uid);
     assert(!D->StartIO(driver, first, 1));
     assert(!D->StartIO(driver, second, 1));
@@ -525,5 +526,14 @@ int main(void) {
             }
         }
     }
+    strcpy(a.name, "Renamed");
+    assert(!update(0xab, &a, 1));
+    assert(devices(ids, 1) == 1);
+    assert(!D->GetPropertyData(driver, ids[0], 0, &uidAddr, 0, NULL, sizeof uid, &size, &uid));
+    assert(CFEqual(uid, CFSTR("dev.amas.audiorouter.07000000000000000000000000000000")));
+    CFRelease(uid);
+    memcpy(b.uuid, a.uuid, 16);
+    assert(update(2, &b, 1)); // UUID collision under a distinct name and owner.
+    assert(!update(0xab, NULL, 0));
     puts("AudioRouter driver tests passed");
 }

@@ -49,11 +49,36 @@ impl ValidatedConfig {
     }
 }
 
+/// Logical defaults are endpoint selectors, never display names for loopbacks.
+pub fn system_endpoint(name: &str) -> bool {
+    matches!(
+        name.strip_prefix("id:").unwrap_or(name),
+        "system:input" | "system:output"
+    )
+}
+
 /// Run pure config validation, returning a [`ValidatedConfig`] or a list of
 /// error messages.
 ///
 /// This function does not touch CPAL. It validates internal consistency only.
-pub fn validate_config(mut config: Config) -> Result<ValidatedConfig, Vec<String>> {
+pub fn validate_config(config: Config) -> Result<ValidatedConfig, Vec<String>> {
+    for d in &config.devices {
+        if system_endpoint(&d.name)
+            && d.name.strip_prefix("id:").unwrap_or(&d.name)
+                != d.device.strip_prefix("id:").unwrap_or(&d.device)
+        {
+            return Err(vec![format!(
+                "cannot rebind reserved system endpoint {:?}",
+                d.name
+            )]);
+        }
+    }
+    validate_pinned_config(config)
+}
+
+/// Internal engine plans retain logical aliases after the daemon pins their
+/// physical IDs. External configuration must enter through validate_config.
+pub fn validate_pinned_config(mut config: Config) -> Result<ValidatedConfig, Vec<String>> {
     let mut errors = Vec::new();
     let mut warnings = Vec::new();
 
@@ -74,6 +99,11 @@ pub fn validate_config(mut config: Config) -> Result<ValidatedConfig, Vec<String
     }
     for (i, device) in config.virtual_devices.iter().enumerate() {
         let name = device.name.as_str();
+        if system_endpoint(name) {
+            errors.push(format!(
+                "virtual_devices[{i}] shadows reserved system endpoint {name:?}"
+            ));
+        }
         if name.is_empty()
             || name.len() > 127
             || name.trim() != name
@@ -337,6 +367,26 @@ impl EngineConfigExt for crate::config::EngineConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn logical_defaults_cannot_be_shadowed() {
+        for id in [
+            "system:input",
+            "system:output",
+            "id:system:input",
+            "id:system:output",
+        ] {
+            let virtual_config =
+                toml::from_str(&format!("[[virtual_devices]]\nname='{id}'\nchannels=2")).unwrap();
+            assert!(validate_config(virtual_config).is_err());
+            let mut alias: Config =
+                toml::from_str(&format!("[[devices]]\nname='{id}'\ndevice='id:other'")).unwrap();
+            assert!(validate_config(alias.clone()).is_err());
+            validate_pinned_config(alias.clone()).unwrap();
+            alias.devices[0].device = id.into();
+            validate_config(alias).unwrap();
+        }
+    }
 
     #[test]
     fn virtual_device_limits() {

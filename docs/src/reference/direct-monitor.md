@@ -6,20 +6,46 @@ compatible monitor path at stream startup, after a configuration reload,
 and when devices reconnect. The channel maps, gains, mute and device
 limiters in the existing routes apply in each mode.
 
-| TUI label | Local playback |
+| Status label | Local playback |
 | --- | --- |
 | `Inline` | The source callback renders the monitor in process. It can reach the headphones without waiting for the virtual device to return it. |
 | `Direct` | The device delivers a completed block early over its normal input. One period at 48 kHz and 15 frames saves 0.3125 ms. |
 | No label | Standard device input. |
 
-The label reflects active monitoring anywhere in the graph. Use `-vv` for
-per-device state and playback queue counters. Hardware, conversion, and
+The label reflects active monitoring anywhere in the graph. Use `audiorouter status --json` and
+`audiorouter metrics --json` to check service state and counters. Hardware, conversion, and
 scheduling still contribute to total latency.
+
+## Output limiter
+
+Enable **出力リミッター** on a destination to control peaks from all cables
+feeding it. AudioRouter mixes the channels first and measures the output
+after limiting. The limiter applies the same gain to every channel in
+each frame to preserve stereo balance. For example, a stereo peak of
+(2.0, −0.5) at unity gain can be scaled to (1.0, −0.25).
+
+After the initial block, when more attenuation is needed, the limiter
+uses up to about 1 ms of audio already available in the current block
+to ramp down the gain before the first frame that would exceed full
+scale. If that frame starts the block, the gain drops immediately.
+
+The limiter holds the reduced gain for 25 ms after the block, then
+returns toward unity with an 80 ms exponential time constant. Further
+peaks can extend the reduction. The ceiling is a sample peak of 1.0.
+Reconstruction between samples can still produce higher peaks.
+
+The limiter works in place on the block already available to the audio
+callback. It adds no queued frames or lookahead delay. Block boundaries
+can affect the gain envelope. Inline applies the same algorithm to the
+virtual device's local mix before processing, and the listening output
+has its own independent limiter setting.
 
 ## Inline routing
 
 A physical input can feed a full-duplex virtual processor via one or more
-routes. Only routes back to physical playback devices can use Inline. The
+routes. Physical playback devices can use Inline. Koe can also share its
+processed audio with a verified AudioRouter virtual output when no active
+route reads from that output. The
 virtual input and output must have the same device UID, sample rate and
 Float32 channel layout. A signed provider must accept that format. A
 second source device, an ambiguous alias, a virtual source or another

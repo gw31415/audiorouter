@@ -1,4 +1,13 @@
 fn main() {
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
+        println!("cargo:rerun-if-changed=src/app_tap.m");
+        cc::Build::new()
+            .file("src/app_tap.m")
+            .flag("-fobjc-arc")
+            .compile("app_tap");
+        println!("cargo:rustc-link-lib=framework=AppKit");
+        println!("cargo:rustc-link-lib=framework=CoreAudio");
+    }
     println!("cargo:rerun-if-env-changed=APP_VERSION");
     // If APP_VERSION is explicitly set (e.g. by the release workflow), use it
     // directly.  This avoids a false "dirty" flag caused by the Cargo.toml
@@ -33,7 +42,12 @@ fn main() {
 
     if let Some(ref tag) = git_tag {
         let tag_version = tag.trim_start_matches('v');
-        if tag_version != pkg_version {
+        if tag_version != pkg_version
+            && std::process::Command::new("git")
+                .args(["status", "--porcelain"])
+                .output()
+                .is_ok_and(|o| o.stdout.is_empty())
+        {
             panic!(
                 "Version mismatch: git tag '{}' ({}) != Cargo.toml version '{}'.\n\
                  Run `scripts/set-version.sh {}` to sync Cargo.toml with the tag.",

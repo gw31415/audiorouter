@@ -1,213 +1,334 @@
-//! Command-line interface definition and subcommand selection.
-
-use std::path::PathBuf;
-
-use clap::{Parser, Subcommand};
-
-/// `audiorouter` — a cross-platform command-line audio router.
-///
-/// Reads a TOML configuration file, opens named audio devices,
-/// remaps/mixes audio channels in real time, and writes the mixed result
-/// into virtual or physical output devices.
-///
-/// When no subcommand is given, `run` is assumed.
-#[derive(Debug, Parser)]
-#[command(version, about, long_about = None)]
-pub struct Cli {
-    /// TOML configuration file to read.
-    ///
-    /// If omitted, audiorouter reads the default XDG config path.
-    #[arg(short, long, global = true)]
-    pub config: Option<PathBuf>,
-
-    /// Suppress non-error output.
-    #[arg(short, long, global = true)]
-    pub quiet: bool,
-
-    /// Print extra diagnostics. Repeat for more detail.
-    ///
-    /// -v:   debug-level tracing (open/close device, route resolution)
-    /// -vv:  trace-level (audio frame counts every second)
-    #[arg(short, long, global = true, action = clap::ArgAction::Count)]
-    pub verbose: u8,
-
-    #[command(subcommand)]
-    pub command: Option<Command>,
+use crate::success;
+use anyhow::{Context, Result, bail, ensure};
+use serde_json::{Value, json};
+use std::{
+    io::{self, Read, Write},
+    time::Duration,
+};
+fn parse_value(s: &str) -> Value {
+    serde_json::from_str(s).unwrap_or_else(|_| json!(s))
 }
-
-/// Operating modes, selected by subcommand.
-///
-/// When no subcommand is given, [`Command::Run`] is assumed.
-#[derive(Debug, Clone, PartialEq, Eq, Subcommand)]
-pub enum Command {
-    /// Start audio routing (default when no subcommand is given).
-    Run,
-
-    /// Validate configuration and device availability, then exit.
-    Check,
-
-    /// List available audio input/output devices, then exit.
-    ///
-    /// Does not require a config file.
-    ListDevices,
-
-    /// Print the resolved configuration path, then exit.
-    ConfigPath,
-
-    /// Launch the web dashboard (HTTP/SSE UI) in the default browser.
-    ///
-    /// By default the dashboard binds to localhost (127.0.0.1) on port 7822.
-    Dashboard {
-        /// Expose the dashboard on the local network (bind 0.0.0.0).
-        ///
-        /// Off by default, which keeps the dashboard reachable only from this
-        /// machine. Pass `--host` to share it with other devices on the LAN.
-        #[arg(long)]
-        host: bool,
-
-        /// Port to bind the dashboard server on.
-        #[arg(long, short, default_value_t = 7822)]
-        port: u16,
-
-        /// Do not open the dashboard in the default browser.
-        #[arg(long)]
-        no_open: bool,
-    },
-
-    /// Generate a shell completion script.
-    ///
-    /// Writes to stdout by default; use --output to write to a file instead.
-    /// When no shell is given the current shell is detected from $SHELL.
-    Completions {
-        /// Shell to generate completions for [default: current $SHELL].
-        shell: Option<clap_complete::Shell>,
-
-        /// Output file [default: stdout].
-        #[arg(short, long)]
-        output: Option<std::path::PathBuf>,
-    },
+fn input(path: &str) -> Result<String> {
+    let mut s = String::new();
+    let mut file: Box<dyn Read> = if path == "-" {
+        Box::new(io::stdin())
+    } else {
+        Box::new(std::fs::File::open(path)?)
+    };
+    (&mut file)
+        .take(audiorouter::LIMIT)
+        .read_to_string(&mut s)?;
+    ensure!(s.len() < audiorouter::LIMIT as usize, "input too large");
+    Ok(s)
 }
-
-impl Cli {
-    /// Return the resolved command, defaulting to [`Command::Run`] when
-    /// no subcommand was specified.
-    pub fn command_or_default(&self) -> Command {
-        self.command.clone().unwrap_or(Command::Run)
+fn assignment(args: &mut Value, s: &str) -> Result<()> {
+    ensure!(
+        args.get("set").is_none_or(Value::is_object),
+        "set must be an object"
+    );
+    let (key, val) = s.split_once('=').context("expected key=value")?;
+    ensure!(
+        !key.is_empty() && args["set"].get(key).is_none(),
+        "empty or duplicate key"
+    );
+    args["set"][key] = parse_value(val);
+    Ok(())
+}
+fn parse(tokens: Vec<String>) -> Result<Value> {
+    let mut words = vec![];
+    let mut args = json!({});
+    let mut req = json!({"api_version":1});
+    let mut tokens = tokens.into_iter();
+    while let Some(w) = tokens.next() {
+        let mut next = || {
+            tokens
+                .next()
+                .with_context(|| format!("missing argument after {w}"))
+        };
+        match w.as_str() {
+            "--json" | "--ndjson" => (),
+            "--input" => {
+                let supplied: Value = serde_json::from_str(&input(&next()?)?)?;
+                for (k, v) in supplied.as_object().context("expected json object")? {
+                    ensure!(args.get(k).is_none(), "duplicate argument {k}");
+                    args[k] = v.clone();
+                }
+            }
+            "--stdin" => args["source"] = json!(input("-")?),
+            "--set" => assignment(&mut args, &next()?)?,
+            "--if-revision" => req["if_revision"] = json!(next()?.parse::<u64>()?),
+            "--wait" => req["wait"] = json!(next()?),
+            "--timeout-ms" => req["timeout_ms"] = json!(next()?.parse::<u64>()?),
+            "--request-id" => req["request_id"] = json!(next()?),
+            "--detail" | "--dry-run" | "--now" | "--source" | "--resolved" | "--force"
+            | "--overwrite" | "--all" => args[w[2..].replace('-', "_")] = json!(true),
+            "--inventory" => args["inventory"] = serde_json::from_str(&input(&next()?)?)?,
+            "--format"
+            | "--device"
+            | "--from"
+            | "--to"
+            | "--channels"
+            | "--name"
+            | "--mode"
+            | "--since"
+            | "--selection-generation"
+            | "--inventory-generation"
+            | "--low-latency"
+            | "--path"
+            | "--value"
+            | "--hash" => args[w[2..].replace('-', "_")] = parse_value(&next()?),
+            _ if w.starts_with("--") => bail!("unknown option {w}"),
+            _ => words.push(w),
+        }
+    }
+    let mut it = words.into_iter();
+    let first = it.next().unwrap_or_else(|| "status".into());
+    let op = match first.as_str() {
+        "rpc" => it.next().context("rpc METHOD --input -")?,
+        "status" | "events" | "logs" | "metrics" | "doctor" | "dashboard" | "tui" | "schema"
+        | "capabilities" | "batch" | "completions" => first,
+        "panic" => match it.next() {
+            Some(v) if v == "clear" => "panic.clear".into(),
+            Some(_) => bail!("expected panic clear"),
+            None => first,
+        },
+        _ => format!(
+            "{}.{}",
+            first,
+            it.next().context("expected subcommand")?.replace('-', "_")
+        ),
+    };
+    ensure!(
+        !(op == "events" || op.ends_with(".watch")) || req.get("request_id").is_none(),
+        "--request-id is only valid for a single request, not events or watch"
+    );
+    let mut pos = it.collect::<Vec<_>>();
+    if op == "param.set" && pos.iter().any(|s| s.contains('=')) {
+        for s in pos.drain(..) {
+            assignment(&mut args, &s)?;
+        }
+    }
+    if op == "startup.set" && pos.len() == 2 {
+        args["mode"] = json!(pos.remove(0));
+    }
+    if let Some(id) = pos.first() {
+        args["id"] = json!(id);
+    }
+    if let Some(s) = pos.get(1) {
+        args["value"] = parse_value(s);
+        args["name"] = json!(s);
+    }
+    ensure!(pos.len() <= 2, "unexpected positional arguments");
+    ensure!(args.is_object(), "method arguments must be a JSON object");
+    req["op"] = json!(op);
+    req["args"] = args;
+    Ok(req)
+}
+pub fn run(tokens: Vec<String>) -> Result<Value> {
+    if tokens.iter().any(|s| s == "--help" || s == "-h") {
+        println!(
+            "AudioRouter {}\n\naudiorouter [COMMAND [ACTION] [ID]] [--set KEY=VALUE] [--json]\naudiorouter rpc METHOD --input - [--if-revision N] [--request-id ID]\naudiorouter events [--since CURSOR] --ndjson\n\nSetup\n  audiorouter service enable --now\n  audiorouter config init\n  audiorouter device list --json\n  audiorouter config plan --json\n  audiorouter config reload\n  audiorouter preset form record --json\n  audiorouter preset apply record --set input_device=ENDPOINT_ID --set output_device=@auto\n  audiorouter route list\n  audiorouter scene save quiet\n\nOptions\n  --input FILE|-     read a JSON argument object\n  --stdin            read source from stdin\n  --set KEY=VALUE    typed assignment, repeatable\n  --dry-run          preview a supported operation without applying\n  --hash TOKEN       source.read hash for replacing or deleting a file\n  --if-revision N    reject stale edits\n  --request-id ID    deduplicate single requests (excludes events and watch)\n  --wait STAGE       accepted, applied, flowing [--timeout-ms N]\n  --json             one structured response, including errors\n  --ndjson           line-delimited watch output\n  --source           print raw source for view get or source read\n  --inventory FILE   simulated inventory for config test\n\nLocal: service status/start/stop/restart/enable/disable [--now], dashboard, tui\nUse schema --json for method arguments. Daemon methods:\n{}",
+            env!("APP_VERSION"),
+            crate::daemon::operations().join("  ")
+        );
+        return Ok(Value::Null);
+    }
+    if tokens.iter().any(|s| s == "--version" || s == "-V") {
+        println!("audiorouter {}", env!("APP_VERSION"));
+        return Ok(Value::Null);
+    }
+    let mut msg = parse(tokens)?;
+    let op = msg["op"].as_str().unwrap().to_string();
+    let stage = msg.as_object_mut().unwrap().remove("wait").or_else(|| {
+        (op == "operation.wait").then(|| {
+            msg["args"]
+                .get("stage")
+                .cloned()
+                .unwrap_or(json!("applied"))
+        })
+    });
+    let timeout = msg
+        .as_object_mut()
+        .unwrap()
+        .remove("timeout_ms")
+        .and_then(|t| t.as_u64())
+        .unwrap_or(5000);
+    if let Some(stage) = stage {
+        ensure!(
+            matches!(stage.as_str(), Some("accepted" | "applied" | "flowing")) && timeout <= 300000,
+            "expected --wait accepted|applied|flowing and --timeout-ms up to 300000"
+        );
+        ensure!(
+            !op.starts_with("service.")
+                && !matches!(op.as_str(), "dashboard" | "tui" | "events" | "completions")
+                && !op.ends_with(".watch"),
+            "unsupported wait for local command"
+        );
+        let (id, mut result) = if op == "operation.wait" {
+            (
+                msg["args"]["id"]
+                    .as_str()
+                    .context("expected request id")?
+                    .to_owned(),
+                Value::Null,
+            )
+        } else {
+            if msg["request_id"].is_null() {
+                msg["request_id"] = json!(format!(
+                    "{:016x}",
+                    getrandom::u64().map_err(|e| anyhow::anyhow!("{e}"))?
+                ))
+            }
+            let response = audiorouter::send(&msg)?;
+            if response["ok"] != true {
+                return Ok(response);
+            }
+            (msg["request_id"].as_str().unwrap().to_owned(), response)
+        };
+        let end = std::time::Instant::now() + Duration::from_millis(timeout);
+        let mut args = json!({"id":id,"stage":stage});
+        loop {
+            let observation = audiorouter::request("operation.wait", args.clone())?;
+            if observation["ok"] != true || observation["data"]["ready"] == true {
+                if observation["ok"] != true || result.is_null() {
+                    return Ok(observation);
+                }
+                result["observation"] = observation["data"].clone();
+                return Ok(result);
+            }
+            if args["baseline"].is_null() {
+                args["baseline"] = observation["data"]["cursors"].clone()
+            }
+            if std::time::Instant::now() >= end {
+                return Ok(
+                    json!({"api_version":1,"ok":false,"request_id":id,"error":{"code":"timeout","message":"operation accepted, wait deadline elapsed"}}),
+                );
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+    if op.starts_with("service.") {
+        ensure!(
+            msg["args"]
+                .as_object()
+                .unwrap()
+                .keys()
+                .all(|k| k == "now" && matches!(op.as_str(), "service.enable" | "service.disable")),
+            "unexpected service arguments"
+        );
+        return crate::service::run(&op, &msg["args"]);
+    }
+    match op.as_str() {
+        "dashboard" => {
+            crate::dashboard::launch(None)?;
+            return Ok(success(json!({"launched":true})));
+        }
+        "tui" => return crate::tui::run(),
+        "schema" | "capabilities" => return Ok(success(crate::daemon::schema())),
+        "completions" => {
+            let mut cmd = clap::Command::new("audiorouter");
+            let mut groups = std::collections::BTreeMap::new();
+            for op in crate::daemon::operations() {
+                let (name, sub) = op.split_once('.').unwrap_or((op, ""));
+                let group = groups
+                    .entry(name)
+                    .or_insert_with(|| clap::Command::new(name));
+                if !sub.is_empty() {
+                    *group = group.clone().subcommand(clap::Command::new(sub))
+                }
+            }
+            for g in groups.into_values() {
+                cmd = cmd.subcommand(g)
+            }
+            clap_complete::generate(
+                msg["args"]["id"]
+                    .as_str()
+                    .unwrap_or("zsh")
+                    .parse::<clap_complete::Shell>()
+                    .map_err(anyhow::Error::msg)?,
+                &mut cmd,
+                "audiorouter",
+                &mut io::stdout(),
+            );
+            return Ok(Value::Null);
+        }
+        "events" | "meter.watch" | "device.watch" | "preset.watch" | "view.watch" => {
+            let method = match op.as_str() {
+                "meter.watch" => "meter.get",
+                "device.watch" => "device.list",
+                "preset.watch" => "status",
+                "view.watch" => "view.tree",
+                _ => "events",
+            };
+            msg["op"] = json!(method);
+            let mut last = Value::Null;
+            loop {
+                let result = audiorouter::send(&msg)?;
+                if result["ok"] != true {
+                    return Ok(result);
+                }
+                if method == "events" {
+                    for e in result["data"]["events"].as_array().unwrap() {
+                        writeln!(io::stdout(), "{e}")?;
+                    }
+                    msg["args"]["since"] = result["data"]["cursor"].clone();
+                } else if result != last {
+                    writeln!(io::stdout(), "{result}")?;
+                    last = result
+                }
+                std::thread::sleep(Duration::from_millis(if method == "meter.get" {
+                    50
+                } else {
+                    250
+                }));
+            }
+        }
+        _ => (),
+    }
+    match audiorouter::send(&msg) {
+        Err(e) if op == "status" && crate::service::offline(&e) => {
+            Ok(success(json!({"running":false})))
+        }
+        other => Ok(other?),
     }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
-    fn no_subcommand_is_run() {
-        let cli = Cli::parse_from(["audiorouter"]);
-        assert_eq!(cli.command_or_default(), Command::Run);
-    }
-
-    #[test]
-    fn run_subcommand() {
-        let cli = Cli::parse_from(["audiorouter", "run"]);
-        assert_eq!(cli.command_or_default(), Command::Run);
-    }
-
-    #[test]
-    fn check_subcommand() {
-        let cli = Cli::parse_from(["audiorouter", "check"]);
-        assert_eq!(cli.command_or_default(), Command::Check);
-    }
-
-    #[test]
-    fn list_devices_subcommand() {
-        let cli = Cli::parse_from(["audiorouter", "list-devices"]);
-        assert_eq!(cli.command_or_default(), Command::ListDevices);
-    }
-
-    #[test]
-    fn config_path_subcommand() {
-        let cli = Cli::parse_from(["audiorouter", "config-path"]);
-        assert_eq!(cli.command_or_default(), Command::ConfigPath);
-    }
-
-    #[test]
-    fn dashboard_subcommand_defaults() {
-        let cli = Cli::parse_from(["audiorouter", "dashboard"]);
+    fn streams_reject_cached_request_ids() {
+        for cmd in [
+            "events --since 1",
+            "meter watch",
+            "device watch",
+            "preset watch",
+            "view watch",
+            "rpc meter.watch",
+        ] {
+            let parse_cmd = |line: &str| parse(line.split_whitespace().map(String::from).collect());
+            assert!(parse_cmd(cmd).is_ok());
+            assert!(
+                parse_cmd(&format!("{cmd} --request-id fixed"))
+                    .unwrap_err()
+                    .to_string()
+                    .contains("--request-id")
+            );
+        }
         assert_eq!(
-            cli.command_or_default(),
-            Command::Dashboard {
-                host: false,
-                port: 7822,
-                no_open: false,
-            }
+            parse(vec!["status".into(), "--request-id".into(), "once".into()]).unwrap()["request_id"],
+            "once"
         );
     }
-
     #[test]
-    fn dashboard_no_open_flag() {
-        let cli = Cli::parse_from(["audiorouter", "dashboard", "--no-open"]);
-        assert_eq!(
-            cli.command_or_default(),
-            Command::Dashboard {
-                host: false,
-                port: 7822,
-                no_open: true,
-            }
-        );
-    }
-
-    #[test]
-    fn dashboard_host_and_port_flags() {
-        let cli = Cli::parse_from([
-            "audiorouter",
-            "dashboard",
-            "--host",
-            "--port",
-            "9000",
-            "--no-open",
-        ]);
-        assert_eq!(
-            cli.command_or_default(),
-            Command::Dashboard {
-                host: true,
-                port: 9000,
-                no_open: true,
-            }
-        );
-    }
-
-    // --- global flags work before and after the subcommand ---
-
-    #[test]
-    fn config_flag_before_subcommand() {
-        let cli = Cli::parse_from(["audiorouter", "-c", "cfg.toml", "check"]);
-        assert_eq!(cli.command_or_default(), Command::Check);
-        assert_eq!(cli.config, Some(PathBuf::from("cfg.toml")));
-    }
-
-    #[test]
-    fn config_flag_after_subcommand() {
-        let cli = Cli::parse_from(["audiorouter", "check", "-c", "cfg.toml"]);
-        assert_eq!(cli.command_or_default(), Command::Check);
-        assert_eq!(cli.config, Some(PathBuf::from("cfg.toml")));
-    }
-
-    #[test]
-    fn config_flag_without_subcommand() {
-        let cli = Cli::parse_from(["audiorouter", "-c", "cfg.toml"]);
-        assert_eq!(cli.command_or_default(), Command::Run);
-        assert_eq!(cli.config, Some(PathBuf::from("cfg.toml")));
-    }
-
-    #[test]
-    fn quiet_flag() {
-        let cli = Cli::parse_from(["audiorouter", "--quiet", "run"]);
-        assert!(cli.quiet);
-    }
-
-    #[test]
-    fn verbose_flags() {
-        let cli = Cli::parse_from(["audiorouter", "-vv", "run"]);
-        assert_eq!(cli.verbose, 2);
+    fn structured() {
+        let req = parse(
+            "preset apply voice --set pitch=-2 --set monitor=false --json --if-revision 9"
+                .split_whitespace()
+                .map(String::from)
+                .collect(),
+        )
+        .unwrap();
+        assert_eq!(req["args"]["set"], json!({"pitch":-2,"monitor":false}));
+        assert_eq!(req["if_revision"], 9);
     }
 }

@@ -2,7 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use cpal::traits::HostTrait;
+use cpal::traits::{DeviceTrait, HostTrait};
 use serde::Serialize;
 
 use crate::devices::{collect_devices, max_channels, preferred_channels};
@@ -10,6 +10,13 @@ use crate::devices::{collect_devices, max_channels, preferred_channels};
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct AudioDeviceInfo {
+    pub id: String,
+    /// Physical presentation only. Never use as a routing or permission key.
+    pub group_id: String,
+    pub uid: String,
+    pub safe_monitor: bool,
+    pub monitor_output_id: Option<String>,
+    pub monitor_reason: String,
     pub name: String,
     pub max_input_channels: u16,
     pub max_output_channels: u16,
@@ -29,41 +36,71 @@ pub struct DevicesResponse {
 /// Enumerate currently visible system audio devices without reading audiorouter config.
 pub fn list_audio_devices() -> anyhow::Result<DevicesResponse> {
     let host = cpal::default_host();
-    let default_input_name = host.default_input_device().map(|d| d.to_string());
-    let default_output_name = host.default_output_device().map(|d| d.to_string());
-
-    let input_devices = collect_devices(&host, true)?;
-    let output_devices = collect_devices(&host, false)?;
-
-    let mut names = Vec::new();
-    let mut seen = HashSet::new();
-    for d in input_devices.iter().chain(output_devices.iter()) {
-        let name = d.to_string();
-        if seen.insert(name.clone()) {
-            names.push(name);
+    let default_input = host.default_input_device().and_then(|d| d.id().ok());
+    let default_output = host.default_output_device().and_then(|d| d.id().ok());
+    let mut endpoints = std::collections::BTreeMap::new();
+    for input in [true, false] {
+        for device in collect_devices(&host, input)? {
+            // A device can retire between enumeration and the property read.
+            // Never identify a disappearing device by its display name.
+            let Ok(id) = device.id() else { continue };
+            let pair = endpoints.entry(id.to_string()).or_insert((None, None));
+            if input {
+                pair.0 = Some(device)
+            } else {
+                pair.1 = Some(device)
+            }
         }
     }
-
-    let input_by_name: HashMap<String, _> = input_devices
-        .iter()
-        .map(|d| (d.to_string(), d.clone()))
-        .collect();
-    let output_by_name: HashMap<String, _> = output_devices
-        .iter()
-        .map(|d| (d.to_string(), d.clone()))
-        .collect();
-
     let mut all = Vec::new();
-    for name in names {
-        let input = input_by_name.get(&name);
-        let output = output_by_name.get(&name);
+    for (id, (input, output)) in &endpoints {
+        let input = input.as_ref();
+        let output = output.as_ref();
+        let device = input.or(output).unwrap();
+        // CPAL's macOS Display calls description() again, returning fmt::Error
+        // on removal. Calling to_string() in that case would panic.
+        let description = device.description().ok();
+        let name = description
+            .as_ref()
+            .map(|d| d.name().to_owned())
+            .unwrap_or_else(|| id.clone());
+        let safe_monitor = output.is_some()
+            && description.is_some_and(|d| {
+                matches!(
+                    d.device_type(),
+                    cpal::DeviceType::Headphones | cpal::DeviceType::Headset
+                ) && !matches!(
+                    d.interface_type(),
+                    cpal::InterfaceType::Virtual
+                        | cpal::InterfaceType::Aggregate
+                        | cpal::InterfaceType::Network
+                        | cpal::InterfaceType::Hdmi
+                        | cpal::InterfaceType::DisplayPort
+                )
+            });
+
+        let Ok(endpoint) = device.id() else { continue };
+        if endpoint.to_string() != *id {
+            continue;
+        }
         all.push(AudioDeviceInfo {
+            id: id.clone(),
+            group_id: id.clone(),
+            uid: endpoint.id().to_string(),
+            safe_monitor,
+            monitor_output_id: None,
+            monitor_reason: if safe_monitor {
+                "headphones"
+            } else {
+                "headphones_not_verified"
+            }
+            .into(),
             max_input_channels: input.and_then(|d| max_channels(d, true)).unwrap_or(0),
             max_output_channels: output.and_then(|d| max_channels(d, false)).unwrap_or(0),
             preferred_input_channels: input.map(|d| preferred_channels(d, true)).unwrap_or(0),
             preferred_output_channels: output.map(|d| preferred_channels(d, false)).unwrap_or(0),
-            is_default_input: default_input_name.as_deref() == Some(name.as_str()),
-            is_default_output: default_output_name.as_deref() == Some(name.as_str()),
+            is_default_input: default_input.as_ref() == Some(&endpoint),
+            is_default_output: default_output.as_ref() == Some(&endpoint),
             name,
         });
     }
@@ -181,6 +218,12 @@ mod tests {
 
     fn dev(name: &str, i: u16, o: u16) -> AudioDeviceInfo {
         AudioDeviceInfo {
+            id: name.to_string(),
+            group_id: name.to_string(),
+            uid: name.to_string(),
+            safe_monitor: false,
+            monitor_output_id: None,
+            monitor_reason: String::new(),
             name: name.to_string(),
             max_input_channels: i,
             max_output_channels: o,

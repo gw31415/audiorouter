@@ -1,13 +1,103 @@
 //! Control plane for the optional macOS loopback plug-in. A configuration
 //! owns a set of devices. No audio samples cross this interface.
 use crate::{error::AppError, validate::ValidatedConfig};
-use std::path::Path;
+use anyhow::{Context, Result as AnyResult, ensure};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
 
+pub const UID_PREFIX: &str = "dev.amas.audiorouter.";
+#[derive(Clone, Serialize, Deserialize, Default)]
+pub struct Registry {
+    owner: [u8; 8],
+    entries: BTreeMap<String, Identity>,
+}
+#[derive(Clone, Serialize, Deserialize)]
+struct Identity {
+    name: String,
+    uuid: [u8; 16],
+}
+fn random<const N: usize>() -> AnyResult<[u8; N]> {
+    let mut bytes = [0; N];
+    getrandom::fill(&mut bytes).map_err(|e| anyhow::anyhow!("{e}"))?;
+    Ok(bytes)
+}
+fn uid(uuid: &[u8; 16]) -> String {
+    format!("{UID_PREFIX}{:032x}", u128::from_be_bytes(*uuid))
+}
+impl Registry {
+    // The logical key belongs in portable virtual.toml; only the private
+    // registry holds the machine-local UUID. Removing a key retires its UUID.
+    pub fn reconcile(&mut self, entries: &[(String, String)]) -> AnyResult<()> {
+        if self.owner == [0; 8] {
+            self.owner = random()?
+        }
+        let mut next = BTreeMap::new();
+        for (id, name) in entries {
+            ensure!(
+                !id.is_empty() && id.len() <= 128 && !id.chars().any(char::is_control),
+                "invalid virtual id"
+            );
+            let uuid = if let Some(prev) = self.entries.get(id) {
+                prev.uuid
+            } else {
+                let mut u: [u8; 16] = random()?;
+                u[6] = (u[6] & 0xf) | 0x40;
+                u[8] = (u[8] & 0x3f) | 0x80;
+                u
+            };
+            ensure!(
+                next.insert(
+                    id.clone(),
+                    Identity {
+                        name: name.clone(),
+                        uuid
+                    }
+                )
+                .is_none(),
+                "duplicate virtual id"
+            );
+        }
+        self.entries = next;
+        Ok(())
+    }
+    // Preset names remain reserved across deactivation so grants keep the
+    // same machine-local identity when a preset is selected again.
+    pub fn reserve(&mut self, names: impl Iterator<Item = String>) -> AnyResult<()> {
+        let keys: std::collections::BTreeSet<_> =
+            self.entries.keys().cloned().chain(names).collect();
+        self.reconcile(&keys.into_iter().map(|n| (n.clone(), n)).collect::<Vec<_>>())
+    }
+    pub fn device_uid(&self, name: &str) -> AnyResult<String> {
+        Ok(uid(&self.uuid(name)?))
+    }
+    fn uuid(&self, name: &str) -> AnyResult<[u8; 16]> {
+        Ok(self
+            .entries
+            .values()
+            .find(|e| e.name == name)
+            .context("unregistered virtual device")?
+            .uuid)
+    }
+    pub fn removed_uids(&self, next: &Self) -> Vec<String> {
+        self.entries
+            .iter()
+            .filter(|(id, _)| !next.entries.contains_key(*id))
+            .map(|(_, entry)| uid(&entry.uuid))
+            .collect()
+    }
+    pub fn describe(&self, id: &str, d: &crate::config::VirtualDeviceConfig) -> Value {
+        let mut v = json!(d);
+        v["id"] = json!(id);
+        v["uid"] = json!(self.entries.get(id).map(|e| uid(&e.uuid)));
+        v
+    }
+}
 #[cfg(target_os = "macos")]
-pub use mac::{BUNDLE_ID, UID_PREFIX, begin, check};
+pub use mac::{BUNDLE_ID, begin, installed};
 
 #[cfg(not(target_os = "macos"))]
-pub fn check(_: &Path, plan: &ValidatedConfig) -> Result<(), AppError> {
+pub fn check(_: &Registry, plan: &ValidatedConfig) -> Result<(), AppError> {
     if plan.config.virtual_devices.is_empty() {
         Ok(())
     } else {
@@ -22,7 +112,7 @@ impl Change {
     pub fn commit(self) {}
 }
 #[cfg(not(target_os = "macos"))]
-pub fn begin(path: &Path, plan: &ValidatedConfig) -> Result<Change, AppError> {
+pub fn begin(path: &Registry, plan: &ValidatedConfig) -> Result<Change, AppError> {
     check(path, plan)?;
     Ok(Change)
 }
@@ -41,31 +131,18 @@ mod mac {
     use std::time::{Duration, Instant};
 
     pub const BUNDLE_ID: &str = "dev.amas.audiorouter.driver";
-    pub const UID_PREFIX: &str = "dev.amas.audiorouter.";
-    const LIST: u32 = u32::from_be_bytes(*b"arv1");
-    const RECORD: usize = 144;
+
+    const LIST: u32 = u32::from_be_bytes(*b"arv2");
+    const RECORD: usize = 160;
     // Flag opt-outs only, keeping legacy records in automatic mode.
     const DISABLE_LOW_LATENCY: u32 = 1 << 31;
     const MAX: usize = 32;
     type Owner = [u8; 8];
     const INSTALL: &str = "AudioRouter.driver unavailable. Install the macOS driver with scripts/install-driver.sh before using [[virtual_devices]].";
 
-    // FNV-1a of the full path stays stable across atomic saves and software
-    // upgrades. The token namespaces configurations, it is not a credential.
-    fn owner(path: &Path) -> Owner {
-        path.as_os_str()
-            .as_encoded_bytes()
-            .iter()
-            .fold(0xcbf29ce484222325u64, |n, b| {
-                (n ^ u64::from(*b)).wrapping_mul(0x100000001b3)
-            })
-            .to_be_bytes()
+    pub fn installed() -> bool {
+        plugin().is_some()
     }
-
-    fn uid(key: Owner, name: &str) -> String {
-        format!("{UID_PREFIX}{:016x}.{name}", u64::from_be_bytes(key))
-    }
-
     fn plugin() -> Option<u32> {
         let bundle = CFString::from_str(BUNDLE_ID);
         let ptr = CFRetained::as_ptr(&bundle);
@@ -85,7 +162,8 @@ mod mac {
         (status == 0 && size == 4 && id != 0 && advertises(id, LIST)).then_some(id)
     }
 
-    fn packet(key: Owner, plan: &ValidatedConfig) -> Vec<u8> {
+    fn packet(registry: &Registry, plan: &ValidatedConfig) -> Result<Vec<u8>, AppError> {
+        let key = registry.owner;
         let mut bytes = key.to_vec();
         for dev in &plan.config.virtual_devices {
             let mut record = [0; RECORD];
@@ -98,9 +176,14 @@ mod mac {
             };
             record[12..16].copy_from_slice(&(u32::from(dev.channels) | flags).to_le_bytes());
             record[16..16 + dev.name.len()].copy_from_slice(dev.name.as_bytes());
+            record[144..].copy_from_slice(
+                &registry
+                    .uuid(&dev.name)
+                    .map_err(|e| AppError::config(e.to_string()))?,
+            );
             bytes.extend(record);
         }
-        bytes
+        Ok(bytes)
     }
 
     fn previous(key: Owner, table: &[u8]) -> Result<Vec<u8>, AppError> {
@@ -122,7 +205,7 @@ mod mac {
     fn write(id: u32, bytes: &[u8]) -> Result<(), AppError> {
         let data = CFData::from_bytes(bytes);
         let ptr = CFRetained::as_ptr(&data);
-        // SAFETY: arv1 is advertised as a CFPropertyListRef. data lives
+        // SAFETY: arv2 is advertised as a CFPropertyListRef. data lives
         // through this synchronous call, including when removing the last device.
         let status = unsafe {
             AudioObjectSetPropertyData(
@@ -161,18 +244,13 @@ mod mac {
         }
     }
 
-    pub fn check(path: &Path, plan: &ValidatedConfig) -> Result<(), AppError> {
-        prepare(path, plan).map(|_| ())
-    }
-
     struct Update {
         id: u32,
-        key: Owner,
         old: Vec<u8>,
         new: Vec<u8>,
     }
 
-    fn prepare(path: &Path, plan: &ValidatedConfig) -> Result<Option<Update>, AppError> {
+    fn prepare(path: &Registry, plan: &ValidatedConfig) -> Result<Option<Update>, AppError> {
         let devices = &plan.config.virtual_devices;
         let Some(id) = plugin() else {
             return if devices.is_empty() {
@@ -181,14 +259,11 @@ mod mac {
                 Err(AppError::runtime(INSTALL))
             };
         };
-        let canonical = path
-            .canonicalize()
-            .map_err(|e| AppError::runtime(format!("{}: {e}", path.display())))?;
-        let key = owner(&canonical);
+        let key = path.owner;
         let table = data_property(id, LIST, MAX * RECORD)
             .ok_or_else(|| AppError::runtime("cannot read AudioRouter.driver device list"))?;
         let old = previous(key, &table)?;
-        let new = packet(key, plan);
+        let new = packet(path, plan)?;
         if old == new && devices.is_empty() {
             return Ok(None);
         }
@@ -200,7 +275,7 @@ mod mac {
         // An old route left in the file would keep its own pending deletion
         // alive forever, since a busy device remains visible in Core Audio.
         for record in old[8..].as_chunks::<RECORD>().0 {
-            let name = std::ffi::CStr::from_bytes_until_nul(&record[16..])
+            let name = std::ffi::CStr::from_bytes_until_nul(&record[16..144])
                 .ok()
                 .and_then(|s| s.to_str().ok())
                 .ok_or_else(|| AppError::runtime("invalid virtual device name from driver"))?;
@@ -220,9 +295,16 @@ mod mac {
                 .devices()
                 .map_err(|e| AppError::runtime(e.to_string()))?
             {
-                let name = device.to_string();
+                // The HAL object may disappear during the collision check.
+                // Fail this publication instead of formatting a stale device.
+                let description = device
+                    .description()
+                    .map_err(|e| AppError::runtime(e.to_string()))?;
+                let name = description.name();
                 if devices.iter().any(|d| d.name == name)
-                    && !device.id().is_ok_and(|id| id.id() == uid(key, &name))
+                    && !device
+                        .id()
+                        .is_ok_and(|id| path.uuid(name).is_ok_and(|u| id.id() == uid(&u)))
                 {
                     return Err(AppError::config(format!(
                         "virtual device name {name:?} is already in use"
@@ -230,11 +312,11 @@ mod mac {
                 }
             }
         }
-        Ok(Some(Update { id, key, old, new }))
+        Ok(Some(Update { id, old, new }))
     }
 
-    pub fn begin(path: &Path, plan: &ValidatedConfig) -> Result<Change, AppError> {
-        let Some(Update { id, key, old, new }) = prepare(path, plan)? else {
+    pub fn begin(path: &Registry, plan: &ValidatedConfig) -> Result<Change, AppError> {
+        let Some(Update { id, old, new }) = prepare(path, plan)? else {
             return Ok(Change::default());
         };
         let mut change = Change::default();
@@ -246,7 +328,9 @@ mod mac {
         // Wait only on the control thread, never on a device's I/O thread.
         let deadline = Instant::now() + Duration::from_secs(2);
         for device in &plan.config.virtual_devices {
-            let name = uid(key, &device.name);
+            let name = uid(&path
+                .uuid(&device.name)
+                .map_err(|e| AppError::config(e.to_string()))?);
             while device_id(&name).is_none() {
                 if Instant::now() >= deadline {
                     return Err(AppError::runtime(format!(
@@ -281,8 +365,14 @@ low_latency = true
                 .unwrap(),
             )
             .unwrap();
-            let key = owner(Path::new("/a/config.toml"));
-            let bytes = packet(key, &plan);
+            let mut reg = Registry::default();
+            reg.reconcile(&[
+                ("one".into(), "Recording".into()),
+                ("two".into(), "Voice".into()),
+            ])
+            .unwrap();
+            let key = reg.owner;
+            let bytes = packet(&reg, &plan).unwrap();
             assert_eq!(&bytes[20..24], &[16, 0, 0, 0x80]);
             assert_eq!(&bytes[RECORD + 20..RECORD + 24], &[2, 0, 0, 0]);
             assert_eq!(previous(key, &bytes[8..]).unwrap(), bytes);
@@ -294,10 +384,13 @@ low_latency = true
                 toml::from_str("[[virtual_devices]]\nname='通話'\nchannels=1").unwrap(),
             )
             .unwrap();
-            let a = owner(Path::new("/a/config.toml"));
-            let b = owner(Path::new("/b/config.toml"));
-            let one = packet(a, &plan);
-            let two = packet(b, &plan);
+            let mut r = Registry::default();
+            r.reconcile(&[("one".into(), "通話".into())]).unwrap();
+            let a = r.owner;
+            let one = packet(&r, &plan).unwrap();
+            r.owner = random().unwrap();
+            let b = r.owner;
+            let two = packet(&r, &plan).unwrap();
             assert_ne!(a, b);
             assert_eq!(one.len(), 8 + RECORD);
             assert_eq!(&one[16..20], &48000u32.to_le_bytes());
@@ -307,10 +400,23 @@ low_latency = true
             assert_eq!(previous(b, &table).unwrap(), two);
             assert_eq!(previous(a, &[]).unwrap(), a);
             assert!(previous(a, &table[1..]).is_err());
-            assert_eq!(
-                uid([0, 1, 2, 3, 4, 5, 6, 255], "通話"),
-                "dev.amas.audiorouter.00010203040506ff.通話"
-            );
+            assert_eq!(&one[8 + 144..], r.uuid("通話").unwrap());
         }
+    }
+}
+#[cfg(test)]
+mod registry_tests {
+    use super::*;
+    #[test]
+    fn rename_and_recreate() {
+        let mut r = Registry::default();
+        r.reconcile(&[("desk".into(), "Old".into())]).unwrap();
+        let old = r.uuid("Old").unwrap();
+        let mut r: Registry = serde_json::from_value(json!(r)).unwrap();
+        r.reconcile(&[("desk".into(), "New".into())]).unwrap();
+        assert_eq!(r.uuid("New").unwrap(), old);
+        r.reconcile(&[]).unwrap();
+        r.reconcile(&[("desk".into(), "New".into())]).unwrap();
+        assert_ne!(r.uuid("New").unwrap(), old);
     }
 }

@@ -3,6 +3,7 @@
 #include <CoreAudio/CoreAudio.h>
 #include <CoreFoundation/CoreFoundation.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 
@@ -146,7 +147,7 @@ static OSStatus cycle(AudioDeviceID id, const AudioTimeStamp *now, const AudioBu
 }
 
 int begin(const char *uid, UInt32 frames, int reverse) {
-    if (strncmp(uid, "dev.amas.audiorouter.", 21) || !strstr(uid, ".AR-Bench-") ||
+    if (strncmp(uid, "dev.amas.audiorouter.", 21) || !getenv("AR_BENCH_UID") || strcmp(uid, getenv("AR_BENCH_UID")) ||
         !frames || frames > 512) return -1;
     memset(probes, 0, sizeof probes);
     probes[0].id = find_uid(uid);

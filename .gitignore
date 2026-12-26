@@ -1,2 +1,5 @@
 /target
 /docs/book/
+
+/crates/audiorouter-dashboard/dashboard/node_modules/
+/crates/audiorouter-dashboard/dashboard/dist/

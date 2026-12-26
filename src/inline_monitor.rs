@@ -1,6 +1,6 @@
 //! Optional parallel monitor. One dry feed still goes through the provider's
-//! normal device for calls. Only physical playback routes may switch to the
-//! in-process copy. Never send that copy back through the same processor.
+//! normal device for calls. Physical playback and terminal AudioRouter mixes
+//! can share the in-process copy. Never feed it back to the processor.
 use super::*;
 use crate::devices::ResolvedAudioDevices;
 use crate::direct_monitor::{address, advertises, data_property, device_id};
@@ -39,7 +39,7 @@ fn scalar(id: u32, selector: u32) -> Option<u32> {
 
 // Device.owner is often the HAL system object. Get the actual provider from
 // the plugin's own device list instead of trusting a name or UID prefix.
-fn provider(device: u32) -> Option<String> {
+pub(crate) fn provider(device: u32) -> Option<String> {
     let mut plugins = [0; 256];
     let n = words(
         kAudioObjectSystemObject as u32,
@@ -90,6 +90,70 @@ fn physical(dev: &Device) -> bool {
                 && kind != kAudioDeviceTransportTypeVirtual
                 && kind != kAudioDeviceTransportTypeAggregate
         })
+}
+
+fn terminal_mix<'a>(
+    uid: &str,
+    bundle: Option<&str>,
+    mut inputs: impl Iterator<Item = Option<&'a str>>,
+) -> bool {
+    bundle == Some(crate::virtual_devices::BUNDLE_ID)
+        && uid.strip_prefix(crate::virtual_devices::UID_PREFIX)
+            .is_some_and(|token| token.len() == 32 && token.bytes().all(|b| b.is_ascii_hexdigit()))
+        // Check physical identities, including other aliases of this sink.
+        // Fail closed if an input disappeared during discovery.
+        && inputs.all(|id| id.is_some_and(|id| id != uid))
+}
+
+// Discover and retain exactly the same set of eligible returns. Keep physical
+// playback first so a tight alternate-buffer budget never displaces it.
+fn inline_returns(
+    plan: &ValidatedConfig,
+    devices: &ResolvedAudioDevices,
+    alias: &str,
+    processor_uid: &str,
+) -> Vec<usize> {
+    let mut physical_returns = Vec::new();
+    let mut mixes = Vec::new();
+    for (i, r) in plan.routes.iter().enumerate() {
+        if r.from != alias || !devices.route_enabled(i) {
+            continue;
+        }
+        let Some(output) = devices.devices[&r.to].output.as_ref() else {
+            continue;
+        };
+        if physical(output) {
+            physical_returns.push(i);
+            continue;
+        }
+        if processor_uid != "Koe_UID" {
+            continue;
+        }
+        let Ok(uid) = output.id() else {
+            continue;
+        };
+        let Some(id) = device_id(uid.id()) else {
+            continue;
+        };
+        if transport(id) != Some(kAudioDeviceTransportTypeVirtual) {
+            continue;
+        }
+        let inputs: Vec<_> = devices
+            .devices
+            .values()
+            .filter_map(|d| d.input.as_ref())
+            .map(|input| input.id().ok())
+            .collect();
+        if terminal_mix(
+            uid.id(),
+            provider(id).as_deref(),
+            inputs.iter().map(|id| id.as_ref().map(|id| id.id())),
+        ) {
+            mixes.push(i);
+        }
+    }
+    physical_returns.extend(mixes);
+    physical_returns
 }
 
 // A call reading the virtual mic must not disable monitoring. Only other
@@ -279,7 +343,7 @@ pub(super) struct Tap<P = Processor> {
     scratch: Vec<f32>,
     channels: usize,
     incoming: Vec<RouteMixMeta>,
-    limiter: bool,
+    limiter: Option<PeakLimiter>,
     outputs: Vec<RouteProducer>,
     params: HeapCons<Parameters>,
     current: Parameters,
@@ -292,7 +356,7 @@ fn premix(
     out: &mut [f32],
     channels: usize,
     routes: &[RouteMixMeta],
-    limiter: bool,
+    limiter: Option<&mut PeakLimiter>,
 ) {
     out.fill(0.);
     for meta in routes {
@@ -306,8 +370,8 @@ fn premix(
             meta.gain,
         );
     }
-    if limiter {
-        hard_limit_buffer(out);
+    if let Some(limiter) = limiter {
+        limiter.process(out, channels);
     }
 }
 
@@ -341,6 +405,9 @@ impl<P: Render> Tap<P> {
             if self.session != 0 {
                 self.processor.process(&mut self.scratch, &[]);
             }
+            if let Some(limiter) = &mut self.limiter {
+                limiter.reset();
+            }
             self.session = token;
             self.warmup = self.processor.latency_frames();
         }
@@ -352,7 +419,7 @@ impl<P: Render> Tap<P> {
                 dst,
                 self.channels,
                 &self.incoming,
-                self.limiter,
+                self.limiter.as_mut(),
             );
             self.processor.process(dst, &p.bytes[..p.len]);
             if self.warmup > 0 {
@@ -503,6 +570,9 @@ impl Retained {
             let index = *pos;
             *pos += 1;
             keep.previous_returns.extend(&control.returns);
+            if crate::daemon::SHARED_ONLY.load(std::sync::atomic::Ordering::Acquire) {
+                continue;
+            }
             let same_mix = |r: &crate::validate::ValidatedRoute| &r.to == alias;
             let old_inputs = engine
                 .plan
@@ -517,19 +587,7 @@ impl Retained {
                 .enumerate()
                 .filter(|(i, r)| devices.route_enabled(*i) && same_mix(r))
                 .map(|(i, _)| previous.get(&i).copied());
-            let physical_outputs = plan
-                .routes
-                .iter()
-                .enumerate()
-                .filter(|(i, r)| {
-                    devices.route_enabled(*i)
-                        && &r.from == alias
-                        && devices.devices[&r.to].output.as_ref().is_some_and(physical)
-                })
-                .count();
             if !old_inputs.eq(new_inputs)
-                || control.returns.len() != physical_outputs
-                || !control.returns.iter().all(|i| next.contains_key(i))
                 || plan.device_by_name(alias).map(|d| d.limiter)
                     != engine.plan.device_by_name(alias).map(|d| d.limiter)
             {
@@ -544,6 +602,15 @@ impl Retained {
                 continue;
             };
             if device_id(uid.id()) != Some(control.id) || !unique_alias(devices, alias, &uid) {
+                continue;
+            }
+            let eligible = inline_returns(plan, devices, alias, uid.id());
+            if eligible.len() != control.returns.len()
+                || !control
+                    .returns
+                    .iter()
+                    .all(|i| next.get(i).is_some_and(|j| eligible.contains(j)))
+            {
                 continue;
             }
             *budget = budget
@@ -641,6 +708,9 @@ impl Plan {
         keep: &Retained,
     ) -> Self {
         let mut result = Self::default();
+        if crate::daemon::SHARED_ONLY.load(std::sync::atomic::Ordering::Acquire) {
+            return result;
+        }
         for dev in devices.devices.values() {
             let (Some(input), Some(output), Some(rx), Some(tx)) = (
                 &dev.input,
@@ -690,11 +760,7 @@ impl Plan {
             if !unique_alias(devices, alias, &uid) {
                 continue;
             }
-            let outgoing: Vec<_> = enabled()
-                .filter(|(_, r)| {
-                    &r.from == alias && devices.devices[&r.to].output.as_ref().is_some_and(physical)
-                })
-                .collect();
+            let outgoing = inline_returns(plan, devices, alias, uid.id());
             if outgoing.is_empty() {
                 continue;
             }
@@ -726,7 +792,8 @@ impl Plan {
             let gate = Arc::new(Gate::new(frames, src.config.sample_rate()));
             let mut outputs = Vec::new();
             let mut returns = Vec::new();
-            for (i, r) in outgoing {
+            for i in outgoing {
+                let r = &plan.routes[i];
                 let sink = devices.devices[&r.to].output_config.as_ref().unwrap();
                 let period = src
                     .frames
@@ -752,6 +819,7 @@ impl Plan {
                     Alternate {
                         index: 0,
                         other: ConsumerEntry {
+                            app_gate: None,
                             consumer,
                             channels,
                             input_frames,
@@ -771,6 +839,7 @@ impl Plan {
             }
             let cost = *budget - left;
             *budget = left;
+            let rx_rate = rx.config.sample_rate();
             let (tx, rx) = HeapRb::<Parameters>::new(4).split();
             let mut control = Control {
                 source: source.clone(),
@@ -792,7 +861,10 @@ impl Plan {
                 scratch: vec![0.; frames * channels],
                 channels,
                 incoming: incoming.into_iter().map(RouteMixMeta::from).collect(),
-                limiter: plan.device_by_name(alias).is_some_and(|d| d.limiter),
+                limiter: plan
+                    .device_by_name(alias)
+                    .is_some_and(|d| d.limiter)
+                    .then(|| PeakLimiter::new(rx_rate)),
                 outputs,
                 params: rx,
                 current: Parameters::new(&[]),
@@ -836,6 +908,7 @@ mod tests {
                 input_frames: input_frames.clone(),
             },
             ConsumerEntry {
+                app_gate: None,
                 consumer,
                 input_frames,
                 channels: 1,
@@ -880,7 +953,7 @@ mod tests {
                         gain: 0.,
                     },
                 ],
-                limiter: true,
+                limiter: Some(PeakLimiter::new(48_000)),
                 outputs: vec![a],
                 params: rx,
                 current: Parameters::new(&[]),
@@ -890,7 +963,32 @@ mod tests {
         )
     }
     fn meter() -> StreamMeters {
-        StreamMeters::new(&MeterBank::empty(), "test", 2, 2)
+        StreamMeters::new(&MeterBank::empty(), "test", 2, 2, false)
+    }
+
+    #[test]
+    fn virtual_return_requires_verified_terminal_mix() {
+        let uid = "dev.amas.audiorouter.0123456789abcdef0123456789abcdef";
+        let driver = Some(crate::virtual_devices::BUNDLE_ID);
+        let inputs = || {
+            [
+                Some("mic"),
+                Some("Koe_UID"),
+                Some("dev.amas.audiorouter.tap.1"),
+            ]
+            .into_iter()
+        };
+        assert!(terminal_mix(uid, driver, inputs()));
+        assert!(!terminal_mix(uid, Some("unrelated.driver"), inputs()));
+        assert!(!terminal_mix(uid, None, inputs()));
+        assert!(!terminal_mix("Koe_UID", driver, inputs()));
+        assert!(!terminal_mix(
+            "dev.amas.audiorouter.tap.1",
+            driver,
+            inputs()
+        ));
+        assert!(!terminal_mix(uid, driver, inputs().chain([Some(uid)])));
+        assert!(!terminal_mix(uid, driver, inputs().chain([None])));
     }
 
     #[test]
@@ -899,25 +997,41 @@ mod tests {
         let (right, mut other) = stream(1024);
         tap.outputs.push(right);
         ctl.publish(&[2]);
-        let dry = [0.25, 0.75, 2., 4.];
+        let dry = [2., 4., 0.25, 0.75];
         let meters = meter();
         tap.period(480);
         tap.push(&dry, 2, &meters);
         assert!(!ctl.gate.live()); // processor warm-up uses standby
         tap.push(&dry, 2, &meters);
         assert!(ctl.gate.live());
-        assert_eq!(dry, [0.25, 0.75, 2., 4.]);
+        assert_eq!(dry, [2., 4., 0.25, 0.75]);
         for r in [&mut left, &mut other] {
             assert_eq!(r.input_frames.load(Ordering::Relaxed), 480);
             let mut samples = [0.; 2];
             assert_eq!(r.consumer.pop_slice(&mut samples), 2);
-            assert_eq!(samples, [1., 2.]);
+            assert_eq!(samples[0], 2.);
+            assert!((samples[1] - 1. / 3.).abs() < 0.001);
         }
         ctl.publish(&[]);
         assert!(!ctl.gate.live());
         tap.push(&dry, 2, &meters);
         assert!(left.consumer.is_empty());
         assert_eq!(tap.processor.resets, 1);
+    }
+
+    #[test]
+    fn inline_limiter_does_not_carry_attenuation_into_a_new_session() {
+        let (mut ctl, mut tap, mut dst) = setup();
+        let meters = meter();
+        ctl.publish(&[1]);
+        tap.push(&[4.; 8], 2, &meters);
+        assert_eq!(dst.consumer.try_pop(), Some(1.));
+        assert_eq!(dst.consumer.try_pop(), Some(1.));
+        ctl.publish(&[]);
+        tap.push(&[0.; 4], 2, &meters);
+        ctl.publish(&[1]);
+        tap.push(&[0.5; 8], 2, &meters);
+        assert_eq!(dst.consumer.try_pop(), Some(0.5));
     }
 
     #[test]
@@ -987,7 +1101,7 @@ mod tests {
             routes: vec![],
             channels: 1,
             meters: meter(),
-            limiter: false,
+            limiter: None,
             buffer_frames: 15,
         };
         let mut retained = Retained::default();
@@ -1006,6 +1120,50 @@ mod tests {
         Rewire::new(2, [Err(1)]).apply(&mut output.consumers);
         assert!(output.alternates.is_empty());
         assert_eq!(output.consumers[0].consumer.try_pop(), Some(0.25));
+    }
+
+    #[test]
+    fn terminal_mix_replaces_only_koe_and_keeps_application_audio() {
+        let (mut ctl, mut tap, headphones) = setup();
+        let (mix, wet) = stream(128);
+        tap.outputs.push(mix);
+        let (mut app, player) = stream(128);
+        let (mut shared, standby) = stream(128);
+        let route = || RouteMixMeta {
+            from_channels: vec![1],
+            to_channels: vec![1],
+            gain: 1.,
+        };
+        let mut output = OutputState {
+            alternates: vec![Alternate {
+                index: 1,
+                other: wet,
+                gate: ctl.gate.clone(),
+                inline: false,
+                standby_len: 0,
+                idle_frames: 0,
+            }],
+            consumers: vec![player, standby],
+            routes: vec![route(), route()],
+            channels: 1,
+            meters: meter(),
+            limiter: Some(PeakLimiter::new(48_000)),
+            buffer_frames: 15,
+        };
+        app.producer.push_slice(&[2.; 15]);
+        output.process(&mut [0.; 15]);
+        ctl.publish(&[2]);
+        tap.period(15);
+        app.producer.push_slice(&[0.125; 30]);
+        shared.producer.push_slice(&[0.75; 30]);
+        tap.push(&[0.25; 34], 2, &meter());
+        let mut block = [0.; 15];
+        output.process(&mut block);
+        assert_eq!(headphones.consumer.occupied_len(), 15);
+        assert_eq!(block[14], (0.5 + 0.125) * 0.5);
+        ctl.publish(&[]);
+        output.process(&mut block);
+        assert_eq!(block[14], (0.75 + 0.125) * 0.5);
     }
 
     #[test]

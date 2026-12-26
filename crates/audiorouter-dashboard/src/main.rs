@@ -1,69 +1,1138 @@
-use std::net::SocketAddr;
-use std::path::PathBuf;
+//! Native client. Only the IO worker connects to the control socket.
+mod activation;
+mod dialog;
+use dialog::Edit;
+mod input;
+#[cfg(target_os = "macos")]
+mod koe_ui;
+#[cfg(native_forms)]
+mod native_forms;
+mod view;
+use gpui::{prelude::*, *};
+use serde_json::{Value, json};
+use std::{
+    collections::HashMap,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
+    time::{Duration, Instant},
+};
 
-use audiorouter_dashboard::{DashboardState, dashboard_router};
-
-const DEFAULT_ADDR: &str = "127.0.0.1:7822";
-
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
-    let options = Options::parse()?;
-    let state = DashboardState::new(options.config_path);
-    let _device_watcher = state.spawn_device_watcher();
-    let _config_watcher = state.spawn_config_watcher();
-    let listener = tokio::net::TcpListener::bind(options.addr).await?;
-    let local_addr = listener.local_addr()?;
-
-    println!("audiorouter-dashboard listening on http://{local_addr}");
-    let router = dashboard_router(state);
-    axum::serve(listener, router).await?;
-    Ok(())
+const BG: u32 = 0x11151c;
+const PANEL: u32 = 0x1a202b;
+const LINE: u32 = 0x303a49;
+const MUTED: u32 = 0x9caec5;
+const TEXT: u32 = 0xe6edf7;
+const ACCENT: u32 = 0x72dcca;
+const ACTIVE: u32 = 0x214842;
+const RED: u32 = 0x832f42;
+fn row() -> Div {
+    div().flex().flex_row().items_center().gap_2()
 }
-
-struct Options {
-    addr: SocketAddr,
-    config_path: PathBuf,
+fn col() -> Div {
+    div().flex().flex_col().gap_2()
 }
-
-impl Options {
-    fn parse() -> anyhow::Result<Self> {
-        let mut addr = std::env::var("AUDIOROUTER_DASHBOARD_ADDR")
-            .unwrap_or_else(|_| DEFAULT_ADDR.to_string())
-            .parse()?;
-        let mut config_path = match std::env::var_os("AUDIOROUTER_CONFIG") {
-            Some(path) => PathBuf::from(path),
-            None => audiorouter_core::default_config_path()?,
-        };
-
-        let mut args = std::env::args().skip(1);
-        while let Some(arg) = args.next() {
-            match arg.as_str() {
-                "--addr" => {
-                    let value = args
-                        .next()
-                        .ok_or_else(|| anyhow::anyhow!("--addr requires a value"))?;
-                    addr = value.parse()?;
-                }
-                "--config" => {
-                    let value = args
-                        .next()
-                        .ok_or_else(|| anyhow::anyhow!("--config requires a value"))?;
-                    config_path = PathBuf::from(value);
-                }
-                "--help" | "-h" => {
-                    print_help();
-                    std::process::exit(0);
-                }
-                other => anyhow::bail!("unknown argument: {other}"),
-            }
+fn label(x: impl Into<SharedString>) -> Div {
+    div()
+        .text_color(rgb(MUTED))
+        .text_size(px(12.))
+        .child(x.into())
+}
+fn list(v: &Value) -> &[Value] {
+    v.as_array().map(Vec::as_slice).unwrap_or_default()
+}
+fn strval(v: &Value) -> &str {
+    v.as_str().unwrap_or("")
+}
+fn title(x: &str) -> &str {
+    match x {
+        "preset" => "プリセット",
+        "selected" => "選択中",
+        "channels" => "チャンネル",
+        "devices" => "機器",
+        "diagnostics" => "診断",
+        "changes" => "変更",
+        "log" => "ログ",
+        "draft.apply" => "配線を適用",
+        "draft.discard" => "破棄",
+        "scene.save" => "プリセットとして保存",
+        "selection.auto" => "自動",
+        "live.reset" => "元に戻す",
+        _ => x,
+    }
+}
+fn call(op: &str, args: Value) -> ActionSpec {
+    ActionSpec::Call(op.to_owned(), args)
+}
+fn ask(op: &str, args: Value, name: &str, value: &str) -> ActionSpec {
+    ActionSpec::Edit(op.into(), args, name.into(), value.into())
+}
+#[derive(Clone, Hash)]
+enum ActionSpec {
+    Multi(String, String, bool, Value),
+    Call(String, Value),
+    Edit(String, Value, String, String),
+    Confirm,
+    Cancel,
+    Panel(&'static str),
+    Processor(String),
+    Device(String),
+    Pin(String),
+    Unpin(String),
+    Item(&'static str, String),
+    Virtual(&'static str, Value),
+    Connect(String, String),
+    Channels(view::channels::Change),
+    Tab(String, String),
+    Focus(usize),
+    Port(String),
+    Zoom(i16),
+    Align,
+    Lock,
+}
+impl ActionSpec {
+    // A reorder during a pointer press must never retarget its release to a
+    // different endpoint, action or preset that inherited the same row.
+    fn control_id(&self, ordinal: usize) -> u64 {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let mut hasher = DefaultHasher::new();
+        (self, ordinal).hash(&mut hasher);
+        hasher.finish()
+    }
+}
+struct State {
+    status: Value,
+    devices: Value,
+    meters: Value,
+    logs: Value,
+    draft: Value,
+}
+enum Update {
+    Quit,
+    Activate(Value),
+    Sync(Box<State>, Option<Result<u64, String>>),
+    Levels(Value),
+    Flow,
+    Message(String),
+    DeviceCreated(String, String),
+    DeviceRemoved(String),
+    Plan(Value, String, Value),
+}
+fn rpc(op: &str, args: Value, rev: Value) -> Result<Value, String> {
+    let mut msg = json!({"api_version":1,"op":op,"args":args});
+    if !rev.is_null() {
+        msg["if_revision"] = rev
+    }
+    let r = audiorouter::send(&msg).map_err(|e| e.to_string())?;
+    if r["ok"] == true {
+        Ok(r)
+    } else {
+        let message = strval(&r["error"]["message"]);
+        if message.contains("virtual device name") && message.contains("already in use") {
+            return Err("同じ名前の仮想デバイスがあります。".into());
         }
+        Err(message
+            .replace(
+                "scene is in use",
+                "使用中または起動時に選択されたプリセットです。",
+            )
+            .replace("unknown scene", "プリセットが見つかりません。")
+            .replace("scene", "プリセット"))
+    }
+}
+fn selection_request(data: &Value, op: String, mut args: Value) -> (String, Value) {
+    if data["paused"] == true
+        && matches!(
+            op.as_str(),
+            "selection.auto" | "scene.apply" | "preset.apply"
+        )
+    {
+        let snapshot = &data["snapshot"];
+        let same = match op.as_str() {
+            "selection.auto" => snapshot["selection"] == json!({}),
+            "scene.apply" => args["id"].is_string() && snapshot["selection"]["scene"] == args["id"],
+            _ => args["id"].is_string() && snapshot["selection"]["preset"] == args["id"],
+        };
+        if same && snapshot["override"] != true {
+            return ("engine.resume".into(), json!({}));
+        }
+        args["resume"] = json!(true);
+    }
+    (op, args)
+}
 
-        Ok(Self { addr, config_path })
+#[cfg(test)]
+#[::core::prelude::v1::test]
+fn off_preserves_live_on_return_and_resumes_another_selection_after_apply() {
+    let mut d =
+        json!({"paused":true,"snapshot":{"scene":"desk","selection":{},"params":{"gain":-4}}});
+    assert_eq!(
+        selection_request(&d, "selection.auto".into(), json!({})),
+        ("engine.resume".into(), json!({}))
+    );
+    for key in ["scene", "preset"] {
+        let op = format!("{key}.apply");
+        d["snapshot"] = json!({(key):"desk","selection":{}});
+        // The effective automatic choice is not an explicit selection.
+        assert_eq!(
+            selection_request(&d, op.clone(), json!({"id":"desk"})),
+            (op.clone(), json!({"id":"desk","resume":true}))
+        );
+        d["snapshot"]["selection"][key] = json!("desk");
+        assert_eq!(
+            selection_request(&d, op, json!({"id":"desk"})),
+            ("engine.resume".into(), json!({}))
+        );
+        assert_eq!(
+            selection_request(&d, "selection.auto".into(), json!({})),
+            ("selection.auto".into(), json!({"resume":true}))
+        );
+    }
+    let other = json!({"id":"other"});
+    assert_eq!(
+        selection_request(&d, "preset.apply".into(), other.clone()).1,
+        json!({"id":"other","resume":true})
+    );
+    d["paused"] = json!(false);
+    assert_eq!(
+        selection_request(&d, "preset.apply".into(), other.clone()).1,
+        other
+    );
+}
+
+fn runtime_error(reply: &Value) -> Option<&str> {
+    reply["runtime_error"]
+        .as_str()
+        .or_else(|| reply["data"]["runtime_error"].as_str())
+        .filter(|s| !s.is_empty())
+}
+fn execute(op: &str, args: Value, rev: Value, devices: &Value) -> Result<Update, String> {
+    if op == "service.stop" {
+        return match audiorouter::request(op, json!({})) {
+            Ok(reply) if reply["ok"] == true => Ok(Update::Quit),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::NotFound
+                ) =>
+            {
+                Ok(Update::Quit)
+            }
+            Ok(reply) => Err(format!(
+                "終了できませんでした — {}",
+                strval(&reply["error"]["message"])
+            )),
+            Err(e) => Err(format!("終了できませんでした — {e}")),
+        };
+    }
+    if op == "service.start" {
+        let path = std::env::current_exe()
+            .map_err(|e| e.to_string())?
+            .with_file_name(format!("audiorouter{}", std::env::consts::EXE_SUFFIX));
+        let o = std::process::Command::new(path)
+            .args(["service", "start"])
+            .output()
+            .map_err(|e| e.to_string())?;
+        if !o.status.success() {
+            return Err(String::from_utf8_lossy(&o.stderr).into_owned());
+        }
+        return Ok(Update::Message("常駐サービスを開始しました".into()));
+    }
+    let mut args = args;
+    // Local context for the confirmation only. Do not pass the current
+    // graph to the daemon as part of the proposed configuration.
+    let manual = args.as_object_mut().and_then(|a| a.remove("_manual_graph"));
+    if matches!(
+        op,
+        "preset.apply" | "scene.apply" | "config.reload" | "graph.apply"
+    ) {
+        args["dry_run"] = json!(true);
+    }
+    let r = rpc(op, args.clone(), rev)?;
+    if !matches!(
+        op,
+        "config.check"
+            | "scene.save"
+            | "scene.duplicate"
+            | "scene.rename"
+            | "preset.create"
+            | "preset.duplicate"
+            | "startup.set"
+    ) && r["data"].get("plan_id").is_none()
+        && let Some(reason) = runtime_error(&r)
+    {
+        return Ok(Update::Message(format!("音声を開始できません。 {reason}")));
+    }
+    if let Some(id) = r["data"].get("plan_id") {
+        let p = &r["data"]["preview"];
+        let graph = p.get("graph").unwrap_or(p);
+        let routes = list(&graph["routes"]);
+        let lines = routes
+            .iter()
+            .take(5)
+            .map(|r| view::describe_route(graph, r, devices))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let name = if op == "config.reload"
+            && manual
+                .as_ref()
+                .is_some_and(|g| g != p.get("graph").unwrap_or(p))
+        {
+            "現在の手動配線が設定ファイルの内容に置き換わります。"
+        } else if op == "config.reload" {
+            "ディスクの設定を採用"
+        } else if op == "graph.apply" {
+            "配線の変更"
+        } else {
+            strval(&args["id"])
+        };
+        return Ok(Update::Plan(
+            id.clone(),
+            format!("{name}   ·   接続 {} 件\n{lines}", routes.len()),
+            r["revision"].clone(),
+        ));
+    }
+    if op == "virtual.remove"
+        && let Some(device) = list(&devices["virtual"])
+            .iter()
+            .find(|d| d["id"] == args["id"])
+        && let Some(uid) = device["uid"].as_str()
+    {
+        return Ok(Update::DeviceRemoved(format!("device:coreaudio:{uid}")));
+    }
+    if op == "virtual.create"
+        && let Some(device) = list(&r["data"]).iter().find(|d| d["id"] == args["id"])
+        && let Some(uid) = device["uid"].as_str()
+    {
+        return Ok(Update::DeviceCreated(
+            format!("device:coreaudio:{uid}"),
+            strval(&device["name"]).to_owned(),
+        ));
+    }
+    Ok(Update::Message(success_message(op).into()))
+}
+
+// Live controls already display the acknowledged value. Clear stale feedback
+// without inserting a status row that shifts the next control under the pointer.
+fn success_message(op: &str) -> &'static str {
+    match op {
+        "config.init" | "preset.create" | "preset.duplicate" | "preset.delete" => {
+            "保存しました。検証後に再読込してください"
+        }
+        "config.check" => "設定を検証しました",
+        "scene.save" | "scene.duplicate" => "プリセットを保存しました",
+        "scene.rename" => "プリセットの名前を変更しました",
+        "scene.delete" => "プリセットを削除しました",
+        _ => "",
     }
 }
 
-fn print_help() {
-    println!(
-        "audiorouter-dashboard (serves embedded frontend + API)\n\nUSAGE:\n    cargo run --bin audiorouter-dashboard -- [--addr HOST:PORT] [--config PATH]\n\nENV:\n    AUDIOROUTER_DASHBOARD_ADDR   default: {DEFAULT_ADDR}\n    AUDIOROUTER_CONFIG           default: audiorouter platform config path\n    SKIP_DASHBOARD_BUILD=1       skip the `pnpm build` step in build.rs"
-    );
+#[cfg(test)]
+#[::core::prelude::v1::test]
+fn live_edits_are_quiet_and_saves_still_report_success() {
+    for op in ["param.set", "route.set", "engine.set", "unknown.operation"] {
+        assert_eq!(success_message(op), "");
+    }
+    for op in ["scene.save", "preset.create", "config.check"] {
+        assert!(!success_message(op).is_empty());
+        assert!(!success_message(op).contains(op));
+    }
+}
+type Request = (String, Value, Value);
+fn worker(
+    rx: mpsc::Receiver<Request>,
+    tx: async_channel::Sender<Update>,
+    visible: Arc<AtomicBool>,
+) {
+    let mut previous = Value::Null;
+    let mut tick = Instant::now();
+    let mut meters = Value::Null;
+    let mut devices = Value::Null;
+    let mut logs = Value::Null;
+    let mut draft = Value::Null;
+    let mut active = false;
+    loop {
+        let timeout = if !visible.load(Ordering::Relaxed) {
+            Duration::from_secs(2)
+        } else if active {
+            Duration::from_millis(100)
+        } else {
+            Duration::from_millis(700)
+        };
+        let mut activation = None;
+        let mut mute_ack = None;
+        let force = match rx.recv_timeout(if previous.is_null() {
+            Duration::ZERO
+        } else {
+            timeout
+        }) {
+            Ok((op, layout, _)) if op == "local.save_layout" => {
+                if let Err(e) = view::patchbay::Layout::store(layout) {
+                    let _ = tx.try_send(Update::Message(format!(
+                        "表示位置を保存できませんでした — {e}"
+                    )));
+                }
+                continue;
+            }
+            Ok((op, request, _)) if op == "refresh" => {
+                activation = (!request.is_null()).then_some(request);
+                true
+            }
+            Ok((op, args, rev)) if view::mutes::is_mute(&op, &args) => {
+                mute_ack = Some(rpc(&op, args, rev).and_then(|reply| {
+                    if let Some(error) = runtime_error(&reply) {
+                        return Err(error.to_owned());
+                    }
+                    reply["revision"]
+                        .as_u64()
+                        .ok_or_else(|| "ミュートの反映を確認できませんでした。".into())
+                }));
+                true
+            }
+            Ok((op, args, rev)) => {
+                let msg = execute(&op, args, rev, &devices).unwrap_or_else(Update::Message);
+                if tx.send_blocking(msg).is_err() {
+                    return;
+                }
+                true
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => return,
+            Err(_) => false,
+        };
+        let read = |op| {
+            rpc(op, json!({}), Value::Null)
+                .ok()
+                .map(|mut r| r["data"].take())
+                .unwrap_or_default()
+        };
+        let mut dirty = force;
+        if force || Instant::now() >= tick {
+            let status = rpc("status", json!({}), Value::Null)
+                .unwrap_or_else(|e| json!({"ok":false,"error":{"message":e}}));
+            active = status["ok"] == true
+                && status["data"]["runtime"]["state"] == "running"
+                && status["data"]["paused"] != true
+                && status["data"]["panic"] != true;
+            if force || status != previous {
+                dirty = true;
+                if status["ok"] == true {
+                    // A confirmed mute cannot change the registry. Reuse the prior
+                    // device snapshot only for the same inventory and own revision.
+                    let reuse = matches!(mute_ack,Some(Ok(rev)) if status["revision"]==rev)
+                        && devices.is_object()
+                        && status["inventory_generation"].is_u64()
+                        && status["inventory_generation"] == previous["inventory_generation"];
+                    if !reuse {
+                        devices = read("device.list");
+                        if cfg!(target_os = "macos") && devices.is_object() {
+                            match rpc("virtual.list", json!({}), Value::Null) {
+                                Ok(mut r) => devices["virtual"] = r["data"].take(),
+                                Err(e) => devices["virtual_error"] = json!(e),
+                            }
+                        }
+                    }
+                    logs = read("logs");
+                    draft = if status["data"]["has_draft"] == false {
+                        status["data"]["graph"].clone()
+                    } else {
+                        read("draft.show")
+                    };
+                } else {
+                    devices = Value::Null;
+                    logs = Value::Null;
+                    draft = Value::Null;
+                }
+                previous = status;
+            }
+            tick = Instant::now() + Duration::from_millis(650);
+        }
+        let levels = if active && visible.load(Ordering::Relaxed) {
+            read("meter.get")
+        } else {
+            Value::Null
+        };
+        if levels != meters {
+            meters = levels;
+            if !dirty && tx.send_blocking(Update::Levels(meters.clone())).is_err() {
+                return;
+            }
+        } else if !dirty && active && visible.load(Ordering::Relaxed) && tx.is_empty() {
+            // Reuse an existing meter tick during silence. Never delay an edit,
+            // clone an unchanged snapshot or perform an extra IPC for animation.
+            let _ = tx.try_send(Update::Flow);
+        }
+        if dirty
+            && tx
+                .send_blocking(Update::Sync(
+                    Box::new(State {
+                        status: previous.clone(),
+                        devices: devices.clone(),
+                        meters: meters.clone(),
+                        logs: logs.clone(),
+                        draft: draft.clone(),
+                    }),
+                    mute_ack,
+                ))
+                .is_err()
+        {
+            return;
+        }
+        // A menu action may follow a preset switch before the next status
+        // tick. Deliver it after its own fresh state, not the cached snapshot.
+        if let Some(id) = activation
+            && tx.send_blocking(Update::Activate(id)).is_err()
+        {
+            return;
+        }
+    }
+}
+fn packaged_dashboard(path: &std::path::Path) -> bool {
+    path.ends_with("Contents/MacOS/audiorouter-dashboard")
+        && path
+            .ancestors()
+            .nth(3)
+            .and_then(std::path::Path::extension)
+            .is_some_and(|ext| ext == "app")
+}
+
+// A retiring daemon may accept a connection and close it without replying.
+// Only a missing socket or refused connection confirms that a start is needed.
+fn service_absent(mut probe: impl FnMut() -> std::io::Result<Value>) -> bool {
+    use std::io::ErrorKind;
+    for attempt in 0..=3 {
+        match probe().err().map(|e| e.kind()) {
+            Some(ErrorKind::NotFound | ErrorKind::ConnectionRefused) => return true,
+            Some(ErrorKind::UnexpectedEof) if attempt < 3 => {
+                std::thread::sleep(Duration::from_millis(50))
+            }
+            _ => return false,
+        }
+    }
+    false
+}
+
+#[cfg(test)]
+#[::core::prelude::v1::test]
+fn packaged_launch_rechecks_only_eof() {
+    use std::{io::ErrorKind, path::Path};
+    assert!(packaged_dashboard(Path::new(
+        "/Applications/Renamed.app/Contents/MacOS/audiorouter-dashboard"
+    )));
+    assert!(!packaged_dashboard(Path::new(
+        "/build/Contents/MacOS/audiorouter-dashboard"
+    )));
+    let mut probes = [ErrorKind::UnexpectedEof, ErrorKind::ConnectionRefused].into_iter();
+    assert!(service_absent(|| Err(probes.next().unwrap().into())));
+    assert!(!service_absent(|| Ok(json!({"ok":true}))));
+    assert!(!service_absent(|| Err(ErrorKind::InvalidData.into())));
+    assert!(!service_absent(|| Err(ErrorKind::UnexpectedEof.into())));
+}
+
+struct Connection {
+    tx: mpsc::SyncSender<Request>,
+    updates: async_channel::Sender<Update>,
+    events: async_channel::Receiver<Update>,
+    visible: Arc<AtomicBool>,
+}
+impl Connection {
+    fn start(start_service: bool) -> Self {
+        let (tx, rx) = mpsc::sync_channel(24);
+        let (updates, events) = async_channel::bounded(4);
+        let visible = Arc::new(AtomicBool::new(true));
+        let out = updates.clone();
+        let flag = visible.clone();
+        std::thread::spawn(move || {
+            // Serialize initial launch and quit on the same worker. A later
+            // disconnect must never auto-restart a deliberately stopped service.
+            if start_service
+                && service_absent(|| audiorouter::request("service.status", json!({})))
+                && let Err(e) = execute("service.start", json!({}), Value::Null, &Value::Null)
+            {
+                let _ = out.try_send(Update::Message(e));
+            }
+            worker(rx, out, flag)
+        });
+        Self {
+            tx,
+            updates,
+            events,
+            visible,
+        }
+    }
+}
+
+struct Dashboard {
+    #[cfg(target_os = "macos")]
+    host: koe_ui::Host,
+    processor: String,
+    pending_processor: Option<String>,
+    state: State,
+    tx: mpsc::SyncSender<Request>,
+    updates: async_channel::Sender<Update>,
+    message: String,
+    edit: Option<Edit>,
+    tabs: HashMap<String, String>,
+    focus: usize,
+    port: Option<String>,
+    zoom: f32,
+    layout: view::patchbay::Layout,
+    serial: usize,
+    panel: &'static str,
+    popup: &'static str,
+    preset_item: String,
+    tool_epoch: u64,
+    inspector_page: &'static str,
+    item: String,
+    viewport: Point<f32>,
+    keyboard: FocusHandle,
+    matrix: Option<view::channels::Editor>,
+    gesture: Option<view::Gesture>,
+    live: view::live::Live,
+}
+impl Dashboard {
+    fn new(
+        w: &mut Window,
+        cx: &mut Context<Self>,
+        connection: Connection,
+        mut first: Option<Update>,
+        layout: view::patchbay::Layout,
+        zoom: f32,
+    ) -> Self {
+        #[cfg(target_os = "macos")]
+        if !cfg!(test) {
+            view::native::listen(w, cx);
+        }
+        let Connection {
+            tx,
+            updates,
+            events,
+            visible: flag,
+        } = connection;
+        let keyboard = cx.focus_handle();
+        keyboard.focus(w);
+        // A tab stop can disappear with its popup or inspector. Without a
+        // live focus path GPUI dispatches keys outside the dashboard.
+        cx.on_focus_lost(w, |this, w, _| this.keyboard.focus(w))
+            .detach();
+        cx.observe_window_activation(w, move |this, w, _| {
+            flag.store(w.is_window_active(), Ordering::Relaxed);
+            if w.is_window_active() {
+                this.keyboard.focus(w);
+                let _ = this
+                    .tx
+                    .try_send(("refresh".into(), Value::Null, Value::Null));
+            } else {
+                this.cancel_drag();
+            }
+        })
+        .detach();
+        let parent = w.window_handle();
+        cx.spawn(async move |weak, cx| {
+            loop {
+                let event = match first.take() {
+                    Some(update) => update,
+                    None => match events.recv().await {
+                        Ok(update) => update,
+                        Err(_) => break,
+                    },
+                };
+                if weak
+                    .update(cx, |this, cx| {
+                        if !matches!(event, Update::Levels(_) | Update::Flow) {
+                            this.tool_epoch = this.tool_epoch.wrapping_add(1);
+                        }
+                        match event {
+                            Update::Quit => {
+                                cx.quit();
+                                return;
+                            }
+                            Update::Activate(id) => {
+                                if let Some(id) = id.as_str() {
+                                    this.pending_processor = Some(id.to_owned());
+                                } else {
+                                    activation::dispatch(parent, id, cx);
+                                }
+                            }
+                            Update::Flow => {
+                                if !this.layout.flowing
+                                    || this.edit.is_some()
+                                    || !this.popup.is_empty()
+                                {
+                                    return;
+                                }
+                            }
+                            Update::Levels(levels) => this.state.meters = levels,
+                            Update::Sync(state, mute_ack) => {
+                                let changed = this.snapshot()["selection_generation"]
+                                    != state.status["data"]["snapshot"]["selection_generation"];
+                                this.live.sync(
+                                    &state.status["revision"],
+                                    changed,
+                                    &state.status["data"]["snapshot"]["key"],
+                                );
+                                this.reconcile_selection(&state.status["data"]);
+                                if changed {
+                                    this.port = None;
+                                    this.cancel_drag();
+                                    this.matrix = None;
+                                }
+                                if state.status["ok"] != true {
+                                    this.panel = "";
+                                    this.popup = "";
+                                    this.dismiss_dialog(cx);
+                                    this.cancel_drag();
+                                }
+                                if let Some(ack) = mute_ack {
+                                    this.finish_mute(ack, &state.status);
+                                }
+                                #[cfg(target_os = "macos")]
+                                if this.state.status["inventory_generation"]
+                                    != state.status["inventory_generation"]
+                                    || this.state.status["revision"] != state.status["revision"]
+                                    || this.state.status["ok"] != state.status["ok"]
+                                    || this.state.status["data"]["runtime"]["state"]
+                                        != state.status["data"]["runtime"]["state"]
+                                {
+                                    audiorouter::native_menu::refresh(
+                                        &state.status,
+                                        &state.devices,
+                                    );
+                                    let title = audiorouter::native_menu::title(&state.status);
+                                    cx.defer(move |cx| {
+                                        let _ =
+                                            parent.update(cx, |_, w, _| w.set_window_title(&title));
+                                    });
+                                }
+                                if state.status["data"]["paused"] == true
+                                    && this.data()["paused"] != true
+                                {
+                                    this.cancel_drag();
+                                }
+                                this.state = *state;
+                                view::group::attach_capture(
+                                    &mut this.state.devices,
+                                    &this.state.status["data"],
+                                );
+                                this.check_matrix(cx);
+                                this.flush_deferred();
+                            }
+                            Update::DeviceRemoved(id) => {
+                                if this.layout.pins.remove(&id).is_some() {
+                                    this.save_layout();
+                                }
+                                this.message.clear();
+                            }
+                            Update::DeviceCreated(id, name) => {
+                                #[cfg(native_forms)]
+                                native_forms::created(&name);
+                                this.pin_device(id, name);
+                            }
+                            Update::Message(msg) => this.message = msg,
+                            Update::Plan(id, label, rev) => {
+                                this.offer_plan(id, label, rev, parent, cx)
+                            }
+                        }
+                        cx.notify();
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
+        Self {
+            state: State {
+                status: Value::Null,
+                devices: Value::Null,
+                meters: Value::Null,
+                logs: Value::Null,
+                draft: Value::Null,
+            },
+            tx,
+            updates,
+            message: String::new(),
+            edit: None,
+            tabs: HashMap::new(),
+            focus: 0,
+            port: None,
+            zoom,
+            layout,
+            serial: 0,
+            panel: "",
+            popup: "",
+            preset_item: String::new(),
+            tool_epoch: 0,
+            inspector_page: "",
+            #[cfg(target_os = "macos")]
+            host: Default::default(),
+            processor: String::new(),
+            pending_processor: None,
+            item: String::new(),
+            viewport: point(960., 600.),
+            keyboard,
+            matrix: None,
+            gesture: None,
+            live: Default::default(),
+        }
+    }
+    fn data(&self) -> &Value {
+        &self.state.status["data"]
+    }
+    fn snapshot(&self) -> &Value {
+        &self.data()["snapshot"]
+    }
+    fn send(&mut self, op: String, args: Value, rev: Value) {
+        let (op, args) = selection_request(self.data(), op, args);
+        if self.live.busy() && rev.is_u64() {
+            if matches!(
+                op.as_str(),
+                "param.set" | "route.set" | "scene.save" | "live.reset"
+            ) && rev == self.state.status["revision"]
+                && self.live.defer((op, args, rev))
+            {
+                return;
+            }
+            self.message = "調整中です。反映後にもう一度操作してください。".into();
+            return;
+        }
+        if view::mutes::is_mute(&op, &args) {
+            if let Err(error) = self
+                .live
+                .mutes
+                .enqueue(&self.state.status, &args, &rev, &self.tx)
+            {
+                self.message = error;
+            }
+            return;
+        }
+        if self.tx.try_send((op, args, rev)).is_err() {
+            self.message = "操作が混み合っています".into()
+        }
+    }
+    fn save_layout(&self) {
+        let _ = self.tx.try_send((
+            "local.save_layout".into(),
+            self.layout.encode(self.zoom),
+            Value::Null,
+        ));
+    }
+    fn act(&mut self, a: ActionSpec, w: &mut Window, cx: &mut Context<Self>) {
+        if self.dialog_blocks(&a, w, cx) {
+            return;
+        }
+        self.tool_epoch = self.tool_epoch.wrapping_add(1);
+        if w.window_handle().downcast::<Dashboard>().is_some()
+            && (!self.popup.is_empty()
+                || matches!(
+                    a,
+                    ActionSpec::Panel(_) | ActionSpec::Focus(_) | ActionSpec::Connect(..)
+                ))
+        {
+            self.keyboard.focus(w);
+        }
+        if matches!(
+            &a,
+            ActionSpec::Edit(..)
+                | ActionSpec::Device(_)
+                | ActionSpec::Focus(_)
+                | ActionSpec::Processor(_)
+                | ActionSpec::Connect(..)
+        ) {
+            self.popup = "";
+        }
+        if matches!(
+            &a,
+            ActionSpec::Connect(..) | ActionSpec::Focus(_) | ActionSpec::Processor(_)
+        ) {
+            Self::bring_main_forward(w, cx);
+        }
+        let save_layout = matches!(
+            &a,
+            ActionSpec::Lock | ActionSpec::Zoom(_) | ActionSpec::Align
+        );
+        let rev = self.state.status["revision"].clone();
+        match a {
+            ActionSpec::Multi(id, option, selected, generation) => {
+                if generation == self.snapshot()["selection_generation"] {
+                    self.multi_toggle(&id, &option, selected, cx);
+                } else {
+                    self.message = "設定が変更されました。もう一度操作してください。".into();
+                }
+            }
+            ActionSpec::Pin(id) => {
+                if let Some(choice) = view::group::picker(&self.state.devices)
+                    .into_iter()
+                    .find(|d| d["id"] == id)
+                {
+                    self.pin_device(id, strval(&choice["name"]).to_owned());
+                    if w.window_handle()
+                        .downcast::<view::tools::Utility>()
+                        .is_some()
+                    {
+                        w.remove_window();
+                    }
+                }
+            }
+            ActionSpec::Unpin(id) => self.unpin_device(&id),
+            ActionSpec::Device(id) => {
+                self.item = id;
+                self.panel = "device";
+                self.matrix = None;
+                self.keyboard.focus(w);
+            }
+            ActionSpec::Processor(id) => {
+                self.panel = "processor";
+                self.message.clear();
+                self.keyboard.focus(w);
+                self.processor = id;
+            }
+            ActionSpec::Item(key, id) => {
+                self.preset_item = id;
+                self.popup = if key == "scene" {
+                    "scene"
+                } else {
+                    "preset_item"
+                };
+                self.keyboard.focus(w);
+            }
+            ActionSpec::Panel(name) => {
+                self.message.clear();
+                let name = if name == "patch" { "virtuals" } else { name };
+                #[cfg(all(target_os = "macos", not(test)))]
+                if matches!(name, "more" | "pick" | "startup") {
+                    let status = self.state.status.clone();
+                    audiorouter::native_menu::popup(status, name != "more");
+                    return;
+                }
+                if !self.tool(name, w, cx) {
+                    if matches!(name, "more" | "pick" | "startup") {
+                        self.popup = if self.popup == name { "" } else { name };
+                    } else if name == "dismiss" {
+                        self.popup = "";
+                    } else {
+                        self.popup = "";
+                        self.matrix = None;
+                        self.panel = if self.panel == name { "" } else { name };
+                    }
+                    self.keyboard.focus(w);
+                }
+            }
+            ActionSpec::Call(op, mut args) => {
+                if op == "config.reload" && self.snapshot()["override"] == true {
+                    args["_manual_graph"] = self.data()["graph"].clone();
+                }
+                if op == "startup.set" && !cfg!(target_os = "macos") {
+                    self.popup = "pick";
+                }
+                if matches!(
+                    op.as_str(),
+                    "preset.apply"
+                        | "scene.apply"
+                        | "selection.auto"
+                        | "config.reload"
+                        | "engine.pause"
+                        | "engine.resume"
+                ) {
+                    self.popup = "";
+                }
+                self.send(op, args, rev)
+            }
+            ActionSpec::Edit(op, args, key, s) => {
+                self.show_dialog(Edit::new(op, args, key, s, rev, w.window_handle(), cx), cx);
+            }
+            ActionSpec::Virtual(key, value) => {
+                if let Some(e) = self.edit.as_mut()
+                    && e.key == "virtual.name"
+                {
+                    e.args[key] = value;
+                    w.refresh();
+                }
+            }
+            ActionSpec::Confirm => self.submit_form(w, cx),
+            ActionSpec::Cancel if self.edit.is_some() => self.dismiss_dialog(cx),
+            ActionSpec::Cancel => {
+                if matches!(self.panel, "new" | "channels") {
+                    self.panel = "";
+                }
+                self.keyboard.focus(w);
+                self.message.clear();
+                self.matrix = None;
+            }
+            ActionSpec::Connect(from, to) => self.connect(from, to),
+            ActionSpec::Channels(change) if self.edit.is_some() => self.edit_matrix(change, w),
+            ActionSpec::Channels(change) => self.change_mapping(change),
+            ActionSpec::Tab(id, key) => {
+                if id == "bottom" && w.window_handle().downcast::<Dashboard>().is_some() {
+                    self.tool("bottom", w, cx);
+                }
+                self.tabs.insert(id, key);
+            }
+            ActionSpec::Focus(i) => {
+                self.matrix = None;
+                self.focus = i;
+                self.panel = "selected";
+                self.tabs.insert("inspector".into(), "selected".into());
+            }
+            ActionSpec::Port(id) => self.port = (self.port.as_ref() != Some(&id)).then_some(id),
+            ActionSpec::Align => {
+                self.layout.align();
+            }
+            ActionSpec::Lock => self.layout.locked = !self.layout.locked,
+            ActionSpec::Zoom(d) => {
+                self.zoom = if d == 0 {
+                    1.
+                } else {
+                    (self.zoom + f32::from(d) / 100.).clamp(0.7, 1.6)
+                }
+            }
+        }
+        if save_layout {
+            self.save_layout();
+        }
+        cx.notify()
+    }
+    fn btn(
+        &mut self,
+        label: impl Into<SharedString>,
+        color: u32,
+        action: ActionSpec,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
+        self.serial += 1;
+        button(action.control_id(self.serial), label.into(), color)
+            .when(
+                self.edit.is_none()
+                    || matches!(
+                        &action,
+                        ActionSpec::Virtual(..)
+                            | ActionSpec::Channels(..)
+                            | ActionSpec::Cancel
+                            | ActionSpec::Confirm
+                    ),
+                |b| b.tab_index(0).focus(|s| s.bg(rgb(0x375973))),
+            )
+            .on_click(cx.listener(move |this, _, w, cx| this.act(action.clone(), w, cx)))
+    }
+}
+fn button(serial: u64, label: SharedString, color: u32) -> Stateful<Div> {
+    div()
+        .id(("control", serial))
+        .debug_selector(|| label.to_string())
+        .flex_none()
+        .px_2()
+        .py_1()
+        .rounded_md()
+        .bg(rgb(color))
+        .text_color(rgb(if color == ACTIVE { ACCENT } else { TEXT }))
+        .text_size(px(12.))
+        .cursor_pointer()
+        .hover(|s| s.bg(rgb(0x3c5263)))
+        .child(label)
+}
+fn main() {
+    let (processor, requests) = match activation::start() {
+        Ok(Some(value)) => value,
+        Ok(None) => return,
+        Err(e) => {
+            eprintln!("{e}");
+            std::process::exit(1);
+        }
+    };
+    Application::new().run(move |cx| {
+        #[cfg(target_os = "macos")]
+        activation::regular();
+        input::bind(cx);
+        let mut closing = false;
+        cx.on_window_closed(move |cx| {
+            if !closing
+                && !cx
+                    .windows()
+                    .iter()
+                    .any(|w| w.downcast::<Dashboard>().is_some())
+            {
+                closing = true;
+                activation::close_dashboard(cx);
+            }
+        })
+        .detach();
+        // Use the worker's first snapshot before showing the window. A slow
+        // or missing daemon must not keep the disconnected UI from opening.
+        let start_service = cfg!(target_os = "macos")
+            && processor.is_none()
+            && [
+                "AUDIOROUTER_HOME",
+                "SSH_CONNECTION",
+                "SSH_CLIENT",
+                "SSH_TTY",
+            ]
+            .iter()
+            .all(|k| std::env::var_os(k).is_none())
+            && std::env::current_exe()
+                .is_ok_and(|p| packaged_dashboard(&p) && p.with_file_name("audiorouter").is_file());
+        let connection = Connection::start(start_service);
+        let timeout = connection.updates.clone();
+        cx.spawn(async move |cx| {
+            let deadline = cx.spawn(async move |_| {
+                Timer::after(Duration::from_millis(350)).await;
+                let _ = timeout.try_send(Update::Flow);
+            });
+            let first = connection.events.recv().await.ok();
+            drop(deadline);
+            let _ = cx.update(move |cx| {
+                #[cfg(target_os = "macos")]
+                let screen = view::native::opening_screen(cx);
+                #[cfg(not(target_os = "macos"))]
+                let screen: Option<(DisplayId, Bounds<Pixels>)> = None;
+                let (display_id, usable) = screen
+                    .or_else(|| cx.primary_display().map(|d| (d.id(), d.bounds())))
+                    .map(|(id, b)| (Some(id), b))
+                    .unwrap_or((
+                        None,
+                        Bounds::new(point(px(0.), px(0.)), size(px(960.), px(488.))),
+                    ));
+                let (mut layout, zoom) = view::patchbay::Layout::load();
+                let available = point(f32::from(usable.size.width), f32::from(usable.size.height));
+                let opening = layout.opening_size(first.as_ref(), available);
+                let bounds =
+                    Bounds::centered_at(usable.center(), size(px(opening.x), px(opening.y)));
+                let window = cx
+                    .open_window(
+                        WindowOptions {
+                            #[cfg(all(target_os = "macos", not(test)))]
+                            window_background: WindowBackgroundAppearance::Transparent,
+                            window_bounds: Some(WindowBounds::Windowed(bounds)),
+                            display_id,
+                            window_min_size: Some(size(
+                                px(556f32.min(opening.x)),
+                                px(380f32.min(opening.y)),
+                            )),
+                            titlebar: Some(TitlebarOptions {
+                                title: Some("AudioRouter".into()),
+                                ..Default::default()
+                            }),
+                            ..Default::default()
+                        },
+                        |w, cx| {
+                            cx.new(|cx| {
+                                let view = Dashboard::new(w, cx, connection, first, layout, zoom);
+                                if let Some(value) = processor {
+                                    let _ =
+                                        view.tx.try_send(("refresh".into(), value, Value::Null));
+                                }
+                                view
+                            })
+                        },
+                    )
+                    .unwrap();
+                #[cfg(target_os = "macos")]
+                activation::install_menu(window, cx);
+                activation::listen(window, requests, cx);
+                cx.activate(true);
+            });
+        })
+        .detach();
+    });
 }

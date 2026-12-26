@@ -1,51 +1,26 @@
 # Development
 
-This repository is a Cargo workspace:
-
-- `audiorouter` — CLI, terminal UI, routing runtime
-- `crates/audiorouter-core` — shared config, validation, device inventory, watchers, and API DTOs
-- `crates/audiorouter-dashboard` — dashboard HTTP/SSE API and embedded frontend host
-- `crates/audiorouter-dashboard/dashboard` — React/Vite dashboard frontend
-
-## Rust
+Run commands from the repository root.
 
 ```sh
-cargo fmt --all
-cargo test --workspace
-cargo clippy --workspace --all-targets -- -D warnings
+cargo fmt --all -- --check
+cargo test --locked --workspace
+cargo build --locked --workspace
+mdbook build docs
 ```
 
-## Dashboard frontend
+The root package provides the CLI, IPC client and service. The core crate
+covers graph validation and devices. The policy crate contains sandboxed
+Luau, scene persistence, example presets and the standard dashboard tree.
+The dashboard crate renders the native client using GPUI.
 
-```sh
-cd crates/audiorouter-dashboard/dashboard
-pnpm install
-pnpm dev
-```
+For a test session, set `AUDIOROUTER_HOME` to a new absolute directory
+before starting the service and keep it set for every client. Use a short
+path for Unix sockets. Finish with `audiorouter service stop`.
+This isolates service files. Real audio devices and installed OS drivers
+are still shared. Use synthetic inventories and avoid granting routes
+during control-only tests.
 
-`pnpm dev` starts both:
-
-- `audiorouter-dashboard-api` at `AUDIOROUTER_DASHBOARD_ADDR` or `127.0.0.1:7822`
-- the Vite dev server, proxying `/api/*` to that API server
-
-Frontend checks:
-
-```sh
-cd crates/audiorouter-dashboard/dashboard
-pnpm check
-pnpm test
-pnpm lint
-pnpm format
-```
-
-Build the embedded dashboard host directly:
-
-```sh
-cargo run -p audiorouter-dashboard
-```
-
-For pure Rust iterations where a previously built dashboard `dist` can be reused:
-
-```sh
-SKIP_DASHBOARD_BUILD=1 cargo test --workspace
-```
+For latency work use the scripts under `scripts/` on a dedicated test host.
+Measure callbacks, xruns and loopback latency separately. Record the build,
+hardware, sample rate, buffer size and channel map for each result.

@@ -1,6 +1,6 @@
 [package]
 name = "audiorouter"
-version = "0.5.0"
+version = "0.6.0"
 edition = "2024"
 description = "Cross-platform command-line audio router with a terminal UI"
 license = "Apache-2.0"
@@ -9,32 +9,43 @@ readme = "README.md"
 keywords = ["audio", "routing", "cpal", "tui", "mixer"]
 categories = ["command-line-utilities", "multimedia::audio"]
 
+[build-dependencies]
+cc = "1"
+
 [dependencies]
-audiorouter-core = { path = "crates/audiorouter-core", version = "=0.5.0" }
-audiorouter-dashboard = { path = "crates/audiorouter-dashboard", version = "=0.5.0" }
+unicode-width = "0.2"
+tempfile = "3"
+audiorouter-core = { path = "crates/audiorouter-core", version = "=0.6.0" }
+mlua = { version = "0.11", features = ["luau", "serialize", "error-send"] }
+sha2 = "0.10"
+serde_json = "1"
+getrandom = "0.3"
+libc = "0.2"
 anyhow = ">=1,<2"
 clap = { version = ">=4,<5", features = ["derive"] }
 clap_complete = ">=4,<5"
-colored = ">=3,<4"
 cpal = ">=0.18,<0.19"
-ctrlc = ">=3,<4"
+ctrlc = {version="3",features=["termination"]}
 dirs = ">=6,<7"
-notify = ">=8,<9"
-open = ">=5,<6"
 ringbuf = ">=0.5,<0.6"
 serde = { version = ">=1,<2", features = ["derive"] }
 toml = ">=1.1,<1.2"
-ratatui = ">=0.30,<0.31"
 crossterm = ">=0.29,<0.30"
-tokio = { version = ">=1,<2", features = ["macros", "net", "rt-multi-thread", "signal", "time"] }
 tracing = ">=0.1,<0.2"
 tracing-subscriber = { version = ">=0.3,<0.4", features = ["env-filter"] }
-unicode-width = ">=0.2,<0.3"
 
 [workspace]
+default-members = [".", "crates/audiorouter-core"]
 members = [".", "crates/audiorouter-core", "crates/audiorouter-dashboard"]
 resolver = "3"
 
 [target.'cfg(target_os = "macos")'.dependencies]
+dispatch2 = { version = "0.3", default-features = false, features = ["std"] }
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSObject", "NSString"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSRunningApplication", "NSCell", "NSMenu", "NSMenuItem", "NSEvent", "NSWindow", "NSStatusBar", "NSStatusItem", "NSStatusBarButton", "NSControl", "NSButton", "NSImage", "NSResponder", "NSView", "objc2-core-foundation"] }
 objc2-core-audio = { version = "0.3", default-features = false, features = ["std", "AudioHardware"] }
 objc2-core-foundation = "0.3"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_Pipes"] }

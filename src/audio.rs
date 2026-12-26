@@ -14,7 +14,7 @@ mod live_graph;
 use crate::devices::ResolvedAudioDevices;
 use live_graph::{Callback, Changes, Live, Rewire};
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
@@ -24,12 +24,12 @@ use ringbuf::{HeapCons, HeapProd, HeapRb, traits::*};
 
 use crate::error::AppError;
 use crate::meter::MeterBank;
-use crate::mixer::{db_to_linear, hard_limit_buffer, mix_route_interleaved};
+use crate::mixer::{PeakLimiter, db_to_linear, mix_route_interleaved};
 use crate::validate::ValidatedConfig;
 
 #[cfg(target_os = "macos")]
 #[path = "inline_monitor.rs"]
-mod inline_monitor;
+pub(crate) mod inline_monitor;
 
 // ─── AudioEngine ───────────────────────────────────────────────────────────
 
@@ -40,7 +40,7 @@ mod inline_monitor;
 pub struct AudioEngine {
     plan: ValidatedConfig,
     resolved: crate::devices::ResolvedAudioDevices,
-    config_path: PathBuf,
+    shared_only: bool,
     #[cfg(target_os = "macos")]
     monitors: Vec<crate::direct_monitor::Monitor>,
     #[cfg(target_os = "macos")]
@@ -100,7 +100,6 @@ impl AudioEngine {
     pub fn new(
         plan: ValidatedConfig,
         resolved: crate::devices::ResolvedAudioDevices,
-        config_path: &Path,
     ) -> Result<Self, crate::error::AppError> {
         let meter_bank = Arc::new(MeterBank::for_plan(&plan, &resolved));
         let running = Arc::new(AtomicBool::new(true));
@@ -109,7 +108,7 @@ impl AudioEngine {
         let mut engine = Self {
             plan,
             resolved,
-            config_path: config_path.to_path_buf(),
+            shared_only: crate::daemon::SHARED_ONLY.load(Ordering::Acquire),
             #[cfg(target_os = "macos")]
             monitors: Vec::new(),
             #[cfg(target_os = "macos")]
@@ -130,23 +129,37 @@ impl AudioEngine {
         &self.meter_bank
     }
 
-    /// Current validated plan.
-    pub fn plan(&self) -> &ValidatedConfig {
-        &self.plan
+    pub fn edits_applied(&self) -> bool {
+        self.input_streams.values().all(Live::applied)
+            && self.output_streams.values().all(Live::applied)
     }
 
-    /// Current device resolution, including runtime-disabled routes.
-    pub fn resolved(&self) -> &crate::devices::ResolvedAudioDevices {
-        &self.resolved
+    pub fn flow_stream_count(&self) -> Option<usize> {
+        (!self.plan.routes.is_empty()
+            && self.plan.routes.iter().enumerate().all(|(i, r)| {
+                !r.mute
+                    && self.resolved.route_enabled(i)
+                    && self.input_streams.contains_key(&r.from)
+                    && self.output_streams.contains_key(&r.to)
+            }))
+        .then_some(self.input_streams.len() + self.output_streams.len())
+    }
+
+    pub fn sending_to(&self, endpoint: &str) -> bool {
+        self.plan.routes.iter().enumerate().any(|(i, r)| {
+            !r.mute
+                && self.resolved.route_enabled(i)
+                && self.output_streams.contains_key(&r.to)
+                && self
+                    .plan
+                    .device_by_name(&r.to)
+                    .is_some_and(|d| d.device.strip_prefix("id:") == Some(endpoint))
+        })
     }
 
     /// Signal the engine to stop.
     pub fn stop(&self) {
         self.running.store(false, Ordering::SeqCst);
-    }
-
-    pub fn config_path(&self) -> &std::path::Path {
-        &self.config_path
     }
 
     /// Check the current engine state.
@@ -182,6 +195,40 @@ impl AudioEngine {
         unavailable_outputs.sort();
         let mut warnings = self.plan.warnings.clone();
         warnings.extend(self.resolved.connect_warnings.iter().cloned());
+        // The public graph contains a single application route, even if
+        // several private streams are being mixed. Collapse its contiguous
+        // expanded indices and keep later logical route indices intact.
+        let mut private = self
+            .plan
+            .routes
+            .iter()
+            .enumerate()
+            .filter_map(|(i, r)| {
+                crate::app_capture::private_uid(&r.from).map(|uid| (i, uid, &r.from))
+            })
+            .peekable();
+        if let Some(&(first, _, _)) = private.peek() {
+            let mut extra = 0;
+            for (i, uid, alias) in private {
+                extra = i - first;
+                for name in &mut unavailable_inputs {
+                    if name == alias {
+                        *name = crate::app_capture::SOURCE.into();
+                    }
+                }
+                for warning in &mut warnings {
+                    *warning = warning
+                        .replace(alias, crate::app_capture::SOURCE)
+                        .replace(uid, crate::app_capture::SOURCE);
+                }
+            }
+            for index in &mut disabled {
+                *index -= index.saturating_sub(first).min(extra);
+            }
+            disabled.dedup();
+            unavailable_inputs.sort();
+            unavailable_inputs.dedup();
+        }
         crate::RuntimeSnapshot {
             state,
             disabled_route_indices: disabled,
@@ -193,7 +240,28 @@ impl AudioEngine {
 
     /// Resolve and stage a plan before publishing any edits to running streams.
     pub fn apply_plan(&mut self, plan: ValidatedConfig) -> Result<(), AppError> {
-        let resolved = crate::devices::resolve_devices(&plan)?;
+        // Gain/mute edits never require device enumeration. Device changes and
+        // invalidation take the explicit refresh path.
+        let same_layout = self.plan.config.engine == plan.config.engine
+            && self.plan.devices.len() == plan.devices.len()
+            && self.plan.devices.iter().zip(&plan.devices).all(|(a, b)| {
+                a.name == b.name
+                    && a.device == b.device
+                    && a.required_input_channels == b.required_input_channels
+                    && a.required_output_channels == b.required_output_channels
+            })
+            && self.plan.routes.len() == plan.routes.len()
+            && self.plan.routes.iter().zip(&plan.routes).all(|(a, b)| {
+                a.from == b.from
+                    && a.to == b.to
+                    && a.from_channels == b.from_channels
+                    && a.to_channels == b.to_channels
+            });
+        let resolved = if same_layout {
+            self.resolved.clone()
+        } else {
+            crate::devices::resolve_devices(&plan)?
+        };
         self.replace_streams(plan, resolved)
     }
 
@@ -256,6 +324,7 @@ impl AudioEngine {
             }
         }
         if same_engine
+            && self.shared_only == crate::daemon::SHARED_ONLY.load(Ordering::Acquire)
             && self.plan.routes == plan.routes
             && self.resolved.same_streams(&resolved)
             && self.plan.devices.iter().all(|d| {
@@ -294,6 +363,7 @@ impl AudioEngine {
             else {
                 self.plan = plan;
                 self.resolved = resolved;
+                self.shared_only = crate::daemon::SHARED_ONLY.load(Ordering::Acquire);
                 return Ok(());
             };
             let Some((alias, input, reported)) = failure.retry else {
@@ -310,6 +380,26 @@ impl AudioEngine {
                 return Err(failure.error);
             }
             tracing::debug!(%alias,reason=%failure.error,"retrying with a larger audio buffer");
+        }
+    }
+
+    // A HAL invalidation can arrive during a temporary gate closure. The
+    // gate alone cannot distinguish that from permanent teardown. Recheck
+    // only surviving inputs after tap discovery, off the audio thread.
+    pub fn retry_app_inputs(&mut self) {
+        let retry = self
+            .input_streams
+            .iter()
+            .any(|(alias, stream)| stream.invalid.load(Ordering::Acquire) && app_ready(alias))
+            || self
+                .resolved
+                .unavailable_inputs
+                .iter()
+                .any(|alias| app_ready(alias));
+        if retry && let Err(e) = self.refresh_devices(true) {
+            // Staging failed before commit. Leave the healthy streams running
+            // and retry on the next slow tick.
+            tracing::warn!("reopen application input: {e}");
         }
     }
 
@@ -451,6 +541,7 @@ impl AudioEngine {
             consumers.insert(
                 i,
                 Ok(ConsumerEntry {
+                    app_gate: app_gate(&route.from),
                     consumer,
                     channels,
                     input_frames,
@@ -506,6 +597,7 @@ impl AudioEngine {
                     alias,
                     channels,
                     dev.preferred_input_channels as usize,
+                    true,
                 )
             });
             let mut edit = move |state: &mut InputState| {
@@ -522,6 +614,7 @@ impl AudioEngine {
                     .insert(alias.clone(), (indices, Box::new(edit)));
             } else {
                 let mut state = InputState {
+                    app_gate: app_gate(alias),
                     #[cfg(target_os = "macos")]
                     taps: vec![],
                     producers: vec![],
@@ -529,9 +622,16 @@ impl AudioEngine {
                     meters: StreamMeters::silent(&meters, channels),
                 };
                 edit(&mut state);
-                let stream = Live::open(state, indices, |callback, invalid| {
+                let aggregate = crate::app_capture::private_uid(alias)
+                    .map(|uid| {
+                        crate::app_tap::aggregate(uid)
+                            .ok_or_else(|| AppError::runtime("retired application input"))
+                    })
+                    .transpose()?;
+                let stream = Live::open(state, indices, aggregate, |callback, invalid| {
                     build_input_stream(
                         dev.input.as_ref().unwrap(),
+                        crate::app_capture::private_uid(alias).is_some(),
                         settings.stream_config(),
                         settings.config.sample_format(),
                         callback,
@@ -593,8 +693,14 @@ impl AudioEngine {
                     alias,
                     channels,
                     dev.preferred_output_channels as usize,
+                    false,
                 )
             });
+            // Build a fresh envelope only when opening or enabling the output.
+            let was_enabled =
+                old.is_some() && self.plan.device_by_name(alias).is_some_and(|d| d.limiter);
+            let mut fresh =
+                (limiter && !was_enabled).then(|| PeakLimiter::new(settings.config.sample_rate()));
             let mut edit = move |state: &mut OutputState| {
                 #[cfg(target_os = "macos")]
                 alternates(state);
@@ -603,7 +709,7 @@ impl AudioEngine {
                 if let Some(w) = writers.as_mut() {
                     std::mem::swap(w, &mut state.meters);
                 }
-                state.limiter = limiter;
+                state.update_limiter(limiter, &mut fresh);
             };
             if old.is_some() {
                 outputs
@@ -616,12 +722,12 @@ impl AudioEngine {
                     consumers: vec![],
                     routes: vec![],
                     channels,
-                    limiter,
+                    limiter: None,
                     buffer_frames: settings.frames as usize,
                     meters: StreamMeters::silent(&meters, channels),
                 };
                 edit(&mut state);
-                let stream = Live::open(state, indices, |callback, invalid| {
+                let stream = Live::open(state, indices, None, |callback, invalid| {
                     build_output_stream(
                         dev.output.as_ref().unwrap(),
                         settings.stream_config(),
@@ -782,6 +888,7 @@ impl From<&crate::validate::ValidatedRoute> for RouteMixMeta {
 
 /// Consumer side of a per-route ring buffer.
 struct ConsumerEntry {
+    app_gate: Option<Arc<AtomicBool>>,
     consumer: HeapCons<f32>,
     input_frames: Arc<AtomicUsize>,
     channels: usize,
@@ -851,7 +958,23 @@ impl RouteProducer {
     }
 }
 
+// Resolve once on the control thread. A missing private gate must fail
+// closed. Audio callbacks only load the per-aggregate atomic.
+fn app_gate(alias: &str) -> Option<Arc<AtomicBool>> {
+    crate::app_capture::private_uid(alias)
+        .map(|uid| crate::app_tap::gate(uid).unwrap_or_else(|| Arc::new(AtomicBool::new(true))))
+}
+
+fn app_ready(alias: &str) -> bool {
+    app_gate(alias).is_some_and(|g| !g.load(Ordering::Acquire))
+}
+
+fn app_gated(gate: &Option<Arc<AtomicBool>>) -> bool {
+    gate.as_ref().is_some_and(|g| g.load(Ordering::Acquire))
+}
+
 struct InputState {
+    app_gate: Option<Arc<AtomicBool>>,
     #[cfg(target_os = "macos")]
     taps: Vec<inline_monitor::Tap>,
     producers: Vec<RouteProducer>,
@@ -872,6 +995,9 @@ impl InputState {
     }
 
     fn push(&mut self, samples: &[f32]) {
+        if app_gated(&self.app_gate) {
+            return;
+        }
         for route in &mut self.producers {
             // Ring capacity, writes and reads are always multiples of channels.
             // A slow output can fill its own ring without blocking its siblings.
@@ -911,9 +1037,30 @@ impl InputState {
     }
 }
 
+fn input_error(
+    meter_bank: &MeterBank,
+    invalid: &AtomicBool,
+    private_input: bool,
+    err: cpal::Error,
+) {
+    if matches!(
+        err.kind(),
+        cpal::ErrorKind::DeviceNotAvailable | cpal::ErrorKind::StreamInvalidated
+    ) {
+        invalid.store(true, Ordering::Release);
+        // Recover individual private streams on the control thread.
+        // Late teardown errors must never force a global restart.
+        if private_input {
+            return;
+        }
+    }
+    stream_error(meter_bank, true, err)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_input_stream(
     device: &Device,
+    private_input: bool,
     config: StreamConfig,
     sample_format: SampleFormat,
     mut state: Callback<InputState>,
@@ -922,15 +1069,7 @@ fn build_input_stream(
     buffer_frames: usize,
 ) -> Result<Stream, cpal::Error> {
     let channels = config.channels as usize;
-    let err_fn = move |err: cpal::Error| {
-        if matches!(
-            err.kind(),
-            cpal::ErrorKind::DeviceNotAvailable | cpal::ErrorKind::StreamInvalidated
-        ) {
-            invalid.store(true, Ordering::Release);
-        }
-        stream_error(&meter_bank, true, err)
-    };
+    let err_fn = move |err| input_error(&meter_bank, &invalid, private_input, err);
     macro_rules! integer_stream {
         ($ty:ty) => {{
             let mut scratch = vec![0.; buffer_frames * channels];
@@ -967,7 +1106,7 @@ struct OutputState {
     routes: Vec<RouteMixMeta>,
     channels: usize,
     meters: StreamMeters,
-    limiter: bool,
+    limiter: Option<PeakLimiter>,
     buffer_frames: usize,
 }
 
@@ -1030,6 +1169,14 @@ impl ConsumerEntry {
 }
 
 impl OutputState {
+    // Attenuation belongs to the output, including any uninterrupted sources
+    // that keep playing through a cable edit or an inline fallback.
+    fn update_limiter(&mut self, enabled: bool, fresh: &mut Option<PeakLimiter>) {
+        if self.limiter.is_some() != enabled {
+            std::mem::swap(&mut self.limiter, fresh);
+        }
+    }
+
     fn begin_block(&mut self, frames: usize) {
         self.meters.output_callback(frames);
         #[cfg(target_os = "macos")]
@@ -1070,9 +1217,17 @@ impl OutputState {
     }
 
     fn mix(&mut self, data: &mut [f32]) {
-        data.fill(0.);
+        let mut initialized = false;
+        let mut complete = true;
         for (route, meta) in self.consumers.iter_mut().zip(&self.routes) {
+            // Discard queued app frames too. A retired aggregate may still
+            // have a live callback after its replacement opens the gate.
+            if app_gated(&route.app_gate) {
+                route.consumer.skip(route.consumer.occupied_len());
+                continue;
+            }
             if route.priming {
+                complete = false;
                 continue;
             }
             let (first, second) = route.consumer.as_slices();
@@ -1083,18 +1238,35 @@ impl OutputState {
                     break;
                 }
                 let (out, rest) = dst.split_at_mut(frames * self.channels);
-                mix_route_interleaved(
-                    &src[..frames * route.channels],
-                    route.channels,
-                    out,
-                    self.channels,
-                    &meta.from_channels,
-                    &meta.to_channels,
-                    meta.gain,
-                );
+                if initialized {
+                    mix_route_interleaved(
+                        &src[..frames * route.channels],
+                        route.channels,
+                        out,
+                        self.channels,
+                        &meta.from_channels,
+                        &meta.to_channels,
+                        meta.gain,
+                    );
+                } else {
+                    crate::mixer::write_route_interleaved(
+                        &src[..frames * route.channels],
+                        route.channels,
+                        out,
+                        self.channels,
+                        &meta.from_channels,
+                        &meta.to_channels,
+                        meta.gain,
+                    );
+                }
                 dst = rest;
             }
+            if !initialized {
+                dst.fill(0.);
+                initialized = true;
+            }
             let remaining = dst.len();
+            complete &= remaining == 0;
             // An output may start before its source has delivered any audio.
             if remaining >= self.channels && route.input_frames.load(Ordering::Relaxed) != 0 {
                 self.meters.starved(remaining / self.channels);
@@ -1103,10 +1275,13 @@ impl OutputState {
                 .consumer
                 .skip((data.len() - remaining) / self.channels * route.channels);
         }
-        if self.limiter {
-            hard_limit_buffer(data);
+        if !initialized {
+            data.fill(0.);
         }
-        self.meters.update(data);
+        if let Some(limiter) = &mut self.limiter {
+            limiter.process(data, self.channels);
+        }
+        self.meters.update_block(data, initialized && complete);
     }
 
     fn process(&mut self, data: &mut [f32]) {
@@ -1142,6 +1317,15 @@ fn build_output_stream(
     meter_bank: Arc<MeterBank>,
     buffer_frames: usize,
 ) -> Result<Stream, cpal::Error> {
+    #[cfg(target_os = "macos")]
+    let endpoint = crate::headphones::output_id(device.id()?.id())?;
+    let blocked = move || {
+        #[cfg(target_os = "macos")]
+        if crate::headphones::gated(endpoint) {
+            return true;
+        }
+        crate::daemon::blocked()
+    };
     let channels = config.channels as usize;
     let err_fn = move |err: cpal::Error| {
         if matches!(
@@ -1158,6 +1342,10 @@ fn build_output_stream(
             device.build_output_stream(
                 config,
                 move |data: &mut [$ty], _: &OutputCallbackInfo| {
+                    if blocked() {
+                        data.fill(<$ty as FromF32>::from_f32(0.));
+                        return;
+                    }
                     state.begin().process_integer(data, &mut scratch)
                 },
                 err_fn,
@@ -1168,7 +1356,13 @@ fn build_output_stream(
     match sample_format {
         SampleFormat::F32 => device.build_output_stream(
             config,
-            move |data: &mut [f32], _: &OutputCallbackInfo| state.begin().process(data),
+            move |data: &mut [f32], _: &OutputCallbackInfo| {
+                if blocked() {
+                    data.fill(0.);
+                } else {
+                    state.begin().process(data)
+                }
+            },
             err_fn,
             None,
         ),
@@ -1231,9 +1425,30 @@ impl FromF32 for i32 {
 mod callback_tests {
     use super::*;
 
+    #[test]
+    fn retired_app_stream_discards_queued_audio_without_muting_voice() {
+        let (mut app, mut outputs) = streams(1);
+        let (mut voice, mut voice_outputs) = streams(1);
+        let output = &mut outputs[0];
+        output.consumers.append(&mut voice_outputs[0].consumers);
+        output.routes.append(&mut voice_outputs[0].routes);
+        app.process(&[0.5; 8]);
+        let stale = Some(Arc::new(AtomicBool::new(true)));
+        app.app_gate = stale.clone();
+        output.consumers[0].app_gate = stale;
+        app.process(&[0.5; 8]);
+        assert_eq!(output.consumers[0].consumer.occupied_len(), 8);
+        voice.process(&[0.25; 8]);
+        let mut mixed = [0.; 8];
+        output.process(&mut mixed);
+        assert_eq!(mixed, [0.25; 8]);
+        assert_eq!(output.consumers[0].consumer.occupied_len(), 0);
+    }
+
     fn streams(count: usize) -> (InputState, Vec<OutputState>) {
-        let meters = || StreamMeters::new(&MeterBank::empty(), "test", 2, 2);
+        let meters = || StreamMeters::new(&MeterBank::empty(), "test", 2, 2, false);
         let mut input = InputState {
+            app_gate: None,
             #[cfg(target_os = "macos")]
             taps: Vec::new(),
             producers: vec![],
@@ -1252,6 +1467,7 @@ mod callback_tests {
                     #[cfg(target_os = "macos")]
                     alternates: Vec::new(),
                     consumers: vec![ConsumerEntry {
+                        app_gate: None,
                         consumer,
                         channels: 2,
                         input_frames,
@@ -1266,12 +1482,90 @@ mod callback_tests {
                     }],
                     channels: 2,
                     meters: meters(),
-                    limiter: false,
+                    limiter: None,
                     buffer_frames: 4,
                 }
             })
             .collect();
         (input, outputs)
+    }
+
+    #[test]
+    fn output_limiter_scales_summed_channels_without_delaying_the_first_frame() {
+        let (mut input, mut outputs) = streams(2);
+        let mut other = outputs.pop().unwrap();
+        let output = &mut outputs[0];
+        output.consumers.append(&mut other.consumers);
+        output.routes.append(&mut other.routes);
+        output.limiter = Some(PeakLimiter::new(48_000));
+        input.process(&[1., -0.25, 0., 0., 0., 0., 0., 0.]);
+        let mut samples = [0.; 8];
+        output.process(&mut samples);
+        assert_eq!(samples, [1., -0.25, 0., 0., 0., 0., 0., 0.]);
+        assert!(output.consumers.iter().all(|r| r.consumer.is_empty()));
+        output.limiter = None;
+        input.process(&[1., -0.25]);
+        output.process(&mut samples[..2]);
+        assert_eq!(&samples[..2], &[2., -0.5]);
+    }
+
+    #[test]
+    fn integer_limiter_keeps_timing_across_conversion_chunks() {
+        let (mut input, mut outputs) = streams(1);
+        let output = &mut outputs[0];
+        output.limiter = Some(PeakLimiter::new(48_000));
+        input.process(&[2., -0.5, 0., 0., 0.5, -0.25, 0., 0.]);
+        let mut samples = [0i16; 8];
+        output.process_integer(&mut samples, &mut [0.; 4]);
+        assert_eq!(samples, [i16::MAX, -8192, 0, 0, 8192, -4096, 0, 0]);
+        assert!(output.consumers[0].consumer.is_empty());
+    }
+
+    #[test]
+    fn first_route_overwrites_both_ring_slices_and_silences_underruns() {
+        let (mut input, mut outputs) = streams(1);
+        let output = &mut outputs[0];
+        input.process(&[0.5; 30]);
+        output.mix(&mut [0.; 30]);
+        input.process(&[1., 2., 3., f32::NAN, 5., 6.]);
+        let mut dst = [f32::NAN; 9];
+        output.mix(&mut dst);
+        assert_eq!(dst, [1., 2., 3., 0., 5., 6., 0., 0., 0.]);
+        output.consumers[0].priming = true;
+        output.mix(&mut dst);
+        assert_eq!(dst, [0.; 9]);
+        dst.fill(f32::NAN);
+        output.consumers.clear();
+        output.routes.clear();
+        output.mix(&mut dst);
+        assert_eq!(dst, [0.; 9]);
+    }
+
+    #[test]
+    fn live_cable_edits_preserve_output_attenuation_until_disabled() {
+        let (mut input, mut outputs) = streams(1);
+        let output = &mut outputs[0];
+        output.update_limiter(true, &mut Some(PeakLimiter::new(48_000)));
+        input.process(&[4.; 2]);
+        output.process(&mut [0.; 2]);
+        let (_silent, mut extra) = streams(1);
+        output.consumers.append(&mut extra[0].consumers);
+        output.routes.append(&mut extra[0].routes);
+        for count in [2, 1] {
+            output.consumers.truncate(count);
+            output.routes.truncate(count);
+            output.update_limiter(true, &mut None);
+            input.process(&[0.5; 2]);
+            let mut data = [0.; 2];
+            output.process(&mut data);
+            assert_eq!(data, [0.125; 2]);
+        }
+        output.update_limiter(false, &mut None);
+        output.update_limiter(true, &mut Some(PeakLimiter::new(48_000)));
+        input.process(&[0.5; 2]);
+        let mut data = [0.; 2];
+        output.process(&mut data);
+        assert_eq!(data, [0.5; 2]);
     }
 
     #[test]
@@ -1424,7 +1718,7 @@ mod callback_tests {
         let (mut input, mut outputs) = streams(1);
         let output = &mut outputs[0];
         let bank = MeterBank::empty();
-        output.meters = StreamMeters::new(&bank, "test", 2, 2);
+        output.meters = StreamMeters::new(&bank, "test", 2, 2, false);
         let mut out = [0.; 8];
         input.process(&[0.; 8]);
         for _ in 0..1023 {
@@ -1493,6 +1787,27 @@ mod callback_tests {
     }
 
     #[test]
+    fn private_input_errors_remain_retriable_without_global_restart() {
+        let bank = MeterBank::empty();
+        let invalid = AtomicBool::new(false);
+        input_error(
+            &bank,
+            &invalid,
+            true,
+            cpal::Error::new(cpal::ErrorKind::StreamInvalidated),
+        );
+        assert!(invalid.load(Ordering::Acquire));
+        assert!(!bank.take_invalidation());
+        input_error(
+            &bank,
+            &invalid,
+            false,
+            cpal::Error::new(cpal::ErrorKind::StreamInvalidated),
+        );
+        assert!(bank.take_invalidation());
+    }
+
+    #[test]
     fn disconnect_callbacks_trigger_one_refresh_without_restarting_on_xruns() {
         let bank = MeterBank::empty();
         stream_error(&bank, true, cpal::Error::new(cpal::ErrorKind::Xrun));
@@ -1522,8 +1837,8 @@ mod callback_tests {
     fn route_counters_use_frames_and_ignore_startup_silence() {
         let (mut input, mut outputs) = streams(1);
         let bank = MeterBank::empty();
-        input.meters = StreamMeters::new(&bank, "input", 2, 2);
-        outputs[0].meters = StreamMeters::new(&bank, "output", 2, 2);
+        input.meters = StreamMeters::new(&bank, "input", 2, 2, true);
+        outputs[0].meters = StreamMeters::new(&bank, "output", 2, 2, false);
         let mut out = [0.; 8];
         outputs[0].process(&mut out);
         for _ in 0..5 {
@@ -1598,7 +1913,20 @@ mod tests {
     }
 
     fn headset_plan() -> crate::validate::ValidatedConfig {
-        validate_config(toml::from_str(include_str!("../examples/kraken-koe.toml")).unwrap())
+        validate_config(toml::from_str(r#"# Send only the headset microphone to Koe, then monitor its mono return in both ears.
+[[routes]]
+from = "Razer Kraken X USB"
+from_channels = [1]
+to = "Koe"
+to_channels = [1]
+
+[[routes]]
+from = "Koe"
+from_channels = [1, 1]
+to = "Razer Kraken X USB"
+to_channels = [1, 2]
+gain_db = -12.0
+"#).unwrap())
             .unwrap()
     }
 
@@ -1612,7 +1940,7 @@ mod tests {
             unavailable_inputs: Default::default(),
             unavailable_outputs: Default::default(),
         };
-        let mut engine = AudioEngine::new(plan, resolved, Path::new("unused")).unwrap();
+        let mut engine = AudioEngine::new(plan, resolved).unwrap();
         let meters = engine.meter_bank.clone();
         let mut next = engine.plan.clone();
         engine

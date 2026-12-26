@@ -1,15 +1,12 @@
-# macOS: choose "Program" as a player's output and "Stream" as a recorder's input.
-# The player sends stereo audio through this route without using the speakers.
+# macOS virtual.toml example. Use virtual publish to update the driver.
 [[virtual_devices]]
+id = "program"
 name = "Program"
 channels = 2
+low_latency = true
 
 [[virtual_devices]]
+id = "stream"
 name = "Stream"
 channels = 2
-
-[[routes]]
-from = "Program"
-to = "Stream"
-from_channels = [1, 2]
-to_channels = [1, 2]
+low_latency = false

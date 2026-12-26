@@ -12,7 +12,7 @@ typedef AudioObjectID ID;
 typedef AudioObjectPropertyAddress Address;
 enum {
     Plugin = kAudioObjectPlugInObject,
-    Table = 'arv1',
+    Table = 'arv2',
     MaxDevices = 32,
     Slots = 64,
     Frames = 16384,
@@ -22,7 +22,7 @@ enum {
     Period = 16384
 };
 enum {
-    // The existing arv1 records (no flag) get automatic timing.
+    // The existing arv2 records (no flag) get automatic timing.
     SyncToTimestamp = 0x80000000u,
     Undecided = UINT32_MAX
 };
@@ -46,8 +46,9 @@ typedef struct {
     UInt8 owner[8];
     UInt32 rate, channels;
     char name[128];
+    UInt8 uuid[16];
 } Record;
-_Static_assert(sizeof(Record) == 144, "wire size");
+_Static_assert(sizeof(Record) == 160, "wire size");
 _Static_assert(ATOMIC_LLONG_LOCK_FREE == 2 && ATOMIC_INT_LOCK_FREE == 2, "real-time atomics");
 
 typedef struct {
@@ -99,14 +100,14 @@ static void retire(Device *d) {
     CFRelease(d->uid);
     d->id = 0;
 }
-static CFStringRef makeUID(const Record *r, CFStringRef name) {
+static CFStringRef makeUID(const Record *r) {
     const char hex[] = "0123456789abcdef";
-    char token[17] = {0};
-    for (int i = 0; i < 8; i++) {
-        token[i * 2] = hex[r->owner[i] >> 4];
-        token[i * 2 + 1] = hex[r->owner[i] & 15];
+    char token[33] = {0};
+    for (int i = 0; i < 16; i++) {
+        token[i * 2] = hex[r->uuid[i] >> 4];
+        token[i * 2 + 1] = hex[r->uuid[i] & 15];
     }
-    return CFStringCreateWithFormat(NULL, NULL, CFSTR("dev.amas.audiorouter.%s.%@"), token, name);
+    return CFStringCreateWithFormat(NULL, NULL, CFSTR("dev.amas.audiorouter.%s"), token);
 }
 
 // Validate and reserve the complete replacement before changing published IDs.
@@ -151,14 +152,14 @@ static OSStatus replace(CFDataRef data, const UInt8 *owner) {
             if (r->name[j])
                 goto done;
         names[i] = CFStringCreateWithBytes(NULL, (UInt8 *)r->name, n, kCFStringEncodingUTF8, false);
-        if (!names[i])
+        if (!names[i] || !memcmp(r->uuid, (UInt8[16]){0}, 16))
             goto done;
         for (int j = 0; j < i; j++)
-            if (CFEqual(names[j], names[i]))
+            if (CFEqual(names[j], names[i]) || !memcmp(r->uuid, records[j].uuid, 16))
                 goto done;
         for (int j = 0; j < Slots; j++) {
             Device *d = &devices[j];
-            if (!d->id || !CFEqual(d->name, names[i]))
+            if (!d->id || (memcmp(r->uuid, d->config.uuid, 16) && !CFEqual(d->name, names[i])))
                 continue;
             if (!memcmp(&format, &d->config, sizeof format)) {
                 sync[j] = (r->channels & SyncToTimestamp) != 0;
@@ -167,7 +168,7 @@ static OSStatus replace(CFDataRef data, const UInt8 *owner) {
             } else if (d->running)
                 goto done;
         }
-        if (!matched[i] && !(uids[i] = makeUID(r, names[i])))
+        if (!matched[i] && !(uids[i] = makeUID(r)))
             goto done;
     }
     for (int j = 0; j < Slots; j++)
@@ -215,7 +216,7 @@ static OSStatus replace(CFDataRef data, const UInt8 *owner) {
     if (owner && host && host->WriteToStorage) {
         CFRetain(snapshot);
         dispatch_async(storage, ^{
-          host->WriteToStorage(host, CFSTR("arv1"), snapshot);
+          host->WriteToStorage(host, CFSTR("arv2"), snapshot);
           CFRelease(snapshot);
         });
     }
@@ -238,7 +239,7 @@ static OSStatus initialize(Driver driver, AudioServerPlugInHostRef h) {
     ticksPerSecond = 1e9 * tb.denom / tb.numer;
     desired = CFDataCreate(NULL, NULL, 0);
     CFPropertyListRef saved = NULL;
-    if (h && h->CopyFromStorage && !h->CopyFromStorage(h, CFSTR("arv1"), &saved) && saved) {
+    if (h && h->CopyFromStorage && !h->CopyFromStorage(h, CFSTR("arv2"), &saved) && saved) {
         if (CFGetTypeID(saved) == CFDataGetTypeID())
             replace(saved, NULL);
         CFRelease(saved);

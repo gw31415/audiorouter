@@ -1,91 +1,52 @@
-//! In-memory tracing sink for the ratatui log panel.
-//!
-//! When `audiorouter run` owns an interactive terminal, tracing output must not
-//! go to stderr because it would overlap the alternate-screen TUI. Instead, the
-//! tracing subscriber writes formatted log lines into this process-local buffer;
-//! the TUI drains it each frame and renders the lines in the log panel.
-
-use std::io::{self, Write};
-use std::sync::{Arc, Mutex, OnceLock};
-
-static LOG_LINES: OnceLock<Arc<Mutex<Vec<String>>>> = OnceLock::new();
-
-/// Initialise the global TUI log buffer if it has not already been created.
-pub fn init() -> Arc<Mutex<Vec<String>>> {
-    LOG_LINES
-        .get_or_init(|| Arc::new(Mutex::new(Vec::new())))
-        .clone()
+//! Bounded daemon-only tracing history. A slow reader never stalls a writer.
+use serde_json::{Value, json};
+use std::{
+    collections::VecDeque,
+    io::{self, Write},
+    sync::Mutex,
+};
+static LOG: Mutex<(u64, VecDeque<String>)> = Mutex::new((0, VecDeque::new()));
+const CAPACITY: usize = 128;
+pub fn read(since: Option<u64>) -> anyhow::Result<Value> {
+    let log = LOG
+        .lock()
+        .map_err(|_| anyhow::anyhow!("logging unavailable"))?;
+    let start = log.0 - log.1.len() as u64;
+    let after = since.unwrap_or(start);
+    anyhow::ensure!((start..=log.0).contains(&after), "resync_required");
+    let cursor = log.0;
+    let messages = log
+        .1
+        .iter()
+        .skip((after - start) as usize)
+        .cloned()
+        .collect::<Vec<_>>();
+    drop(log);
+    let events = messages
+        .into_iter()
+        .enumerate()
+        .map(|(i, message)| json!({"cursor":after+i as u64+1,"message":message}))
+        .collect::<Vec<_>>();
+    Ok(json!({"cursor":cursor,"events":events}))
 }
-
-/// Drain all buffered tracing lines for display in the TUI log panel.
-pub fn drain() -> Vec<String> {
-    let Some(lines) = LOG_LINES.get() else {
-        return Vec::new();
-    };
-    let Ok(mut guard) = lines.lock() else {
-        return Vec::new();
-    };
-    guard.drain(..).collect()
-}
-
-fn push_line(line: String) {
-    if line.trim().is_empty() {
-        return;
-    }
-    let lines = init();
-    if let Ok(mut guard) = lines.lock() {
-        guard.push(line);
-    }
-}
-
-/// `tracing_subscriber` writer factory for TUI mode.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct TuiLogMakeWriter;
-
-impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for TuiLogMakeWriter {
-    type Writer = TuiLogWriter;
-
-    fn make_writer(&'a self) -> Self::Writer {
-        TuiLogWriter { buf: Vec::new() }
-    }
-}
-
-/// Per-event writer. `tracing_subscriber` may write in chunks, so it buffers
-/// until newline or drop, then appends complete lines to the global buffer.
-pub struct TuiLogWriter {
-    buf: Vec<u8>,
-}
-
-impl Write for TuiLogWriter {
-    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
-        self.buf.extend_from_slice(data);
-        while let Some(pos) = self.buf.iter().position(|&b| b == b'\n') {
-            let line: Vec<u8> = self.buf.drain(..=pos).collect();
-            let line = String::from_utf8_lossy(&line).trim_end().to_string();
-            push_line(line);
+#[derive(Default)]
+pub struct Writer;
+impl Write for Writer {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if let Ok(mut log) = LOG.try_lock() {
+            if log.1.len() >= CAPACITY {
+                log.1.pop_front();
+            }
+            log.0 += 1;
+            log.1.push_back(
+                String::from_utf8_lossy(&buf[..buf.len().min(4096)])
+                    .trim_end()
+                    .to_owned(),
+            );
         }
-        Ok(data.len())
+        Ok(buf.len())
     }
-
     fn flush(&mut self) -> io::Result<()> {
-        self.flush_partial();
         Ok(())
-    }
-}
-
-impl TuiLogWriter {
-    fn flush_partial(&mut self) {
-        if self.buf.is_empty() {
-            return;
-        }
-        let line = String::from_utf8_lossy(&self.buf).trim_end().to_string();
-        self.buf.clear();
-        push_line(line);
-    }
-}
-
-impl Drop for TuiLogWriter {
-    fn drop(&mut self) {
-        self.flush_partial();
     }
 }

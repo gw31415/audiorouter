@@ -18,7 +18,7 @@ for toml in \
   "${ROOT}/crates/audiorouter-dashboard/Cargo.toml"; do
   sed -i.bak -E \
     -e "s/^version = \".*\"/version = \"${VERSION}\"/" \
-    -e "/^audiorouter-/ s/version = \"[^\"]*\"/version = \"=${VERSION}\"/" \
+    -e "/^audiorouter[- ]/ s/version = \"[^\"]*\"/version = \"=${VERSION}\"/" \
     "${toml}"
   rm -f "${toml}.bak"
 done

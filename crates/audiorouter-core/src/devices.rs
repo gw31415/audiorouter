@@ -358,10 +358,12 @@ pub fn resolve_devices(
     // Never fall back to a same-named physical device when a declared
     // loopback is missing or the system inventory is changing.
     let matches = |d: &Device, name: &str| {
-        d.to_string() == name
-            && (!plan.config.virtual_devices.iter().any(|v| v.name == name)
-                || d.id()
-                    .is_ok_and(|uid| uid.id().starts_with("dev.amas.audiorouter.")))
+        (name.strip_prefix("id:").map_or_else(
+            || d.description().is_ok_and(|desc| desc.name() == name),
+            |id| d.id().is_ok_and(|key| key.to_string() == id),
+        )) && (!plan.config.virtual_devices.iter().any(|v| v.name == name)
+            || d.id()
+                .is_ok_and(|uid| uid.id().starts_with("dev.amas.audiorouter.")))
     };
     let sample_rate = plan.config.engine.sample_rate;
 
@@ -562,8 +564,13 @@ pub fn find_config_for(
 ) -> anyhow::Result<SupportedStreamConfig> {
     let direction = if is_input { "input" } else { "output" };
     let configs = supported_configs(device, is_input)?;
-    select_config(&configs, sample_rate, required_channels, buffer_frames)
-        .map_err(|e| anyhow::anyhow!("{device} ({direction}): {e}"))
+    select_config(&configs, sample_rate, required_channels, buffer_frames).map_err(|e| {
+        let description = device.description().ok();
+        let name = description
+            .as_ref()
+            .map_or("unavailable device", |d| d.name());
+        anyhow::anyhow!("{name} ({direction}): {e}")
+    })
 }
 
 fn preferred_frames(range: &SupportedBufferSize, requested: u32) -> u32 {

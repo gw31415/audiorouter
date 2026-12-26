@@ -59,15 +59,16 @@ static void get(Driver driver, ID id, UInt32 selector, UInt32 scope, UInt32 size
 }
 
 static void publish(Driver driver) {
-    // arv1: owner header and a single little-endian record.
+    // arv2: owner header and a single little-endian record.
     struct {
         char owner[8], record_owner[8];
         UInt32 rate, channels;
         char name[128];
-    } wire = {"bench", "bench", 48000, 2, "Bench"};
-    _Static_assert(sizeof wire == 152, "arv1 size");
+        UInt8 uuid[16];
+    } wire = {"bench", "bench", 48000, 2, "Bench", {1}};
+    _Static_assert(sizeof wire == 168, "arv2 size");
     CFDataRef data = CFDataCreate(NULL, (const UInt8 *)&wire, sizeof wire);
-    Address addr = {'arv1', Global, 0};
+    Address addr = {'arv2', Global, 0};
     CALL(SetPropertyData, Plugin, getpid(), &addr, 0, NULL, sizeof data, &data);
     CFRelease(data);
 }

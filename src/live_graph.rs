@@ -6,7 +6,10 @@ use super::*;
 pub(super) type Edit<S> = Box<dyn FnMut(&mut S) + Send>;
 
 pub(super) struct Live<S> {
+    // Rust drops fields in declaration order. Close CPAL's AudioUnit before
+    // releasing the private HAL device it uses, even on failed plan swaps.
     pub stream: Stream,
+    _aggregate: Option<Arc<crate::app_tap::Aggregate>>,
     pub routes: Vec<usize>,
     pub invalid: Arc<AtomicBool>,
     updates: HeapProd<Edit<S>>,
@@ -39,6 +42,7 @@ impl<S> Live<S> {
     pub fn open(
         state: S,
         routes: Vec<usize>,
+        aggregate: Option<Arc<crate::app_tap::Aggregate>>,
         build: impl FnOnce(Callback<S>, Arc<AtomicBool>) -> Result<Stream, cpal::Error>,
     ) -> Result<Self, cpal::Error> {
         let (updates, callback, retired) = channel(state);
@@ -46,12 +50,17 @@ impl<S> Live<S> {
         let stream = build(callback, invalid.clone())?;
         Ok(Self {
             stream,
+            _aggregate: aggregate,
             routes,
             invalid,
             updates,
             retired,
             pending: 0,
         })
+    }
+
+    pub fn applied(&self) -> bool {
+        self.pending == 0 && !self.invalid.load(Ordering::Acquire)
     }
 
     pub fn collect(&mut self) -> bool {

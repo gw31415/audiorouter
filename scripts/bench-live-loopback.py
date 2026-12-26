@@ -8,6 +8,7 @@ Dropped counts missing sequence IDs, including
 gaps bounded by valid frames around silence/corruption. Repeated counts IDs
 at or below the highest already observed. Lag is raw IOProc frame distance.
 """
+from live_session import Session
 import argparse
 import ctypes
 import json
@@ -99,55 +100,19 @@ def run(args, directory):
     probe = ctypes.CDLL(str(lib))
     probe.find_uid.restype = ctypes.c_uint
     probe.begin.argtypes = [ctypes.c_char_p, ctypes.c_uint, ctypes.c_int]
-    path = directory / "bench.toml"
     name = "AR-Bench-" + uuid.uuid4().hex[:12]
-    owner = 0xcbf29ce484222325
-    for byte in os.fsencode(path):
-        owner = ((owner ^ byte) * 0x100000001b3) & 0xffffffffffffffff
-    uid = f"dev.amas.audiorouter.{owner:016x}.{name}".encode()
-
-    def publish(enable):
-        text = "[engine]\nsample_rate=48000\n"
-        if enable:
-            text += f'[[virtual_devices]]\nname="{name}"\nchannels=2\n'
-            if args.no_low_latency:
-                text += "low_latency=false\n"
-        tmp = directory / "pending"
-        tmp.write_text(text)
-        tmp.replace(path)
-
-    def spawn():
-        return sp.Popen([args.router, "--config", path, "run"], stdin=sp.DEVNULL,
-                        stdout=sp.DEVNULL, start_new_session=True)
-
-    def wait_visible(want):
-        deadline = time.monotonic() + 10
-        while bool(probe.find_uid(uid)) != want:
-            if router.poll() is not None or time.monotonic() >= deadline:
-                raise RuntimeError(f"expected {name} visible={want} with router running")
-            time.sleep(.05)
-
-    def stop():
-        if router.poll() is None:
-            router.send_signal(signal.SIGINT)
-        try:
-            router.wait(timeout=6)
-        except sp.TimeoutExpired:
-            router.kill()
-            router.wait()
-            raise
-
     def interrupt(signum, frame):
         raise KeyboardInterrupt
 
     signal.signal(signal.SIGTERM, interrupt)
     signal.signal(signal.SIGHUP, interrupt)
-    print(f"{name} low_latency={not args.no_low_latency} config={path}", flush=True)
-    publish(True)
-    router = spawn()
+    print(f"{name} low_latency={not args.no_low_latency}", flush=True)
     failures = []
+    session = Session(args.router, directory)
     try:
-        wait_visible(True)
+        uid = session.create(name, not args.no_low_latency)
+        # Only this freshly published UUID can be touched by the C probes.
+        os.environ["AR_BENCH_UID"] = uid.decode()
         for w, r in args.mixed or []:
             if mixed_trial(args, binary, uid, w, r):
                 failures.append((w, r))
@@ -171,16 +136,7 @@ def run(args, directory):
         signal.signal(signal.SIGINT, lambda *_: None)
         signal.signal(signal.SIGTERM, lambda *_: None)
         signal.signal(signal.SIGHUP, lambda *_: None)
-        # Reconcile the empty configuration on startup even if the file
-        # watcher missed a rename while Core Audio was reconfiguring.
-        publish(False)
-        stop()
-        if probe.find_uid(uid):
-            router = spawn()
-            try:
-                wait_visible(False)
-            finally:
-                stop()
+        session.close()
     if failures:
         raise SystemExit(f"sample or buffer errors at {failures}")
 
@@ -199,5 +155,5 @@ if __name__ == "__main__":
     args = parser.parse_args()
     if not 3 <= args.seconds <= 120 or not all(1 <= n <= 512 for n in args.frames):
         parser.error("use 3..120 seconds and 1..512 frames")
-    with tempfile.TemporaryDirectory(prefix="ar-bench-") as tmp:
+    with tempfile.TemporaryDirectory(dir="/tmp", prefix="ar-bench-") as tmp:
         run(args, Path(tmp).resolve())

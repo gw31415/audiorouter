@@ -44,6 +44,7 @@ impl ChannelMeter {
             if !history.busy.swap(true, Ordering::Acquire) {
                 history.end.store(0, Ordering::Relaxed);
                 history.cursor.store(0, Ordering::Relaxed);
+                history.complete.store(0, Ordering::Relaxed);
                 history.last_seen.store(0, Ordering::Relaxed);
                 history.peak.store(0, Ordering::Relaxed);
                 history.rms.store(0, Ordering::Relaxed);
@@ -73,12 +74,11 @@ impl ChannelMeter {
             .map(|(_, h)| h)
     }
 
-    pub fn peak(&self) -> f32 {
-        self.active(|h| h.peak.load(Ordering::Relaxed))
-            .map_or(0., History::peak)
-    }
-
+    #[cfg(test)]
     pub fn snapshot(&self) -> MeterSnapshot {
+        self.read(true)
+    }
+    pub fn read(&self, detail: bool) -> MeterSnapshot {
         let mut snap = MeterSnapshot::default();
         for h in self.histories() {
             snap.clipped |= h.clipped.load(Ordering::Relaxed);
@@ -89,6 +89,9 @@ impl ChannelMeter {
         if let Some(h) = self.active(|h| h.rms.load(Ordering::Relaxed)) {
             snap.peak = h.peak();
             snap.rms = fixed_to_lin(h.rms.load(Ordering::Relaxed));
+            if !detail {
+                return snap;
+            }
             let end = h.cursor.load(Ordering::Acquire);
             snap.waveform = (end.saturating_sub(WAVEFORM_LEN)..end)
                 .map(|i| fixed_to_lin(h.waveform[i % WAVEFORM_LEN].load(Ordering::Relaxed)))
@@ -125,6 +128,7 @@ struct History {
     clipped: AtomicBool,
     cursor: AtomicUsize,
     last_seen: AtomicUsize,
+    complete: AtomicUsize,
     waveform: Vec<AtomicUsize>,
     end: AtomicUsize,
     samples: Option<Vec<AtomicU32>>,
@@ -254,16 +258,22 @@ impl StreamMeters {
     pub fn silent(bank: &MeterBank, channels: usize) -> Self {
         Self {
             channels,
-            ..Self::new(bank, "", 0, 0)
+            ..Self::new(bank, "", 0, 0, false)
         }
     }
-    pub fn new(bank: &MeterBank, alias: &str, channels: usize, preferred: usize) -> Self {
+    pub fn new(
+        bank: &MeterBank,
+        alias: &str,
+        channels: usize,
+        preferred: usize,
+        input: bool,
+    ) -> Self {
         let routed = (0..channels)
-            .filter_map(|i| Some((i, bank.get(alias, i + 1)?.claim(false)?)))
+            .filter_map(|i| Some((i, bank.get(alias, i + 1, input)?.claim(false)?)))
             .collect();
         let preferred = preferred.min(channels);
         let mono = if preferred > 0 {
-            bank.get(alias, 0).and_then(|m| m.claim(true))
+            bank.get(alias, 0, input).and_then(|m| m.claim(true))
         } else {
             None
         };
@@ -308,6 +318,9 @@ impl StreamMeters {
     }
 
     pub fn update(&mut self, data: &[f32]) {
+        self.update_block(data, true);
+    }
+    pub fn update_block(&mut self, data: &[f32], complete: bool) {
         if !self.enabled.load(Ordering::Relaxed) || self.channels == 0 || data.len() < self.channels
         {
             return;
@@ -324,6 +337,17 @@ impl StreamMeters {
             writer.history().record::<true>(
                 frames.map(|frame| frame[..self.preferred].iter().sum::<f32>() * gain),
                 count,
+            );
+            // Only metered callbacks publish progress. A complete sink block
+            // means every incoming route supplied all requested frames.
+            let history = writer.history();
+            history.complete.store(
+                if complete {
+                    history.cursor.load(Ordering::Relaxed)
+                } else {
+                    0
+                },
+                Ordering::Release,
             );
         }
     }
@@ -385,16 +409,60 @@ fn fixed_to_lin(x: usize) -> f32 {
 /// Aggregated meter data for the entire routing graph.
 ///
 /// Contains per-device-channel meters that the TUI reads. Each entry is
-/// keyed by `"device_alias:channel_1based"` (e.g. `"vt4:3"`).
+/// keyed by direction, device alias and channel.
+#[derive(Debug, Ord, PartialOrd, PartialEq, Eq)]
+pub struct MeterKey {
+    pub alias: String,
+    pub channel: usize,
+    pub input: bool,
+}
+impl MeterKey {
+    fn new(alias: &str, channel: usize, input: bool) -> Self {
+        Self {
+            alias: alias.to_owned(),
+            channel,
+            input,
+        }
+    }
+}
+#[derive(Default)]
 pub struct MeterBank {
     pub direct: AtomicBool,
     pub inline: AtomicBool,
     enabled: Arc<AtomicBool>,
     counters: Arc<RouteCounters>,
-    pub meters: Vec<(String, Arc<ChannelMeter>)>,
+    pub meters: Vec<(MeterKey, Arc<ChannelMeter>)>,
 }
 
 impl MeterBank {
+    // Per-app streams have independent clocks. Report the strongest observed
+    // peak and combined RMS power for each logical input channel. The actual
+    // post-mix levels (including any clipping) remain on the output meter.
+    pub fn logical_levels(
+        &self,
+        detail: bool,
+    ) -> std::collections::BTreeMap<MeterKey, MeterSnapshot> {
+        let mut levels = std::collections::BTreeMap::new();
+        for (key, meter) in &self.meters {
+            let alias = if crate::app_capture::private_uid(&key.alias).is_some() {
+                crate::app_capture::SOURCE
+            } else {
+                &key.alias
+            };
+            let value = meter.read(detail);
+            levels
+                .entry(MeterKey::new(alias, key.channel, key.input))
+                .and_modify(|level: &mut MeterSnapshot| {
+                    level.peak = level.peak.max(value.peak);
+                    level.peak_hold = level.peak_hold.max(value.peak_hold);
+                    level.rms = level.rms.hypot(value.rms);
+                    level.clipped |= value.clipped;
+                })
+                .or_insert(value);
+        }
+        levels
+    }
+
     pub fn monitor_label(&self) -> &'static str {
         if self.inline.load(Ordering::Relaxed) {
             " Inline"
@@ -431,9 +499,7 @@ impl MeterBank {
     // Keep writer claims and history intact when both stream directions
     // and the complete set of routed channels remain compatible.
     pub fn preserve_alias(&mut self, previous: &Self, alias: &str) -> bool {
-        let matches = |(key, _): &&(String, Arc<ChannelMeter>)| {
-            key.rsplit_once(':').is_some_and(|(name, _)| name == alias)
-        };
+        let matches = |(key, _): &&(MeterKey, Arc<ChannelMeter>)| key.alias == alias;
         if !self
             .meters
             .iter()
@@ -444,7 +510,7 @@ impl MeterBank {
             return false;
         }
         for (key, meter) in &mut self.meters {
-            if key.rsplit_once(':').is_some_and(|(name, _)| name == alias) {
+            if key.alias == alias {
                 let index = previous
                     .meters
                     .binary_search_by(|(k, _)| k.cmp(key))
@@ -505,7 +571,20 @@ impl MeterBank {
         }
     }
 
-    /// Called by the TUI. Headless engines leave all processing disabled.
+    /// Silence is valid audio. Priming or short reads do not count as flow.
+    pub fn flow_cursors(&self) -> Vec<usize> {
+        self.meters
+            .iter()
+            .filter(|(key, _)| key.channel == 0)
+            .flat_map(|(_, m)| m.histories())
+            .filter(|h| h.busy.load(Ordering::Acquire))
+            .map(|h| h.complete.load(Ordering::Acquire))
+            .collect()
+    }
+
+    pub fn disable(&self) {
+        self.enabled.store(false, Ordering::Relaxed);
+    }
     pub fn enable(&self) {
         self.enabled.store(true, Ordering::Relaxed);
     }
@@ -523,24 +602,29 @@ impl MeterBank {
     ) -> Self {
         use std::collections::BTreeMap;
 
-        let mut keys: BTreeMap<String, ()> = BTreeMap::new();
+        let mut keys: BTreeMap<MeterKey, ()> = BTreeMap::new();
 
         for route in &plan.routes {
             // Source device channels — only the channels actually routed.
             for &ch in &route.from_channels {
-                keys.insert(format!("{}:{}", route.from, ch), ());
+                keys.insert(MeterKey::new(&route.from, ch as usize, true), ());
             }
 
             // Destination device channels — only the channels actually routed.
             for &ch in &route.to_channels {
-                keys.insert(format!("{}:{}", route.to, ch), ());
+                keys.insert(MeterKey::new(&route.to, ch as usize, false), ());
             }
         }
 
         // Representative meter (mono down-mix of preferred channels) for each
         // resolved device.
-        for alias in resolved.devices.keys() {
-            keys.insert(format!("{}:0", alias), ());
+        for (alias, dev) in &resolved.devices {
+            if dev.input_config.is_some() {
+                keys.insert(MeterKey::new(alias, 0, true), ());
+            }
+            if dev.output_config.is_some() {
+                keys.insert(MeterKey::new(alias, 0, false), ());
+            }
         }
 
         let meters = keys
@@ -558,8 +642,8 @@ impl MeterBank {
     }
 
     /// Look up the meter for a specific device + channel pair.
-    pub fn get(&self, device: &str, channel: usize) -> Option<&Arc<ChannelMeter>> {
-        let key = format!("{}:{}", device, channel);
+    pub fn get(&self, device: &str, channel: usize, input: bool) -> Option<&Arc<ChannelMeter>> {
+        let key = MeterKey::new(device, channel, input);
         self.meters.iter().find(|(k, _)| k == &key).map(|(_, m)| m)
     }
 
@@ -578,6 +662,25 @@ mod tests {
         writer
             .history()
             .record::<false>(data.iter().copied(), data.len());
+    }
+
+    #[test]
+    fn private_app_levels_share_one_meter_per_channel() {
+        let mut bank = MeterBank::empty();
+        let mut writers = vec![];
+        for (suffix, value) in [("a", 0.3), ("b", 0.4)] {
+            let alias = format!("app:{}{}", crate::app_capture::PRIVATE_PREFIX, suffix);
+            let meter = Arc::new(ChannelMeter::new());
+            let writer = meter.claim(false).unwrap();
+            update(&writer, &[value; 256]);
+            bank.meters.push((MeterKey::new(&alias, 1, true), meter));
+            writers.push(writer);
+        }
+        let levels = bank.logical_levels(false);
+        assert_eq!(levels.len(), 1);
+        let level = &levels[&MeterKey::new(crate::app_capture::SOURCE, 1, true)];
+        assert!((level.rms - 0.5).abs() < 0.002);
+        assert!((level.peak - 0.4).abs() < 0.002);
     }
 
     #[test]
@@ -648,7 +751,7 @@ mod tests {
     #[test]
     fn callback_stats_are_opt_in_and_keep_last_observed_period() {
         let bank = MeterBank::empty();
-        let mut meters = StreamMeters::new(&bank, "test", 2, 2);
+        let mut meters = StreamMeters::new(&bank, "test", 2, 2, false);
         meters.trace_callbacks = false;
         meters.input_callback(512);
         meters.output_callback(512);
@@ -664,8 +767,8 @@ mod tests {
     #[test]
     fn interval_counts_aggregate_even_without_tui() {
         let bank = MeterBank::empty();
-        let input = StreamMeters::new(&bank, "in", 1, 1);
-        let output = StreamMeters::new(&bank, "out", 2, 2);
+        let input = StreamMeters::new(&bank, "in", 1, 1, true);
+        let output = StreamMeters::new(&bank, "out", 2, 2, false);
         input.dropped(12);
         output.starved(3);
         output.trimmed(14);
@@ -676,15 +779,35 @@ mod tests {
     }
 
     #[test]
+    fn flow_requires_full_routed_blocks() {
+        let mut bank = MeterBank::empty();
+        bank.meters.push((
+            MeterKey::new("out", 0, false),
+            Arc::new(ChannelMeter::new()),
+        ));
+        let mut stream = StreamMeters::new(&bank, "out", 1, 1, false);
+        bank.enable();
+        stream.update_block(&[0.; 15], false);
+        assert_eq!(bank.flow_cursors(), vec![0]);
+        stream.update_block(&[0.; 15], true);
+        assert_eq!(bank.flow_cursors(), vec![2]);
+        stream.update_block(&[0.; 15], false);
+        assert_eq!(bank.flow_cursors(), vec![0]);
+    }
+    #[test]
     fn duplex_irregular_blocks_and_headless() {
         let mut bank = MeterBank::empty();
         for i in 0..=2 {
-            bank.meters
-                .push((format!("dev:{i}"), Arc::new(ChannelMeter::new())));
+            for input in [true, false] {
+                bank.meters.push((
+                    MeterKey::new("dev", i, input),
+                    Arc::new(ChannelMeter::new()),
+                ));
+            }
         }
-        let mut input = StreamMeters::new(&bank, "dev", 2, 1);
-        let mut output = StreamMeters::new(&bank, "dev", 2, 2);
-        let mono = bank.get("dev", 0).unwrap();
+        let mut input = StreamMeters::new(&bank, "dev", 2, 1, true);
+        let mut output = StreamMeters::new(&bank, "dev", 2, 2, false);
+        let mono = bank.get("dev", 0, true).unwrap();
         input.update(&[1.5, 0.]);
         assert!(!mono.snapshot().clipped);
         bank.enable();
@@ -704,9 +827,11 @@ mod tests {
         assert!(!snap.clipped);
         assert!(snap.bands[8] > 0.99);
         assert!(snap.bands[6] < 0.1);
-        let routed = bank.get("dev", 2).unwrap().snapshot();
+        let routed = bank.get("dev", 2, true).unwrap().snapshot();
         assert!(routed.clipped);
         assert_eq!(routed.bands, [0.; NUM_BANDS]);
+        let mono = bank.get("dev", 0, false).unwrap();
+        assert!(!bank.get("dev", 2, false).unwrap().snapshot().clipped);
         output.update(&[0.2, 0.4]);
         assert!((mono.snapshot().rms - 0.3).abs() < 0.001);
         drop(input);

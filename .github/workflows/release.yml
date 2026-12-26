@@ -62,22 +62,7 @@ jobs:
 
       - name: Install ALSA headers (Linux)
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y libasound2-dev
-
-      - name: Setup Node
-        uses: actions/setup-node@v6
-        with:
-          package-manager-cache: false
-          node-version: 24
-
-      # Install the pinned version directly, avoiding a second pnpm bootstrap
-      # that requires a native executable entry in the lock on Intel Macs.
-      - name: Setup pnpm
-        run: npm install --global pnpm@11.9.0
-
-      - name: Install dashboard deps
-        run: pnpm install --frozen-lockfile
-        working-directory: crates/audiorouter-dashboard/dashboard
+        run: sudo apt-get update && sudo apt-get install -y libasound2-dev libxkbcommon-x11-dev libwayland-dev libvulkan-dev libfontconfig1-dev libxcb1-dev libx11-xcb-dev libxkbcommon-dev libx11-dev libclang-dev libssl-dev
 
       - name: Install Rust target
         run: rustup target add ${{ matrix.target }}
@@ -87,18 +72,21 @@ jobs:
           key: ${{ matrix.target }}
 
       - name: Build binary
-        run: cargo build --release --target ${{ matrix.target }}
+        run: cargo build --locked --workspace --release --target ${{ matrix.target }}
 
       - name: Package (Unix)
         if: matrix.archive == 'tar.gz'
         run: |
           mkdir -p dist
-          cp target/${{ matrix.target }}/release/audiorouter dist/
+          bin=target/${{ matrix.target }}/release
           if [ "$RUNNER_OS" = macOS ]; then
+            scripts/stage-macos.sh "$bin" dist
             driver/test.sh
             cp -R driver/build/AudioRouter.driver dist/
             mkdir -p dist/scripts
             cp scripts/install-driver.sh dist/scripts/
+          else
+            cp "$bin/audiorouter" "$bin/audiorouter-dashboard" dist/
           fi
           tar czf audiorouter-${{ matrix.target }}.tar.gz -C dist .
 
@@ -108,7 +96,8 @@ jobs:
         run: |
           mkdir -p dist
           cp target/${{ matrix.target }}/release/audiorouter.exe dist/
-          cd dist && 7z a ../audiorouter-${{ matrix.target }}.zip audiorouter.exe
+          cp target/${{ matrix.target }}/release/audiorouter-dashboard.exe dist/
+          cd dist && 7z a ../audiorouter-${{ matrix.target }}.zip audiorouter.exe audiorouter-dashboard.exe
 
       - name: Upload artifact
         uses: actions/upload-artifact@v6
@@ -137,7 +126,7 @@ jobs:
           bash scripts/set-version.sh "${VERSION}"
 
       - name: Install ALSA headers
-        run: sudo apt-get update && sudo apt-get install -y libasound2-dev
+        run: sudo apt-get update && sudo apt-get install -y libasound2-dev libxkbcommon-x11-dev libwayland-dev libvulkan-dev libfontconfig1-dev libxcb1-dev libx11-xcb-dev libxkbcommon-dev libx11-dev libclang-dev libssl-dev
 
       - name: Authenticate to crates.io
         id: auth
@@ -148,8 +137,8 @@ jobs:
           CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
         run: |
           VERSION="${RELEASE_TAG#v}"
-          # publish in dependency order: core -> dashboard -> main
-          for crate in audiorouter-core audiorouter-dashboard audiorouter; do
+          # publish in dependency order: core -> main -> dashboard
+          for crate in audiorouter-core audiorouter audiorouter-dashboard; do
             if curl -fsS -A "audiorouter release workflow" \
                 "https://crates.io/api/v1/crates/${crate}/${VERSION}" >/dev/null 2>&1; then
               echo "✓ ${crate} ${VERSION} already published; skipping"
