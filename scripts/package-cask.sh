@@ -12,11 +12,7 @@ CODE_SIGN_IDENTITY="${CODE_SIGN_IDENTITY:-Developer ID Application}" python3 pro
 temp=$(mktemp -d)
 trap 'rm -rf "$temp"' EXIT
 stage="$temp/AudioRouter"
-# The stage also signs the AppCapture pair for the signed-stage test in
-# stage-cask.sh. AppCapture ships from its own repository, so this archive
-# holds AudioRouter only.
 scripts/stage-cask.sh "$stage" --release
-rm -rf "$stage/AppCapture.app" "$stage/AppCapture.driver"
 zip="$temp/AudioRouter-macos-arm64.zip"
 ditto -c -k --keepParent --noextattr "$stage" "$zip"
 ditto -x -k "$zip" "$temp/check"

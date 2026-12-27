@@ -53,7 +53,6 @@ jobs:
         with:
           ref: refs/tags/${{ env.RELEASE_TAG }}
           fetch-depth: 0   # needed so git describe resolves the tag in build.rs
-          submodules: true
 
       - name: Set version env
         shell: bash
@@ -121,8 +120,9 @@ jobs:
             check=$(mktemp -d)
             tar xzf audiorouter-${{ matrix.target }}.tar.gz -C "$check"
             cmp scripts/install-driver.sh "$check/scripts/install-driver.sh"
-            "$check/scripts/install-driver.sh" --both --verify-only
-            apps/appcapture/scripts/verify.sh "$check/AppCapture.app"
+            "$check/scripts/install-driver.sh" --verify-only
+            test ! -e "$check/AppCapture.app"
+            test ! -e "$check/AppCapture.driver"
           fi
 
       - name: Package (Windows)
@@ -153,7 +153,6 @@ jobs:
         with:
           ref: refs/tags/${{ env.RELEASE_TAG }}
           fetch-depth: 0
-          submodules: true
 
       - name: Set version from tag
         run: |

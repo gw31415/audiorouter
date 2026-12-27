@@ -60,10 +60,6 @@ outside the graph can escape detection.
 
 ## Local checks
 
-AppCapture is a separate repository, [gw31415/appcapture](https://github.com/gw31415/appcapture),
-pinned as a submodule at `apps/appcapture`. Clone with
-`git clone --recurse-submodules`. An existing clone needs
-`git submodule update --init` before its build and test scripts can run.
 From the repository root on Apple Silicon with Xcode and the matching
 Developer ID Application identity, run
 
@@ -72,15 +68,23 @@ scripts/test-audio-node.sh
 APP_VERSION="$(awk -F'"' '/^version = / {print $2; exit}' Cargo.toml)" cargo build --workspace --release --locked
 stage="$(mktemp -d)/AudioRouter"
 scripts/stage-cask.sh "$stage"
-"$stage/scripts/install-driver.sh" --both --verify-only
+"$stage/scripts/install-driver.sh" --verify-only
 ```
 
 The stage signs the nested CLI as `audiorouter` and
 `AudioRouter.app/Contents/Helpers/AudioRouterMenu.app` as
 `dev.amas.audiorouter.menu` before sealing the dashboard. Both receive
 the audio-input entitlement. In a normal bundled GUI session the menu
-process owns the service and status icon. Staging checks both HAL bundles,
-the signed apps and the signed service/driver pair without installing them.
+process owns the service and status icon. Staging checks AudioRouter.app and
+AudioRouter.driver without installing them. To test interoperability with
+an independently built, signed AppCapture distribution, run
+
+```sh
+AUDIO_NODE_TEST_APP=/Applications/AppCapture.app \
+AUDIO_SERVICE_TEST_DRIVER=/Library/Audio/Plug-Ins/HAL/AppCapture.driver \
+cargo test --locked --bin audiorouter audio_node::tests::signed_stage -- --ignored --exact
+```
+
 Use `test-signed.sh` in the AppCapture repository with `CODE_SIGN_IDENTITY` for
 the separate signed tests. OS prompts, real readers and latency require
 [device checks](../PLAN.md).
@@ -95,8 +99,7 @@ notarization. Use the SHA-256 of the final accepted
 driver to root:wheel, then restart Core Audio. Keep the CLI links and
 completions. Quit the app and stop older services before upgrading.
 Installation must leave app launch and OS permission prompts to the user.
-The standalone installer defaults to AudioRouter only. Use `--appcapture`
-for AppCapture alone or `--both` for both where that driver is present.
+The installer handles AudioRouter.driver only.
 
 AppCapture has its own archive. `scripts/package.sh` in the AppCapture
 repository tests, signs and notarizes `AppCapture/` into

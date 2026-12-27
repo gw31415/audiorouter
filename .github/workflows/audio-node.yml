@@ -12,8 +12,6 @@ jobs:
       MACOSX_DEPLOYMENT_TARGET: "15.0"
     steps:
       - uses: actions/checkout@v5
-        with:
-          submodules: true
       - name: Select Xcode 26 (macOS)
         shell: bash
         run: |
@@ -40,10 +38,5 @@ jobs:
           echo "DEVELOPER_DIR=$DEVELOPER_DIR" >> "$GITHUB_ENV"
 
       - uses: Swatinem/rust-cache@v2
-      - name: Test C ABI, host, capture and driver
+      - name: Test C ABI, host and driver
         run: scripts/test-audio-node.sh
-      - name: Verify ad hoc AppCapture bundle
-        run: |
-          app="$RUNNER_TEMP/AppCapture.app"
-          apps/appcapture/build.sh "$app"
-          apps/appcapture/scripts/verify.sh "$app"

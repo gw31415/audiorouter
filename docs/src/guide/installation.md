@@ -15,8 +15,8 @@ Use the [dashboard](dashboard.md) to select a preset and add devices.
 
 ## AppCapture on macOS
 
-Check that your distribution includes `AppCapture.app` and
-`AppCapture.driver`. AppCapture can run on its own with that driver.
+Install [AppCapture](https://github.com/gw31415/appcapture/releases/latest)
+separately. Its archive contains AppCapture.app and AppCapture.driver.
 AudioRouter integration requires matching Developer ID signed builds in
 `/Applications` and the root-owned drivers in `/Library/Audio/Plug-Ins/HAL`.
 Quit both apps and stop any older service before upgrading. Installing
@@ -59,13 +59,6 @@ graphics and windowing dependencies.
 cargo build --locked --release --workspace
 ```
 
-AppCapture is a separate repository, [gw31415/appcapture](https://github.com/gw31415/appcapture),
-pinned as a submodule at `apps/appcapture`. Clone with
-`git clone --recurse-submodules`. An existing clone needs
-`git submodule update --init`. The Rust tests and the macOS scripts read it;
-`cargo build` alone does not. Build and package AppCapture from its own
-repository.
-
 Keep `audiorouter` and `audiorouter-dashboard` together in a stable
 directory on PATH. On Windows both filenames end in `.exe`. A headless
 build only needs `cargo build --locked --release -p audiorouter`.
@@ -76,10 +69,9 @@ On Apple Silicon, install each app and its driver separately with
 `brew install --cask gw31415/tap/audiorouter` and
 `brew install --cask gw31415/tap/appcapture`.
 
-The macOS release tarballs include
-`AudioRouter.app` and `AppCapture.app`. GitHub Actions tarballs contain an
-ad hoc signed companion for standalone testing. Control from AudioRouter requires
-the matching Developer ID signed distribution. The top-level `audiorouter` and `audiorouter-dashboard`
+The macOS release tarballs contain AudioRouter.app and AudioRouter.driver.
+Use the Developer ID signed distribution for integration with external providers.
+The top-level `audiorouter` and `audiorouter-dashboard`
 commands are relative links into that bundle. Keep the extracted directory
 together and add it to PATH, or move the entire app and use its bundled CLI.
 Copying just the two commands breaks the links.
@@ -119,11 +111,9 @@ capture device fails.
 ## Optional macOS components
 
 From the source tree or extracted macOS archive, run
-`scripts/install-driver.sh --both --verify-only` as the login user to check
-both drivers without installing. To install, omit `--verify-only`. Use
-`--appcapture` for AppCapture alone or `--audiorouter` (the default) for
-AudioRouter mixes alone. Installation requests administrator access and
-restarts Core Audio once if the selected drivers change. Manage mixes with
+`scripts/install-driver.sh --verify-only` as the login user to check
+AudioRouter.driver. Omit `--verify-only` to install it. Installation requires
+administrator access and restarts Core Audio if the driver changes. Manage mixes with
 `audiorouter virtual list`, `audiorouter virtual create Stream --channels 2`
 and `audiorouter virtual remove Stream`.
 

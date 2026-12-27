@@ -13,7 +13,7 @@ xcrun clang -std=gnu11 -O2 -Wall -Werror -fobjc-arc -fvisibility=hidden \
     -dynamiclib AudioRouterUI.m -install_name @rpath/AudioRouterUI.dylib -o "$lib"
 identity=${CODE_SIGN_IDENTITY:--}
 timestamp=--timestamp=none
-if [ "$identity" != - ] && [ "${APP_CAPTURE_NO_TIMESTAMP:-0}" != 1 ]; then
+if [ "$identity" != - ] && [ "${AUDIOROUTER_NO_TIMESTAMP:-0}" != 1 ]; then
     timestamp=--timestamp
 fi
 identifier=dev.amas.audiorouter.AudioRouterUI

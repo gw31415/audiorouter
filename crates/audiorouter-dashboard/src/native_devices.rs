@@ -359,7 +359,7 @@ mod tests {
     #[::core::prelude::v1::test]
     fn rename_requires_a_live_declared_name_and_stable_owner() {
         let mut p: Value = serde_json::from_str(include_str!(
-            "../../../apps/appcapture/AudioRouterDeviceProvider.json"
+            "../../../tests/fixtures/selection-provider.json"
         ))
         .unwrap();
         p["devices"] = json!([{"uid":"dev.amas.appcapture.test","name":"A","kind":"input","revision":2,"active":true}]);

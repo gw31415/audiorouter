@@ -22,16 +22,14 @@ are still shared. Use synthetic inventories and avoid applying live graphs
 during control-only tests.
 
 On macOS, run `scripts/test-audio-node.sh` for C and C++ compatibility,
-Rust provider tests and synthetic AppCapture and driver checks. This path
+Rust provider tests and synthetic driver checks. This path
 does not install a driver, register a login service or request recording
 access. The [macOS staging instructions](https://github.com/gw31415/audiorouter/blob/main/protocol/DEPLOYMENT.md)
 cover the separate signed integration test.
 
-AppCapture is a separate repository, [gw31415/appcapture](https://github.com/gw31415/appcapture),
-pinned as a submodule at `apps/appcapture`. Clone with
-`git clone --recurse-submodules`. An existing clone needs
-`git submodule update --init`. Rust tests and the macOS scripts read it.
-Build, test and package it from its own repository.
+The host tests use a local selection provider fixture. Build, test and
+package [AppCapture](https://github.com/gw31415/appcapture) separately.
+AudioRouter builds and tests require only this repository.
 
 For latency work use the scripts under `scripts/` on a dedicated test host.
 Measure callbacks, xruns and loopback latency separately. Record the build,

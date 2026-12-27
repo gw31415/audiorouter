@@ -7,7 +7,7 @@ the same local service. Closing the dashboard leaves audio running.
   Compatible macOS devices can use Inline or Direct monitoring.
 - Switch Luau or TOML presets and save adjustments as scenes.
 - Manage devices from one dashboard. On macOS, use built-in virtual mixes,
-  AppCapture inputs and the separately installed Koe voice processor.
+  or install AppCapture for app inputs and Koe for voice processing.
 
 ## Install on macOS
 
@@ -16,6 +16,14 @@ On Apple Silicon with macOS 15 or later, run
 ```sh
 brew install --cask gw31415/tap/audiorouter
 open /Applications/AudioRouter.app
+```
+
+Optional providers have independent releases and drivers. Install only the
+ones you need.
+
+```sh
+brew install --cask gw31415/tap/appcapture
+brew install --cask gw31415/tap/koe
 ```
 
 **Upgrading from 0.5?** Back up your configuration first. Version 0.6.0

@@ -1137,10 +1137,9 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn signed_catalog_routes_only_approved_services_without_user_preferences() {
-        let mut ac: Value = serde_json::from_str(include_str!(
-            "../../apps/appcapture/AudioRouterDeviceProvider.json"
-        ))
-        .unwrap();
+        let mut ac: Value =
+            serde_json::from_str(include_str!("../../tests/fixtures/selection-provider.json"))
+                .unwrap();
         initialize(&mut ac);
         let mut wrong = ac.clone();
         wrong["driver"] = json!("example.sound.driver");
@@ -1530,10 +1529,9 @@ mod tests {
 
     #[test]
     fn service_capabilities_and_owner_are_checked_per_operation() {
-        let mut p: Value = serde_json::from_str(include_str!(
-            "../../apps/appcapture/AudioRouterDeviceProvider.json"
-        ))
-        .unwrap();
+        let mut p: Value =
+            serde_json::from_str(include_str!("../../tests/fixtures/selection-provider.json"))
+                .unwrap();
         check(&p).unwrap();
         let uid = format!("{}1", p["kinds"][0]["uidPrefix"].as_str().unwrap());
         p["devices"] = json!([{"uid":uid,"kind":"input","revision":4,"id":"i"}]);

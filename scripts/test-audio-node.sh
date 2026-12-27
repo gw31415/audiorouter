@@ -8,10 +8,6 @@ static_assert(sizeof(ANConfig) == 64 && alignof(ANConfig) == 8);
 static_assert(sizeof(ANBlock) == 56 && offsetof(ANBlock, samples) == 32);
 static_assert(sizeof(ANApi) == 72 && offsetof(ANApi, acknowledge) == 64);
 CPP
-# The AppCapture submodule keeps byte-identical copies of the shared headers.
-for header in AudioNode.h DeviceOptions.h DeviceService.h; do
-    cmp "protocol/include/$header" "apps/appcapture/include/$header"
-done
 cargo test --locked --bin audiorouter -- audio_node:: inline_monitor:: inline_loader:: direct_monitor:: daemon::builtin:: \
     daemon::control:: daemon::providers:: app_capture::
 cargo test --locked -p audiorouter-dashboard --bin audiorouter-dashboard
@@ -23,6 +19,4 @@ for fixture in host_layout settings_layout preset_layout route_actions; do
     "$tmp/$fixture"
 done
 CODE_SIGN_IDENTITY=- driver/test.sh
-CODE_SIGN_IDENTITY=- apps/appcapture/driver/test.sh
-AC_TEST_HAL=1 apps/appcapture/test.sh
 apps/virtual-device/test.sh
