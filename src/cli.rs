@@ -63,16 +63,21 @@ fn parse(tokens: Vec<String>) -> Result<Value> {
             "--detail" | "--dry-run" | "--now" | "--source" | "--resolved" | "--force"
             | "--overwrite" | "--all" => args[w[2..].replace('-', "_")] = json!(true),
             "--inventory" => args["inventory"] = serde_json::from_str(&input(&next()?)?)?,
+            "--name" | "--uid" => args[&w[2..]] = json!(next()?),
+            "--bundle-ids" | "--gain-db" | "--mute" => {
+                args[w[2..].replace('-', "_")] = serde_json::from_str(&next()?)?
+            }
             "--format"
             | "--device"
             | "--from"
             | "--to"
+            | "--sample-rate"
             | "--channels"
-            | "--name"
             | "--mode"
             | "--since"
             | "--selection-generation"
             | "--inventory-generation"
+            | "--limiter"
             | "--low-latency"
             | "--path"
             | "--value"
@@ -127,7 +132,7 @@ fn parse(tokens: Vec<String>) -> Result<Value> {
 pub fn run(tokens: Vec<String>) -> Result<Value> {
     if tokens.iter().any(|s| s == "--help" || s == "-h") {
         println!(
-            "AudioRouter {}\n\naudiorouter [COMMAND [ACTION] [ID]] [--set KEY=VALUE] [--json]\naudiorouter rpc METHOD --input - [--if-revision N] [--request-id ID]\naudiorouter events [--since CURSOR] --ndjson\n\nSetup\n  audiorouter service enable --now\n  audiorouter config init\n  audiorouter device list --json\n  audiorouter config plan --json\n  audiorouter config reload\n  audiorouter preset form record --json\n  audiorouter preset apply record --set input_device=ENDPOINT_ID --set output_device=@auto\n  audiorouter route list\n  audiorouter scene save quiet\n\nOptions\n  --input FILE|-     read a JSON argument object\n  --stdin            read source from stdin\n  --set KEY=VALUE    typed assignment, repeatable\n  --dry-run          preview a supported operation without applying\n  --hash TOKEN       source.read hash for replacing or deleting a file\n  --if-revision N    reject stale edits\n  --request-id ID    deduplicate single requests (excludes events and watch)\n  --wait STAGE       accepted, applied, flowing [--timeout-ms N]\n  --json             one structured response, including errors\n  --ndjson           line-delimited watch output\n  --source           print raw source for view get or source read\n  --inventory FILE   simulated inventory for config test\n\nLocal: service status/start/stop/restart/enable/disable [--now], dashboard, tui\nUse schema --json for method arguments. Daemon methods:\n{}",
+            "AudioRouter {}\n\naudiorouter [COMMAND [ACTION] [ID]] [--set KEY=VALUE] [--json]\naudiorouter rpc METHOD --input - [--if-revision N] [--request-id ID]\naudiorouter events [--since CURSOR] --ndjson\n\nSetup\n  audiorouter service enable --now\n  audiorouter config init\n  audiorouter device list --json\n  audiorouter virtual list --json\n  audiorouter config plan --json\n  audiorouter config reload\n  audiorouter preset form record --json\n  audiorouter preset apply record --set input_device=ENDPOINT_ID --set output_device=@auto\n  audiorouter route list\n  audiorouter scene save quiet\n\nOptions\n  --input FILE|-     read a JSON argument object\n  --stdin            read source from stdin\n  --set KEY=VALUE    typed assignment, repeatable\n  --dry-run          preview a supported operation without applying\n  --hash TOKEN       source.read hash for replacing or deleting a file\n  --if-revision N    reject stale edits\n  --request-id ID    deduplicate single requests (excludes events and watch)\n  --wait STAGE       accepted, applied, flowing [--timeout-ms N]\n  --json             one structured response, including errors\n  --ndjson           line-delimited watch output\n  --source           print raw source for view get or source read\n  --inventory FILE   simulated inventory for config test\n\nLocal: service status/start/stop/restart/enable/disable [--now], dashboard, tui\nUse schema --json for method arguments. Daemon methods:\n{}",
             env!("APP_VERSION"),
             crate::daemon::operations().join("  ")
         );
@@ -317,6 +322,21 @@ mod tests {
         assert_eq!(
             parse(vec!["status".into(), "--request-id".into(), "once".into()]).unwrap()["request_id"],
             "once"
+        );
+    }
+    #[test]
+    fn virtual_update_keeps_id_and_display_name_as_strings() {
+        let req = parse(
+            "virtual update 123 --name true --channels 4 --low-latency false --limiter true"
+                .split_whitespace()
+                .map(String::from)
+                .collect(),
+        )
+        .unwrap();
+        assert_eq!(req["op"], "virtual.update");
+        assert_eq!(
+            req["args"],
+            json!({"id":"123","name":"true","channels":4,"low_latency":false,"limiter":true})
         );
     }
     #[test]

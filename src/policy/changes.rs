@@ -87,8 +87,7 @@ pub fn describe(p: &Policy, m: &Model, op: &str, args: &Value, out: &mut Value) 
         "roles",
         "reason",
         "inactive",
-        "preset_virtuals",
-        "app_capture",
+        "virtual_refs",
     ] {
         if p.snapshot[key] != out[key] {
             settings[key] = json!({"before":p.snapshot[key],"after":out[key]});

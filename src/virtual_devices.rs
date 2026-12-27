@@ -2,9 +2,33 @@
 //! owns a set of devices. No audio samples cross this interface.
 use crate::{error::AppError, validate::ValidatedConfig};
 use anyhow::{Context, Result as AnyResult, ensure};
+pub use audiorouter::virtual_config::{Entry, File};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+};
+
+pub fn published_ids(dir: &Path, root: &Path) -> AnyResult<BTreeMap<String, String>> {
+    let path = dir.join("virtual-registry.json");
+    if !path.try_exists()? {
+        return Ok(BTreeMap::new());
+    }
+    let data: Value = serde_json::from_slice(&std::fs::read(path)?)?;
+    if data["published"].is_null() || data["published"]["root"] != json!(root.canonicalize()?) {
+        return Ok(BTreeMap::new());
+    }
+    let config = serde_json::from_value(data["published"]["config"].clone())?;
+    let reg: Registry = serde_json::from_value(data)?;
+    reg.validate(&config)?;
+    reg.entries
+        .iter()
+        .map(|(id, e)| Ok((id.clone(), reg.device_uid(&e.name)?)))
+        .collect()
+}
+
+pub(crate) use audiorouter::virtual_config::valid_id;
 
 pub const UID_PREFIX: &str = "dev.amas.audiorouter.";
 #[derive(Clone, Serialize, Deserialize, Default)]
@@ -14,6 +38,8 @@ pub struct Registry {
 }
 #[derive(Clone, Serialize, Deserialize)]
 struct Identity {
+    #[serde(default)]
+    limiter: bool,
     name: String,
     uuid: [u8; 16],
 }
@@ -34,10 +60,7 @@ impl Registry {
         }
         let mut next = BTreeMap::new();
         for (id, name) in entries {
-            ensure!(
-                !id.is_empty() && id.len() <= 128 && !id.chars().any(char::is_control),
-                "invalid virtual id"
-            );
+            ensure!(valid_id(id), "invalid virtual id");
             let uuid = if let Some(prev) = self.entries.get(id) {
                 prev.uuid
             } else {
@@ -50,6 +73,7 @@ impl Registry {
                 next.insert(
                     id.clone(),
                     Identity {
+                        limiter: self.entries.get(id).is_some_and(|e| e.limiter),
                         name: name.clone(),
                         uuid
                     }
@@ -61,12 +85,49 @@ impl Registry {
         self.entries = next;
         Ok(())
     }
-    // Preset names remain reserved across deactivation so grants keep the
-    // same machine-local identity when a preset is selected again.
-    pub fn reserve(&mut self, names: impl Iterator<Item = String>) -> AnyResult<()> {
-        let keys: std::collections::BTreeSet<_> =
-            self.entries.keys().cloned().chain(names).collect();
-        self.reconcile(&keys.into_iter().map(|n| (n.clone(), n)).collect::<Vec<_>>())
+    pub fn reconcile_file(&mut self, entries: &[Entry]) -> AnyResult<()> {
+        self.reconcile(
+            &entries
+                .iter()
+                .map(|d| (d.id.clone(), d.device.name.clone()))
+                .collect::<Vec<_>>(),
+        )?;
+        for d in entries {
+            self.entries
+                .get_mut(&d.id)
+                .context("missing virtual ID")?
+                .limiter = d.limiter;
+        }
+        Ok(())
+    }
+    fn validate(&self, plan: &crate::config::Config) -> AnyResult<()> {
+        let mut uuids = BTreeSet::new();
+        let mut names = BTreeSet::new();
+        ensure!(
+            self.owner != [0; 8]
+                && self.entries.len() == plan.virtual_devices.len()
+                && self.entries.iter().all(|(id, e)| valid_id(id)
+                    && e.uuid != [0; 16]
+                    && uuids.insert(e.uuid)
+                    && names.insert(&e.name)
+                    && plan.virtual_devices.iter().any(|d| d.name == e.name)),
+            "virtual registry does not match its accepted publication"
+        );
+        Ok(())
+    }
+    pub fn published_entries(&self, plan: &crate::config::Config) -> AnyResult<Vec<Value>> {
+        self.validate(plan)?;
+        plan.virtual_devices
+            .iter()
+            .map(|device| {
+                let (id, _) = self
+                    .entries
+                    .iter()
+                    .find(|(_, entry)| entry.name == device.name)
+                    .context("unregistered virtual device")?;
+                Ok(self.describe(id, device))
+            })
+            .collect()
     }
     pub fn device_uid(&self, name: &str) -> AnyResult<String> {
         Ok(uid(&self.uuid(name)?))
@@ -88,7 +149,9 @@ impl Registry {
     }
     pub fn describe(&self, id: &str, d: &crate::config::VirtualDeviceConfig) -> Value {
         let mut v = json!(d);
+        v["low_latency"] = json!(d.low_latency);
         v["id"] = json!(id);
+        v["limiter"] = json!(self.entries.get(id).is_some_and(|e| e.limiter));
         v["uid"] = json!(self.entries.get(id).map(|e| uid(&e.uuid)));
         v
     }
@@ -279,6 +342,35 @@ mod mac {
                 .ok()
                 .and_then(|s| s.to_str().ok())
                 .ok_or_else(|| AppError::runtime("invalid virtual device name from driver"))?;
+            let same_format = new[8..].as_chunks::<RECORD>().0.iter().any(|candidate| {
+                candidate[144..] == record[144..]
+                    && candidate[8..12] == record[8..12]
+                    && candidate[12..15] == record[12..15]
+                    && candidate[16..144] == record[16..144]
+            });
+            if !same_format && let Some(object) = device_id(&uid(record[144..].try_into().unwrap()))
+            {
+                let mut running = 0u32;
+                let mut size = 4u32;
+                // SAFETY: DeviceIsRunning is a single UInt32 on the device global scope.
+                let status = unsafe {
+                    AudioObjectGetPropertyData(
+                        object,
+                        NonNull::from(&address(
+                            objc2_core_audio::kAudioDevicePropertyDeviceIsRunning,
+                        )),
+                        0,
+                        std::ptr::null(),
+                        NonNull::from(&mut size),
+                        NonNull::from(&mut running).cast(),
+                    )
+                };
+                if status != 0 || size != 4 || running != 0 {
+                    return Err(AppError::config(format!(
+                        "conflict: 仮想デバイス「{name}」の使用を停止してから変更してください。"
+                    )));
+                }
+            }
             if !devices.iter().any(|d| d.name == name)
                 && plan
                     .devices
@@ -316,6 +408,8 @@ mod mac {
     }
 
     pub fn begin(path: &Registry, plan: &ValidatedConfig) -> Result<Change, AppError> {
+        path.validate(&plan.config)
+            .map_err(|e| AppError::config(e.to_string()))?;
         let Some(Update { id, old, new }) = prepare(path, plan)? else {
             return Ok(Change::default());
         };
@@ -407,6 +501,39 @@ low_latency = true
 #[cfg(test)]
 mod registry_tests {
     use super::*;
+    #[test]
+    fn rejects_ambiguous_ids() {
+        for id in [" ", "id:abc", "system:input", "system:output"] {
+            assert!(
+                Registry::default()
+                    .reconcile(&[(id.into(), "Valid".into())])
+                    .is_err()
+            );
+        }
+    }
+    #[test]
+    fn published_identity_is_root_bound_and_independent_of_display_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let mut reg = Registry::default();
+        reg.reconcile(&[("mix".into(), "First".into())]).unwrap();
+        let expected = reg.device_uid("First").unwrap();
+        reg.reconcile(&[("mix".into(), "New".into())]).unwrap();
+        let plan: crate::config::Config =
+            toml::from_str("[[virtual_devices]]\nname='New'\nchannels=2").unwrap();
+        let rows = reg.published_entries(&plan).unwrap();
+        assert_eq!(rows[0]["id"], "mix");
+        assert_eq!(rows[0]["uid"], expected);
+        assert_eq!(rows[0]["low_latency"], true);
+        let mut saved = json!(reg);
+        saved["published"] = json!({"root":dir.path().canonicalize().unwrap(),"config":plan});
+        std::fs::write(dir.path().join("virtual-registry.json"), saved.to_string()).unwrap();
+        assert_eq!(
+            published_ids(dir.path(), dir.path()).unwrap()["mix"],
+            expected
+        );
+        assert!(published_ids(dir.path(), other.path()).unwrap().is_empty());
+    }
     #[test]
     fn rename_and_recreate() {
         let mut r = Registry::default();

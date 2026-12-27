@@ -89,7 +89,7 @@ pub(super) fn paint(
     let at = |p: Point<f32>| origin + point(px(p.x), px(p.y));
     static EPOCH: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
     let phase = (EPOCH.get_or_init(Instant::now).elapsed().as_millis() % 1750) as f32 * 0.016;
-    let animate = motion && window.is_window_active();
+    // The meter worker suspends ticks while the dashboard is occluded.
     for (&(curve, color), ink) in curves.iter().zip(inks) {
         if ink.selected {
             stroke(
@@ -104,7 +104,7 @@ pub(super) fn paint(
             stroke(window, curve, &at, ink.width + 2., rgb(0x0c1118));
         }
         stroke(window, curve, &at, ink.width, rgb(color));
-        if animate && ink.running {
+        if motion && ink.running {
             pulse(window, curve, &at, phase, ink.width);
         }
     }

@@ -4,6 +4,9 @@ use super::*;
 pub(crate) fn buffer_input() -> Value {
     json!({"numeric":{"min":1,"max":8192,"step":1,"integer":true}})
 }
+pub(crate) fn rate_input() -> Value {
+    json!({"numeric":{"min":1,"max":u32::MAX,"step":1,"integer":true}})
+}
 fn name(item: &Value) -> &str {
     item["label"].as_str().unwrap_or(strval(&item["id"]))
 }
@@ -16,7 +19,7 @@ fn preset_name<'a>(s: &'a Value, id: &'a Value) -> &'a str {
 }
 // A saved version represents its base in both pickers, unless the base
 // itself is selected, scheduled, or currently running via automatic selection.
-fn choices(s: &Value) -> Vec<(&'static str, &Value)> {
+pub(super) fn choices(s: &Value) -> Vec<(&'static str, &Value)> {
     let scenes = list(&s["scenes"]);
     let bases: std::collections::HashSet<_> =
         scenes.iter().filter_map(|v| v["preset"].as_str()).collect();
@@ -34,7 +37,12 @@ fn choices(s: &Value) -> Vec<(&'static str, &Value)> {
         )
         .collect()
 }
-fn display_name(s: &Value, key: &str, item: &Value, visible: &[(&str, &Value)]) -> String {
+pub(super) fn display_name(
+    s: &Value,
+    key: &str,
+    item: &Value,
+    visible: &[(&str, &Value)],
+) -> String {
     let title = name(item);
     let conflict = visible.iter().filter(|(_, d)| name(d) == title).count() > 1
         || matches!(title, "自動" | "オフ" | "現在の配線");
@@ -47,7 +55,7 @@ fn display_name(s: &Value, key: &str, item: &Value, visible: &[(&str, &Value)]) 
         format!("{title} · {}", strval(&item["id"]))
     }
 }
-fn target(selection: &Value) -> (&'static str, &Value) {
+pub(super) fn target(selection: &Value) -> (&'static str, &Value) {
     if selection["scene"].is_string() {
         ("scene", &selection["scene"])
     } else if selection["preset"].is_string() {
@@ -72,11 +80,12 @@ fn startup(s: &Value) -> String {
 fn save_as_scene(s: &Value) -> bool {
     s["preset"].is_string() && (s["override"] != true || !list(&s["processors"]).is_empty())
 }
-fn allowed(item: &Value) -> bool {
+pub(super) fn allowed(item: &Value) -> bool {
     item["enabled"] != false && item["available"] != false
 }
-fn protected(s: &Value, key: &str, id: &Value) -> bool {
+pub(super) fn protected(s: &Value, key: &str, id: &Value) -> bool {
     s[key] == *id
+        || s["selection"][key] == *id
         || s["startup"][key] == *id
         || (key == "preset"
             && list(&s["scenes"])
@@ -89,7 +98,7 @@ impl Dashboard {
         let visible = choices(s);
         match self.popup {
             "pick" | "manage" | "startup" => {
-                let expanded = self.popup == "startup";
+                let expanded = !cfg!(target_os = "macos") && self.popup == "startup";
                 let (mode, current) = target(&s[if expanded { "startup" } else { "selection" }]);
                 let manual = !expanded && s["override"] == true;
                 let off = !expanded && self.data()["paused"] == true;
@@ -118,10 +127,10 @@ impl Dashboard {
                     } else {
                         call("engine.pause", json!({}))
                     };
-                    group = group.child(self.choice("オフ", off, pause, cx));
+                    group = group.child(self.choice("ルーティングをオフ", off, pause, cx));
                     if off && (manual || self.data()["has_draft"] == true) {
                         group = group.child(self.choice(
-                            "現在の配線",
+                            "現在の配線を再開",
                             false,
                             call("engine.resume", json!({})),
                             cx,
@@ -248,7 +257,10 @@ impl Dashboard {
                         cx,
                     ));
                 }
-                body = body.child(edits).child(disclosure);
+                body = body.child(edits);
+                if !cfg!(target_os = "macos") {
+                    body = body.child(disclosure);
+                }
             }
             _ => {
                 let scene = self.popup == "scene";
@@ -324,7 +336,6 @@ impl Dashboard {
                 }
             };
             if page == key {
-                body = body.child(label("変更時に音が一時的に途切れる場合があります。"));
                 let mut group = col().gap_0().bg(rgb(BG)).rounded_md();
                 for n in choices {
                     let checked = e[key] == *n || (e[key].is_null() && *n == 15);
@@ -335,7 +346,24 @@ impl Dashboard {
                     };
                     group = group.child(self.choice(display(*n), checked, action, cx));
                 }
-                if key == "buffer_size" {
+                if key == "sample_rate" {
+                    let n = e[key].as_u64().unwrap_or(48000);
+                    group = group.child(self.entry(
+                        "その他…",
+                        if choices.contains(&n) {
+                            String::new()
+                        } else {
+                            display(n)
+                        },
+                        ask(
+                            "engine.set",
+                            rate_input(),
+                            "set.sample_rate",
+                            &n.to_string(),
+                        ),
+                        cx,
+                    ));
+                } else if key == "buffer_size" {
                     let buffer = e[key].as_u64().unwrap_or(15);
                     let current = if choices.contains(&buffer) {
                         String::new()
@@ -362,6 +390,14 @@ impl Dashboard {
                     .unwrap_or_else(|| "自動".into());
                 body = body.child(self.entry(name, now, ActionSpec::Panel(key), cx));
             }
+        }
+        if page == "settings" {
+            body = body.child(self.entry(
+                "設定フォルダを開く",
+                "",
+                call("config.openFolder", json!({})),
+                cx,
+            ));
         }
         body
     }
@@ -423,5 +459,13 @@ mod tests {
         assert_eq!(choices(&s).len(), 4);
         s["scenes"] = json!([]);
         assert_eq!(labels(&s), ["通話", "other"]);
+    }
+
+    #[::core::prelude::v1::test]
+    fn custom_rate_must_be_positive_integral_hz() {
+        assert_eq!(number_input(&rate_input(), "32000").unwrap(), 32000);
+        for invalid in ["0", "-1", "96000.5", "NaN", "4294967296"] {
+            assert!(number_input(&rate_input(), invalid).is_err());
+        }
     }
 }

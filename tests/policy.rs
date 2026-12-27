@@ -51,9 +51,34 @@ fn voice() {
     )
     .unwrap();
     assert_eq!(p.processors()[0]["pitch"], 1.2);
-    p.call("processor.save", &json!({"id":"voice_fx"})).unwrap();
+    assert!(!policy::OPS.contains(&"processor.save"));
+    assert!(p.call("processor.save", &json!({"id":"voice_fx"})).is_err());
+    p.call("processor.reset", &json!({"id":"voice_fx"}))
+        .unwrap();
+    assert_eq!(p.processors()[0]["pitch"].as_f64(), Some(0.0));
+    assert!(p.config().unwrap().routes[1].mute);
+    p.call(
+        "processor.set",
+        &json!({"id":"voice_fx","set":{"pitch":1.2,"formant":1.5}}),
+    )
+    .unwrap();
+    p.call("scene.save", &json!({"id":"desk","overwrite":true}))
+        .unwrap();
+    p.call(
+        "processor.set",
+        &json!({"id":"voice_fx","set":{"formant":1.6}}),
+    )
+    .unwrap();
+    assert_eq!(p.processors()[0]["formant"], 1.6);
+    let saved = p.call("scene.show", &json!({"id":"desk"})).unwrap();
+    assert_eq!(saved["params"]["formant"], 1.5);
+    assert_eq!(saved["params"]["return_mute"], true);
+    p.call("processor.reset", &json!({"id":"voice_fx"}))
+        .unwrap();
+    assert_eq!(p.processors()[0]["formant"], 1.5);
     p.call("live.reset", &json!({})).unwrap();
     assert_eq!(p.processors()[0]["pitch"], 1.2);
+    assert!(p.config().unwrap().routes[1].mute);
     assert_eq!(p.config().unwrap().routes.len(), 2);
 }
 #[test]
@@ -522,9 +547,10 @@ fn arbitrary_device_and_locked_fields() {
 }
 
 #[test]
-fn preset_virtuals_follow_live_and_saved_parameters() {
+fn shared_virtual_references_follow_live_and_saved_parameters() {
     let (dir, mut p) = init();
-    let static_file = "[[virtual_devices]]\nid='test'\nname='テスト'\nchannels=2\n";
+    let static_file = "[[virtual_devices]]\nid='mix'\nname='カラオケ'\nchannels=2\n";
+    p.accept_virtuals(static_file).unwrap();
     put(&mut p, "virtual.toml", static_file);
     put(
         &mut p,
@@ -533,8 +559,9 @@ fn preset_virtuals_follow_live_and_saved_parameters() {
         return {params={karaoke={type="boolean",default=false}},build=function(ctx,p)
             local g=ctx:graph()
             if p.karaoke then
-                local pc=g:virtual("PC音声",2)
-                local mix=g:virtual("カラオケ",2)
+                local pc=g:virtual("PC音声")
+                local mix=g:virtual("mix")
+                assert(mix==g:virtual("mix"))
                 g:route("music",pc,mix,{channels={{1,1},{2,2}}})
             end
             return g
@@ -546,23 +573,22 @@ fn preset_virtuals_follow_live_and_saved_parameters() {
     let preview = p.call("config.plan", &on).unwrap();
     assert_eq!(p.snapshot(), &off);
     assert_eq!(
-        preview["preset_virtuals"],
-        json!([{"name":"PC音声","channels":2},{"name":"カラオケ","channels":2}])
+        preview["virtual_refs"],
+        json!([{"id":"PC音声","missing":true},{"id":"mix","name":"カラオケ","channels":2,"limiter":false}])
     );
     p.call("param.set", &on).unwrap();
-    assert_eq!(p.config().unwrap().virtual_devices.len(), 3);
+    assert_eq!(p.config().unwrap().virtual_devices.len(), 2);
     assert_eq!(p.snapshot()["graph"], preview["graph"]);
     p.call("scene.save", &json!({"id":"sing"})).unwrap();
     p.call("startup.set", &json!({"mode":"scene","id":"sing"}))
         .unwrap();
     p.call("param.set", &json!({"set":{"karaoke":false}}))
         .unwrap();
-    assert_eq!(p.snapshot()["preset_virtuals"], json!([]));
-    assert_eq!(p.config().unwrap().virtual_devices.len(), 1);
-    assert_eq!(p.config().unwrap().virtual_devices[0].name, "テスト");
+    assert_eq!(p.snapshot()["virtual_refs"], json!([]));
+    assert!(p.config().unwrap().virtual_devices.is_empty());
     let mut p = Policy::new(dir.path().join("config"), dir.path().join("state"));
     p.inventory(&json!({"all":[]})).unwrap();
-    assert_eq!(p.snapshot()["preset_virtuals"], preview["preset_virtuals"]);
+    assert_eq!(p.snapshot()["virtual_refs"], preview["virtual_refs"]);
     assert_eq!(
         std::fs::read_to_string(dir.path().join("config/virtual.toml")).unwrap(),
         static_file
@@ -579,9 +605,9 @@ fn invalid_preset_virtuals_leave_policy_unchanged() {
     );
     let before = p.snapshot().clone();
     for body in [
-        "g:virtual('static',2)",
-        "g:virtual('bad',17)",
-        "g:virtual('bad',1.5)",
+        "g:virtual('id:static')",
+        "g:virtual('bad',2)",
+        "g:virtual('')",
     ] {
         put(
             &mut p,
@@ -632,122 +658,328 @@ fn system_devices_follow_defaults_without_substitution() {
 }
 
 #[test]
-fn selected_applications_survive_exit_without_substitution() {
+fn multiselect_preserves_unavailable_options_without_substitution() {
     let (_dir, mut p) = init();
     put(
         &mut p,
         "presets/voice.luau",
         r#"
         return {params=function(ctx)
-            return {apps={type="multiselect",default={},options=ctx.applications}}
-        end,build=function(ctx,p)
-            local g=ctx:graph()
-            if #p.apps>0 then
-                local source=g:application(g:bind("apps"))
-                g:route("music",source,g:virtual("Mix",2),{channels={{1,1},{2,2}}})
+            local options={}
+            for _,d in ipairs(ctx.devices) do
+                if d.id=="mic" or d.id=="out" then
+                    table.insert(options,{id=d.id,label=d.name})
+                end
             end
+            return {ports={type="multiselect",default={},options=options}}
+        end,build=function(ctx) return ctx:graph() end}"#,
+    );
+    p.call("config.reload", &json!({})).unwrap();
+    assert_eq!(p.snapshot()["params"]["ports"], json!([]));
+    for ports in [
+        json!(["mic", "mic"]),
+        json!(["unknown"]),
+        json!("mic"),
+        json!({}),
+    ] {
+        assert!(
+            p.call("param.set", &json!({"set":{"ports":ports}}))
+                .is_err()
+        );
+    }
+    let selected = json!(["out", "mic"]);
+    p.call("param.set", &json!({"set":{"ports":selected}}))
+        .unwrap();
+    p.call("scene.save", &json!({"id":"both"})).unwrap();
+    p.call("scene.apply", &json!({"id":"both"})).unwrap();
+    p.inventory(&json!({"all":[]})).unwrap();
+    assert_eq!(p.snapshot()["params"]["ports"], selected);
+    assert_eq!(p.snapshot()["form"][0]["options"][0]["unavailable"], true);
+    p.call("param.set", &json!({"set":{"ports":["mic"]}}))
+        .unwrap();
+    p.call("param.set", &json!({"set":{"ports":[]}})).unwrap();
+    assert_eq!(p.snapshot()["params"]["ports"], json!([]));
+}
+
+#[test]
+fn stereo_input_is_routed_by_device_id_independently_of_voice() {
+    let (_dir, mut p) = init();
+    let uid = "dev.amas.appcapture.0123456789abcdef0123456789abcdef";
+    let id = format!("coreaudio:{uid}");
+    let mut inv = json!({"all":[{"id":"mic","name":"Mic","maxInputChannels":1},{"id":"fx","name":"Koe","uid":"Koe_UID"},{"id":id,"uid":uid,"name":"アプリ音声","maxInputChannels":2,"maxOutputChannels":0}]});
+    p.inventory(&inv).unwrap();
+    assert!(
+        !p.snapshot()["form"][0]["options"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v["id"] == id)
+    );
+    p.call("role.bind", &json!({"id":"music","value":id}))
+        .unwrap();
+    p.accept_virtuals("[[virtual_devices]]\nid='mix'\nname='AU WET'\nchannels=2\nlimiter=true\n")
+        .unwrap();
+    put(
+        &mut p,
+        "presets/voice.luau",
+        r#"
+        return {params={level={type="number",default=-6},silent={type="boolean",default=false}},
+        build=function(ctx)
+            local g=ctx:graph()
+            local fx=g:processor("fx",{device="Koe",uid="Koe_UID"})
+            local mix=g:virtual("mix")
+            g:route("send","mic",fx.playback,{channels={{1,1}}})
+            g:route("voice",fx.capture,mix,{channels={{1,1},{1,2}}})
+            g:route("music",ctx:input("music"),mix,{channels={{1,1},{2,2}},gain_db=g:bind("level"),mute=g:bind("silent")})
             return g
         end}"#,
     );
     p.call("config.reload", &json!({})).unwrap();
-    assert_eq!(p.snapshot()["params"]["apps"], json!([]));
-    assert_eq!(p.snapshot()["form"][0]["options"], json!([]));
-    assert_eq!(p.snapshot()["form"][0]["value"], json!([]));
-    let inventory = json!({"all":[],"applications":[{"id":"org.a","label":"A"},{"id":"org.b","label":"B"},{"id":"bad:name","label":"C"}]});
-    p.inventory(&inventory).unwrap();
-    for apps in [
-        json!(["org.a", "org.a"]),
-        json!(["unknown"]),
-        json!(["bad:name"]),
-        json!("org.a"),
-        json!({}),
-    ] {
-        assert!(p.call("param.set", &json!({"set":{"apps":apps}})).is_err());
-    }
-    let set = json!({"set":{"apps":["org.b","org.a"]}});
-    p.call("param.set", &set).unwrap();
-    let capture = json!({"alias":"app:selected","bundle_ids":["org.b","org.a"],"binding":"apps"});
-    assert_eq!(p.snapshot()["app_capture"], capture);
-    p.inventory(&json!({"all":[],"applications":[]})).unwrap();
-    assert_eq!(p.snapshot()["app_capture"], capture);
-    assert_eq!(p.snapshot()["form"][0]["options"][0]["unavailable"], true);
-    p.call("param.set", &json!({"set":{"apps":["org.b"]}}))
+    p.call("param.set", &json!({"set":{"level":-12,"silent":true}}))
         .unwrap();
-    p.inventory(&inventory).unwrap();
-    assert_eq!(p.snapshot()["form"][0]["options"][1]["label"], "B");
-    p.call("param.set", &json!({"set":{"apps":[]}})).unwrap();
-    assert!(p.snapshot()["app_capture"].is_null());
-    assert_eq!(p.snapshot()["routes"], json!([]));
+    let cfg = p.config().unwrap();
+    assert_eq!(cfg.routes.len(), 3);
+    assert!(cfg.routes[2].mute);
+    assert_eq!(cfg.routes[2].gain_db, -12.0);
+    assert!(!cfg.routes[1].mute);
+    assert_eq!(p.snapshot()["virtual_refs"][0]["limiter"], true);
+    inv["all"][2]["id"] = json!("replacement");
+    inv["all"][2]["uid"] = json!("another");
+    p.inventory(&inv).unwrap();
+    assert!(
+        p.config()
+            .unwrap()
+            .devices
+            .iter()
+            .any(|d| d.name == "input:music" && d.device == format!("id:{id}"))
+    );
 }
 
 #[test]
-fn rejects_undeclared_application_sources() {
+fn virtual_publication_survives_config_rollback_and_ignores_pending_edits() {
+    let (dir, mut p) = init();
+    let entry = "[[virtual_devices]]\nid='mix'\nname='AU WET'\nchannels=2\n";
+    put(&mut p, "virtual.toml", entry);
+    put(
+        &mut p,
+        "presets/voice.luau",
+        r#"
+        return {build=function(ctx)
+            local g=ctx:graph()
+            g:route("mix","mic",g:virtual("mix"),{channels={{1,1}}})
+            if ctx:virtualName("mix") then
+                local entry=ctx.virtualDevices[1]
+                assert(#ctx.virtualDevices==1 and entry.id=="mix" and entry.name==ctx:virtualName("mix"))
+                assert(entry.channels==2 and entry.uid==nil)
+            else
+                assert(#ctx.virtualDevices==0)
+            end
+            g:inactive("label",ctx:virtualName("mix") or "missing")
+            return g
+        end}"#,
+    );
+    p.call("config.reload", &json!({})).unwrap();
+    assert_eq!(p.snapshot()["inactive"][0]["reason"], "missing");
+    p.accept_virtuals(entry).unwrap();
+    assert_eq!(p.snapshot()["inactive"][0]["reason"], "AU WET");
+    let graph = p.snapshot()["graph"].clone();
+    p.call("config.reload", &json!({})).unwrap();
+    p.accept_virtuals(&entry.replace("AU WET", "New")).unwrap();
+    assert_eq!(p.snapshot()["graph"], graph);
+    p.call("config.rollback", &json!({})).unwrap();
+    assert_eq!(p.snapshot()["inactive"][0]["reason"], "New");
+    p.accept_virtuals("").unwrap();
+    p.call("config.reload", &json!({})).unwrap();
+    assert_eq!(p.snapshot()["virtual_refs"][0]["missing"], true);
+    p.call("config.rollback", &json!({})).unwrap();
+    assert_eq!(p.snapshot()["virtual_refs"][0]["missing"], true);
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("config/virtual.toml")).unwrap(),
+        entry
+    );
+}
+
+#[test]
+fn virtual_rename_preserves_managed_scene_wiring() {
     let (_dir, mut p) = init();
-    for body in [
-        "g:route('bad','app:selected','speakers',{channels={{1,1}}})",
-        "g:virtual('app:selected',2)",
-        "g:application('org.a')",
-        "g:application(g:bind('pitch'))",
+    let entry = "[[virtual_devices]]\nid='mix'\nname='Original'\nchannels=2\n";
+    p.accept_virtuals(entry).unwrap();
+    put(
+        &mut p,
+        "presets/voice.luau",
+        r#"
+        return {build=function(ctx)
+            local g=ctx:graph()
+            local fx=g:processor("fx",{device="Koe",uid="Koe_UID"})
+            g:route("send","mic",fx.playback,{channels={{1,1}}})
+            g:route("mix",fx.capture,g:virtual("mix"),{channels={{1,1}}})
+            return g
+        end}"#,
+    );
+    p.call("config.reload", &json!({})).unwrap();
+    let mut graph = p.snapshot()["graph"].clone();
+    graph["routes"][1]["gain_db"] = json!(-7.0);
+    let mut edit = graph.clone();
+    edit["devices"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|d| d["name"] == "mix")
+        .unwrap()["limiter"] = json!(true);
+    p.call("scene.save", &json!({"id":"custom","overlay":edit}))
+        .unwrap();
+    p.call("scene.apply", &json!({"id":"custom"})).unwrap();
+    let scene = p.call("scene.show", &json!({"id":"custom"})).unwrap();
+    assert!(scene["overlay"]["limiters"].get("mix").is_none());
+    assert_eq!(p.snapshot()["graph"], graph);
+    let generation = p.snapshot()["selection_generation"].clone();
+    p.accept_virtuals(&format!("{entry}limiter=true\n"))
+        .unwrap();
+    assert_eq!(p.snapshot()["selection_generation"], generation);
+    assert_eq!(p.snapshot()["virtual_refs"][0]["limiter"], true);
+    assert_eq!(p.snapshot()["graph"], graph);
+    p.accept_virtuals(&entry.replace("Original", "Renamed"))
+        .unwrap();
+    assert_eq!(p.snapshot()["graph"], graph);
+    assert_eq!(p.snapshot()["virtual_refs"][0]["name"], "Renamed");
+}
+
+#[test]
+fn clearing_a_scene_value_preserves_other_saved_and_live_values() {
+    let (_dir, mut p) = init();
+    p.call("param.set", &json!({"set":{"pitch":2,"formant":3}}))
+        .unwrap();
+    p.call("scene.save", &json!({"id":"custom"})).unwrap();
+    p.call("scene.apply", &json!({"id":"custom"})).unwrap();
+    p.call("param.set", &json!({"set":{"pitch":4,"formant":5}}))
+        .unwrap();
+    let generation = p.snapshot()["selection_generation"].clone();
+    for args in [
+        json!({"id":"pitch","scene":"desk","selection_generation":generation}),
+        json!({"id":"pitch","scene":"custom","selection_generation":0}),
+        json!({"id":"pitch","scene":"custom"}),
     ] {
+        assert!(p.call("scene.param_clear", &args).is_err());
+    }
+    p.call(
+        "scene.param_clear",
+        &json!({"id":"pitch","scene":"custom","selection_generation":generation}),
+    )
+    .unwrap();
+    let scene = p.call("scene.show", &json!({"id":"custom"})).unwrap();
+    assert!(scene["params"].get("pitch").is_none());
+    assert_eq!(scene["params"]["formant"].as_f64(), Some(3.0));
+    assert_eq!(p.snapshot()["params"]["pitch"].as_f64(), Some(0.0));
+    assert_eq!(p.snapshot()["params"]["formant"].as_f64(), Some(5.0));
+    let pitch = p.snapshot()["form"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["id"] == "pitch")
+        .unwrap();
+    assert_eq!(pitch["source"], "default");
+    assert_eq!(pitch["saved"], false);
+}
+
+#[test]
+fn role_override_persists_until_unbound_without_rewriting_devices() {
+    let (dir, mut p) = init();
+    let source = "[roles]\nstream='disconnected-id'\n";
+    put(&mut p, "devices.toml", source);
+    p.call("config.reload", &json!({})).unwrap();
+    p.call("role.bind", &json!({"id":"stream","value":"out"}))
+        .unwrap();
+    let mut p = Policy::new(dir.path().join("config"), dir.path().join("state"));
+    p.inventory(&json!({"all":[]})).unwrap();
+    assert_eq!(
+        p.snapshot()["configured_roles"]["stream"],
+        "disconnected-id"
+    );
+    assert_eq!(p.snapshot()["role_overrides"]["stream"], "out");
+    assert_eq!(p.snapshot()["roles"]["stream"], "out");
+    p.call("role.unbind", &json!({"id":"stream"})).unwrap();
+    assert_eq!(p.snapshot()["roles"]["stream"], "disconnected-id");
+    assert!(p.snapshot()["role_overrides"].get("stream").is_none());
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("config/devices.toml")).unwrap(),
+        source
+    );
+}
+
+#[test]
+fn voice_owns_processor_intent_without_a_microphone() {
+    let (_tmp, mut p) = init();
+    p.inventory(&json!({"all":[]})).unwrap();
+    let list = p.call("processor.list", &json!({})).unwrap();
+    assert_eq!(list[0]["uid"], "Koe_UID");
+    assert!(p.config().unwrap().routes.is_empty());
+}
+
+#[test]
+fn duplicate_processor_ids_reject_reload_regardless_of_uid() {
+    for uid in ["Other_UID", "Koe_UID"] {
+        let (_dir, mut p) = init();
+        let before = p.processors();
         put(
             &mut p,
             "presets/voice.luau",
-            &format!(
-                "return {{params={{pitch={{type='string',default='org.a'}}}},build=function(ctx) local g=ctx:graph() {body} return g end}}"
-            ),
+            &r#"return {params={},build=function(ctx)
+            local g=ctx:graph()
+            g:processor("same",{device="Other",uid="FIRST"})
+            g:processor("same",{device="Koe",uid="Koe_UID"})
+            return g
+        end}"#
+                .replace("FIRST", uid),
         );
-        assert!(p.call("config.reload", &json!({})).is_err(), "{body}");
+        let error = p.call("config.reload", &json!({})).unwrap_err();
+        assert!(
+            error.to_string().contains("duplicate processor id: same"),
+            "{error}"
+        );
+        assert_eq!(p.processors(), before);
     }
 }
 
 #[test]
-fn application_audio_requires_explicit_selection_and_one_owned_input() {
+fn scene_edits_independent_mix_without_processor_send() {
     let (_dir, mut p) = init();
-    let source = |defaults: &str, routes: &str| {
-        format!(
-            r#"
-        return {{params={{apps={{type="multiselect",default={defaults},options={{"org.a"}}}}}},build=function(ctx,p)
-            local g=ctx:graph()
-            if #p.apps>0 then
-                local app=g:application(g:bind("apps"))
-                local mix=g:virtual("Mix",2)
-                local stereo={{channels={{{{1,1}},{{2,2}}}}}}
-                {routes}
-            end
-            return g
-        end}}"#
-        )
-    };
     put(
         &mut p,
         "presets/voice.luau",
-        &source("{'org.a'}", "g:route('music',app,mix,stereo)"),
-    );
-    assert!(p.call("config.reload", &json!({})).is_err());
-    for routes in [
-        "",
-        "g:route('music',app,mix,stereo) g:route('also',app,mix,stereo)",
-        "g:route('music',app,'speakers',stereo)",
-    ] {
-        put(&mut p, "presets/voice.luau", &source("{}", routes));
-        p.call("config.reload", &json!({})).unwrap();
-        assert!(
-            p.call("param.set", &json!({"set":{"apps":["org.a"]}}))
-                .is_err(),
-            "{routes}"
-        );
-    }
-    put(
-        &mut p,
-        "presets/voice.luau",
-        &source("{}", "g:route('music',app,mix,stereo)"),
+        r#"return {params={},build=function(ctx)
+        local g=ctx:graph()
+        g:processor("fx",{device="Koe",uid="Koe_UID"})
+        g:route("pc_mix","id:music","id:mix",{channels={{1,1}}})
+        return g
+    end}"#,
     );
     p.call("config.reload", &json!({})).unwrap();
-    p.call("param.set", &json!({"set":{"apps":["org.a"]}}))
+    let mut graph = p.snapshot()["graph"].clone();
+    graph["routes"][0]["to_channels"] = json!([2]);
+    p.call("scene.save", &json!({"id":"independent","overlay":graph}))
         .unwrap();
-    p.call("scene.save", &json!({"id":"selected"})).unwrap();
-    p.call("live.reset", &json!({})).unwrap();
-    p.call("scene.apply", &json!({"id":"selected"})).unwrap();
-    assert_eq!(p.snapshot()["form"][0]["source"], "scene");
-    assert_eq!(p.snapshot()["app_capture"]["bundle_ids"], json!(["org.a"]));
+    p.call("scene.apply", &json!({"id":"independent"})).unwrap();
+    assert_eq!(p.snapshot()["processors"][0]["uid"], "Koe_UID");
+    assert_eq!(p.snapshot()["routes"][0]["id"], "pc_mix");
+    assert_eq!(
+        p.snapshot()["graph"]["routes"][0]["to_channels"],
+        json!([2])
+    );
+}
+
+#[test]
+fn processor_uids_are_unique_even_when_ids_differ() {
+    let (_dir, mut p) = init();
+    put(
+        &mut p,
+        "presets/voice.luau",
+        r#"return {params={},build=function(ctx)
+        local g=ctx:graph()
+        g:processor("a",{device="one",uid="unit"})
+        g:processor("b",{device="two",uid="unit"})
+        return g
+    end}"#,
+    );
+    let error = p.call("config.reload", &json!({})).unwrap_err();
+    assert!(error.contains("duplicate processor UID"), "{error}");
 }

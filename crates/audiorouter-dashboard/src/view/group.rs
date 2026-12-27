@@ -2,31 +2,15 @@
 use super::*;
 use std::collections::{BTreeMap, BTreeSet};
 
-// App capture is a route-only endpoint. Keep it out of device pickers.
-pub(crate) fn attach_capture(devices: &mut Value, data: &Value) {
-    let capture = &data["snapshot"]["app_capture"];
-    let Some(alias) = capture["alias"].as_str() else {
-        return;
-    };
+// Registry references are independent of the current HAL enumeration.
+pub(crate) fn attach_registry(devices: &mut Value, data: &Value) {
     if !devices.is_object() {
         return;
     }
-    let names = list(&capture["bundle_ids"])
-        .iter()
-        .map(|id| {
-            list(&devices["applications"])
-                .iter()
-                .find(|a| a["id"] == *id)
-                .and_then(|a| a["label"].as_str())
-                .unwrap_or_else(|| strval(id))
-        })
-        .collect::<Vec<_>>();
-    let title = if names.is_empty() {
-        "アプリ".to_owned()
-    } else {
-        names.join("、")
-    };
-    devices["capture"] = json!({"id":alias,"name":title,"maxInputChannels":2,"offline":matches!(strval(&data["app_capture"]["code"]),"app_pending"|"app_disabled"|"app_unavailable")});
+    // Keep the registry's logical IDs out of hardware pickers. Only status
+    // knows which published UID corresponds to each reference in this graph.
+    devices["virtual_outputs"] = data["virtual_outputs"].clone();
+    devices["virtual_refs"] = data["snapshot"]["virtual_refs"].clone();
 }
 pub(crate) fn key(d: &Value) -> &str {
     d["groupId"]
@@ -46,10 +30,16 @@ pub(super) fn system_name(d: &Value) -> Option<&str> {
 
 // Resolve a configured endpoint before grouping. Explicit IDs are never names.
 pub(super) fn resolve<'a>(devices: &'a Value, target: &str) -> Option<&'a Value> {
-    if devices["capture"]["id"] == target {
-        return Some(&devices["capture"]);
-    }
     let all = list(&devices["all"]);
+    if let Some(reference) = list(&devices["virtual_refs"])
+        .iter()
+        .find(|v| v["id"] == target)
+    {
+        let uid = reference["uid"].as_str().filter(|uid| !uid.is_empty())?;
+        return all
+            .iter()
+            .find(|d| d["uid"] == uid && system_name(d).is_none());
+    }
     let id = target.strip_prefix("id:").unwrap_or(target);
     if id.is_empty() {
         return None;
@@ -66,7 +56,7 @@ pub(super) fn resolve<'a>(devices: &'a Value, target: &str) -> Option<&'a Value>
 }
 
 #[derive(Default)]
-pub(super) struct Side {
+pub(crate) struct Side {
     pub handle: Option<String>,
     pub total: u64,
     pub used: BTreeSet<u64>,
@@ -107,7 +97,7 @@ impl Side {
     }
 }
 #[derive(Default)]
-pub(super) struct Card {
+pub(crate) struct Card {
     pub title: String,
     pub subtitle: Option<String>,
     pub input: Side,
@@ -115,8 +105,14 @@ pub(super) struct Card {
     pub online: bool,
     pub limiter: bool,
     pub processor: Option<String>,
+    pub capture: Option<String>,
 }
 impl Card {
+    pub(super) fn alias(&self) -> Option<&str> {
+        let mut names = self.input.aliases.keys().chain(self.output.aliases.keys());
+        let first = names.next()?;
+        (!first.contains(':') && names.all(|v| v == first)).then_some(first)
+    }
     pub(super) fn attach(&mut self, d: &Value) {
         if !self.online || d["id"] == key(d) {
             self.title = strval(&d["name"]).to_owned();
@@ -135,7 +131,180 @@ impl Card {
         }
     }
 }
-pub(super) type Links = Vec<[String; 2]>;
+pub(crate) type Links = Vec<[String; 2]>;
+pub(crate) fn displayed_cards(data: &Value, devices: &Value) -> (BTreeMap<String, Card>, Links) {
+    let graph = &data["graph"];
+    cards(
+        list(&graph["routes"]),
+        graph,
+        &data["snapshot"]["processors"],
+        devices,
+    )
+}
+
+pub(crate) fn provider_error(reason: &str) -> String {
+    if reason.contains("restart AudioRouter") {
+        "提供元が更新されました。AudioRouter を終了して再起動してください。".into()
+    } else if reason.starts_with("unverified") {
+        "提供元の署名を確認できません。アプリのインストール状態を確認してください。".into()
+    } else if reason.starts_with("unsupported") {
+        "このバージョンの提供元には対応していません。".into()
+    } else if reason.starts_with("denied:") {
+        "提供元がアクセスを拒否しました。アクセス権を確認してください。".into()
+    } else if reason.chars().any(|c| matches!(c,'ぁ'..='ヿ'|'一'..='鿿')) {
+        reason.into()
+    } else {
+        "提供元と通信できません。自動で接続を試みます。".into()
+    }
+}
+
+pub(crate) fn provider<'a>(devices: &'a Value, uid: &str) -> Option<&'a Value> {
+    if uid.is_empty() {
+        return None;
+    }
+    let mut matches = list(&devices["providers"])
+        .iter()
+        .filter(|p| list(&p["devices"]).iter().any(|d| d["uid"] == uid));
+    let p = matches.next()?;
+    (matches.next().is_none()
+        && list(&p["devices"])
+            .iter()
+            .filter(|d| d["uid"] == uid)
+            .count()
+            == 1)
+        .then_some(p)
+}
+pub(crate) fn has_device_settings(devices: &Value, uid: &str) -> bool {
+    let Some(p) = provider(devices, uid) else {
+        return false;
+    };
+    #[cfg(target_os = "macos")]
+    if crate::signed_ui::allowed(p) {
+        return true;
+    }
+    let Some(d) = list(&p["devices"]).iter().find(|d| d["uid"] == uid) else {
+        return false;
+    };
+    list(&p["kinds"]).iter().any(|k| {
+        k["id"].is_string()
+            && k["id"] == d["kind"]
+            && ((k["update"].is_string()
+                && list(&k["settings"])
+                    .iter()
+                    .any(|f| f["key"].is_string() && f["readonly"] != true))
+                || (k["rename"].is_string()
+                    && list(&k["createFields"])
+                        .iter()
+                        .any(|f| f["key"] == "name" && f["readonly"] != true)))
+    })
+}
+
+// Card identity is also used for routes and limiter shortcuts. Only opening
+// the settings window requires an editor for the current snapshot.
+#[cfg(target_os = "macos")]
+pub(crate) fn has_settings(
+    data: &Value,
+    devices: &Value,
+    links: &Links,
+    action: &ActionSpec,
+) -> bool {
+    match action {
+        ActionSpec::DeviceOptions(uid) => has_device_settings(devices, uid),
+        ActionSpec::Processor(id) => list(&data["snapshot"]["processors"])
+            .iter()
+            .find(|p| p["id"] == *id)
+            .is_some_and(|p| has_device_settings(devices, strval(&p["uid"]))),
+        ActionSpec::Card(key) => {
+            !device_edit::editors(data, devices, key, links).is_empty()
+                || context_menu::limiter_item(data, devices, key, links, action, &mut json!({}))
+                    .is_some_and(|row| row["enabled"] == true)
+        }
+        _ => false,
+    }
+}
+
+pub(crate) fn owner_key(p: &Value) -> Value {
+    json!([p["id"], p["declarationHash"]])
+}
+pub(crate) fn bound_provider<'a>(devices: &'a Value, uid: &str, key: &Value) -> Option<&'a Value> {
+    provider(devices, uid).filter(|p| owner_key(p) == *key)
+}
+// Resolve again at release. A title or a system device's current destination
+// is never sufficient evidence for opening a registry editor.
+pub(crate) fn card_action(
+    data: &Value,
+    devices: &Value,
+    pins: &BTreeMap<String, String>,
+    card_key: &str,
+) -> Option<ActionSpec> {
+    let (mut nodes, _) = displayed_cards(data, devices);
+    include_pins(&mut nodes, devices, pins);
+    action_for_card(data, devices, card_key, nodes.get(card_key)?)
+}
+
+pub(crate) fn action_for_card(
+    data: &Value,
+    devices: &Value,
+    card_key: &str,
+    card: &Card,
+) -> Option<ActionSpec> {
+    if let Some(id) = &card.processor {
+        return Some(ActionSpec::Processor(id.clone()));
+    }
+    let options = || ActionSpec::Card(card_key.to_owned());
+    let group = card_key.strip_prefix("device:");
+    if matches!(group, Some("system:input" | "system:output")) {
+        return Some(options());
+    }
+    if let Some(id) = &card.capture {
+        return Some(ActionSpec::DeviceOptions(id.clone()));
+    }
+    let uid = group.and_then(|id| id.strip_prefix("coreaudio:"));
+    let endpoints = list(&devices["all"]);
+    let uid = uid.or_else(|| {
+        endpoints
+            .iter()
+            .find(|d| group == Some(key(d)))
+            .and_then(|d| d["uid"].as_str())
+    });
+    if let Some(uid) = uid
+        && provider(devices, uid).is_some()
+    {
+        return Some(ActionSpec::DeviceOptions(uid.into()));
+    }
+    let registry = list(&devices["virtual"]);
+    let mut matches = registry.iter().filter(|v| {
+        let Some(uid_value) = v["uid"].as_str().filter(|s| !s.is_empty()) else {
+            return false;
+        };
+        if let Some(id) = group {
+            return uid == Some(uid_value)
+                || endpoints
+                    .iter()
+                    .any(|d| key(d) == id && d["uid"] == uid_value);
+        }
+        let Some(alias) = card_key.strip_prefix("missing:") else {
+            return false;
+        };
+        let reference = list(&data["graph"]["devices"])
+            .iter()
+            .find(|d| d["name"] == alias)
+            .and_then(|d| d["device"].as_str())
+            .unwrap_or(alias);
+        list(&devices["virtual_refs"])
+            .iter()
+            .any(|r| r["id"] == reference && v["id"] == reference && r["uid"] == uid_value)
+            || reference.strip_prefix("id:coreaudio:") == Some(uid_value)
+    });
+    let Some(row) = matches.next() else {
+        return Some(options());
+    };
+    if matches.next().is_some() {
+        return Some(options());
+    }
+    Some(ActionSpec::DeviceOptions(row["uid"].as_str()?.into()))
+}
+
 pub(super) fn cards(
     routes: &[Value],
     graph: &Value,
@@ -152,12 +321,38 @@ pub(super) fn cards(
             let dev = resolve(devices, id);
             let group = dev
                 .map(|d| format!("device:{}", key(d)))
+                .or_else(|| {
+                    let uid = id.strip_prefix("id:coreaudio:")?.trim();
+                    (!uid.is_empty()).then(|| format!("device:coreaudio:{uid}"))
+                })
                 .unwrap_or_else(|| format!("missing:{alias}"));
             let card = cards.entry(group.clone()).or_insert_with(|| Card {
-                title: alias.to_owned(),
+                title: list(&devices["virtual_refs"])
+                    .iter()
+                    .find(|v| v["id"] == id)
+                    .and_then(|v| v["name"].as_str())
+                    .unwrap_or(alias)
+                    .to_owned(),
                 ..Default::default()
             });
-            card.limiter |= config.is_some_and(|d| d["limiter"] == true);
+            // Registry state overrides any physical fallback carried by a preset.
+            let registry = list(&devices["virtual"]);
+            let declared = list(&devices["virtual_refs"])
+                .iter()
+                .find(|v| v["id"] == id);
+            let logical = devices["virtual_outputs"][alias]
+                .as_str()
+                .or_else(|| declared.and_then(|v| v["id"].as_str()));
+            let managed = if let Some(logical) = logical {
+                registry.iter().find(|v| v["id"] == logical)
+            } else {
+                dev.and_then(|d| d["uid"].as_str())
+                    .and_then(|uid| registry.iter().find(|v| v["uid"] == uid))
+            };
+            card.limiter |= managed.map_or_else(
+                || logical.is_none() && config.is_some_and(|d| d["limiter"] == true),
+                |d| d["limiter"] == true,
+            );
             if let Some(p) = list(processors).iter().find(|p| p["device"] == alias) {
                 card.processor = Some(strval(&p["id"]).to_owned());
             }
@@ -176,17 +371,101 @@ pub(super) fn cards(
             card.attach(d)
         }
     }
-    let capture = &devices["capture"];
-    if let Some(card) = cards.get_mut(&format!("device:{}", key(capture))) {
-        card.attach(capture);
-        card.online = capture["offline"] != true;
-    }
+    decorate(&mut cards, devices);
     (cards, links)
+}
+
+pub(crate) fn empty_summary<'a>(data: &Value, devices: &'a Value, i: usize) -> Option<&'a str> {
+    let graph = &data["graph"];
+    let alias = strval(&graph["routes"][i]["from"]);
+    let id = list(&graph["devices"])
+        .iter()
+        .find(|d| d["name"] == alias)
+        .and_then(|d| d["device"].as_str())
+        .unwrap_or(alias);
+    let uid = resolve(devices, id)
+        .and_then(|d| d["uid"].as_str())
+        .or_else(|| id.strip_prefix("id:coreaudio:"));
+    let uid = uid?;
+    let p = provider(devices, uid)?;
+    let d = list(&p["devices"]).iter().find(|d| d["uid"] == uid)?;
+    if p["pending"] == true || p["error"].is_string() || d["display"]["empty"] != true {
+        return None;
+    }
+    d["display"]["summary"].as_str().filter(|s| !s.is_empty())
+}
+
+// Registration supplies metadata only. Membership comes from routes and pins.
+fn decorate(cards: &mut BTreeMap<String, Card>, devices: &Value) {
+    for (key, card) in cards.iter_mut() {
+        let Some(uid) = key.strip_prefix("device:coreaudio:") else {
+            continue;
+        };
+        if let Some(p) = provider(devices, uid)
+            && let Some(d) = list(&p["devices"]).iter().find(|d| d["uid"] == uid)
+        {
+            if let Some(name) = d["name"].as_str().filter(|s| !s.is_empty()) {
+                card.title = name.into();
+            }
+            if p["selection"].is_object() && p["transport"] == "service" {
+                card.subtitle = Some(
+                    if !card.online {
+                        "未接続"
+                    } else if !strval(&p["error"]).is_empty() {
+                        "入力状態を確認できません"
+                    } else if p["pending"] == true {
+                        "準備中"
+                    } else {
+                        "設定未確認"
+                    }
+                    .into(),
+                );
+            }
+        }
+    }
+    for p in list(&devices["providers"])
+        .iter()
+        .filter(|p| p["selection"].is_object())
+    {
+        for g in list(&p["devices"]) {
+            if p["pending"] == true || p["error"].is_string() {
+                continue;
+            }
+            let Some(summary) = g["display"]["summary"].as_str() else {
+                continue;
+            };
+            let Some(uid) = g["uid"].as_str() else {
+                continue;
+            };
+            if !provider(devices, uid).is_some_and(|owner| std::ptr::eq(owner, p)) {
+                continue;
+            }
+            let endpoint = list(&devices["all"])
+                .iter()
+                .find(|d| d["uid"] == uid && system_name(d).is_none());
+            let card_key = endpoint
+                .map(|d| format!("device:{}", key(d)))
+                .unwrap_or_else(|| format!("device:coreaudio:{uid}"));
+            let Some(card) = cards.get_mut(&card_key) else {
+                continue;
+            };
+            if let Some(d) = endpoint {
+                card.attach(d);
+            }
+            card.title = strval(&g["name"]).into();
+            card.subtitle = Some(if card.online {
+                summary.into()
+            } else {
+                format!("未接続 · {summary}")
+            });
+            card.capture = Some(uid.into());
+        }
+    }
 }
 
 // A typed name is an offline placeholder. Resolve it only when exactly
 // one hardware group matches, even when USB input/output IDs differ.
-pub(super) fn pinned_key(devices: &Value, key_id: &str) -> String {
+pub(crate) fn pinned_key(devices: &Value, key_id: &str) -> String {
     let Some(name) = key_id.strip_prefix("missing:") else {
         return key_id.into();
     };
@@ -202,7 +481,7 @@ pub(super) fn pinned_key(devices: &Value, key_id: &str) -> String {
     key_id.into()
 }
 
-pub(super) fn include_pins(
+pub(crate) fn include_pins(
     cards: &mut BTreeMap<String, Card>,
     devices: &Value,
     pins: &BTreeMap<String, String>,
@@ -211,23 +490,37 @@ pub(super) fn include_pins(
         let resolved = pinned_key(devices, id);
         cards.entry(resolved.clone()).or_insert_with(|| {
             let mut card = Card {
+                limiter: resolved
+                    .strip_prefix("device:coreaudio:")
+                    .is_some_and(|uid| {
+                        list(&devices["virtual"])
+                            .iter()
+                            .any(|v| v["uid"] == uid && v["limiter"] == true)
+                    }),
                 title: title.clone(),
                 ..Default::default()
             };
             for d in list(&devices["all"]) {
                 if resolved.strip_prefix("device:") == Some(key(d)) {
-                    card.attach(d)
+                    card.attach(d);
+                    if let Some(v) = list(&devices["virtual"])
+                        .iter()
+                        .find(|v| v["uid"].is_string() && v["uid"] == d["uid"])
+                    {
+                        card.limiter = v["limiter"] == true;
+                    }
                 }
             }
             card
         });
     }
+    decorate(cards, devices);
 }
 
 pub(crate) fn picker(devices: &Value) -> Vec<Value> {
     let mut groups = BTreeMap::<&str, Card>::new();
     for d in list(&devices["all"]) {
-        if !key(d).is_empty() && !key(d).starts_with("app:") {
+        if !key(d).is_empty() {
             groups.entry(key(d)).or_default().attach(d);
         }
     }
@@ -261,7 +554,143 @@ pub(crate) fn picker(devices: &Value) -> Vec<Value> {
 
 #[cfg(test)]
 mod tests {
+    fn attach_fixture(devices: &mut Value, data: &Value) {
+        attach_registry(devices, data);
+        if data.get("selection_fixture").is_some() {
+            devices["providers"] =
+                json!([{"selection":{},"devices":data["selection_fixture"]["rows"]}]);
+        }
+    }
+
     use super::*;
+    #[::core::prelude::v1::test]
+    fn settings_require_an_editor_owned_by_the_exact_uid_and_kind() {
+        let mut devices = json!({"all":[{"uid":"A"}],"providers":[{
+            "panel":"AudioDeviceOptions","devices":[{"uid":"A","kind":"source"}],
+            "kinds":[{"id":"source","remove":"delete","createFields":[{"key":"name"}]},
+                     {"id":"other","update":"change","settings":[{"key":"channels"}]}]
+        }]});
+        assert!(!has_device_settings(&devices, "A"));
+        devices["providers"][0]["kinds"][0]["rename"] = json!("rename");
+        assert!(has_device_settings(&devices, "A"));
+        devices["providers"][0]["kinds"][0] =
+            json!({"id":"source","update":"change","settings":[]});
+        assert!(!has_device_settings(&devices, "A"));
+        devices["providers"][0]["kinds"][0]["settings"] = json!([{"key":"level","type":"integer"}]);
+        assert!(has_device_settings(&devices, "A"));
+        let p = devices["providers"][0].clone();
+        devices["providers"] = json!([p, p]);
+        assert!(!has_device_settings(&devices, "A"));
+        devices["providers"] = json!([]);
+        assert!(!has_device_settings(&devices, "A"));
+    }
+
+    #[::core::prelude::v1::test]
+    fn open_panel_never_changes_owners_on_duplicate_or_replaced_uid() {
+        let a = json!({"id":"a","declarationHash":"A","devices":[{"uid":"U","name":"Same"}]});
+        let b = json!({"id":"b","declarationHash":"B","devices":[{"uid":"U","name":"Same"}]});
+        let key = owner_key(&a);
+        assert!(bound_provider(&json!({"providers":[a]}), "U", &key).is_some());
+        for rows in [
+            json!([a, b]),
+            json!([b]),
+            json!([{"id":"a","declarationHash":"B","devices":a["devices"]}]),
+            json!([{"id":"a","declarationHash":"A","devices":[a["devices"][0],a["devices"][0]]}]),
+        ] {
+            assert!(bound_provider(&json!({"providers":rows}), "U", &key).is_none());
+        }
+    }
+    #[::core::prelude::v1::test]
+    fn registration_does_not_create_cards_or_redirect_missing_uids() {
+        let mut data = json!({"selection_fixture":{"rows":[{"uid":"1","name":"Same","display":{"empty":true,"summary":"未選択"}},{"uid":"2","name":"Same","display":{"empty":false,"summary":"X"}}]}});
+        let mut devices = json!({"all":[{"id":"coreaudio:2","uid":"2","name":"Same"}]});
+        attach_fixture(&mut devices, &data);
+        assert!(displayed_cards(&data, &devices).0.is_empty());
+        data["graph"] = json!({"devices":[{"name":"src","device":"id:coreaudio:1"}],"routes":[{"from":"src","to":"sink"}]});
+        assert!(empty_summary(&data, &devices, 0).is_some());
+        let (cards, links) = displayed_cards(&data, &devices);
+        assert_eq!(links[0][0], "device:coreaudio:1");
+        assert!(!cards.contains_key("device:coreaudio:2"));
+        assert_eq!(
+            cards["device:coreaudio:1"].subtitle.as_deref(),
+            Some("未接続 · 未選択")
+        );
+        data["selection_fixture"] = Value::Null;
+        attach_fixture(&mut devices, &data);
+        assert_eq!(displayed_cards(&data, &devices).1, links);
+        assert!(!empty_summary(&data, &devices, 0).is_some());
+    }
+    #[::core::prelude::v1::test]
+    fn declared_uid_resolves_without_title_or_provider_branches() {
+        let key = "device:coreaudio:net.example.fixture";
+        let pins = BTreeMap::from([(key.into(), "名前".into())]);
+        let external = json!({"id":"net.example","transport":"helper","devices":[{"uid":"net.example.fixture","name":"Renamed"}]});
+        let mut d = json!({"providers":[external]});
+        assert!(
+            matches!(card_action(&json!({}),&d,&pins,key),Some(ActionSpec::DeviceOptions(uid)) if uid=="net.example.fixture")
+        );
+        d["providers"] = json!([external, external]);
+        assert!(provider(&d, "net.example.fixture").is_none());
+        assert!(provider(&d, "Renamed").is_none());
+    }
+    #[::core::prelude::v1::test]
+    fn card_clicks_track_identity_not_names_or_system_destinations() {
+        let mut devices = json!({"all":[
+            {"id":"physical","name":"Same","uid":"hardware","maxInputChannels":1},
+            {"id":"system:output","resolvedId":"coreaudio:v","uid":"v","maxOutputChannels":2}
+        ],"virtual":[{"id":"bus","name":"Same","uid":"v","channels":2}]});
+        let data = json!({"graph":{"routes":[{"from":"physical","to":"system:output"},{"from":"bus","to":"fx"}]},
+            "snapshot":{"virtual_refs":[{"id":"bus","uid":"v"}],"processors":[{"id":"koe","device":"fx"}]}});
+        attach_fixture(&mut devices, &data);
+        let pins = BTreeMap::from([
+            ("device:coreaudio:v".into(), "Old".into()),
+            ("missing:Unknown".into(), "Unknown".into()),
+        ]);
+        let click = |k| card_action(&data, &devices, &pins, k);
+        for k in ["device:physical", "device:system:output", "missing:Unknown"] {
+            assert!(matches!(click(k),Some(ActionSpec::Card(id)) if id==k));
+        }
+        for k in ["device:coreaudio:v", "missing:bus"] {
+            assert!(matches!(click(k),Some(ActionSpec::DeviceOptions(uid)) if uid=="v"));
+        }
+        assert!(matches!(click("missing:fx"),Some(ActionSpec::Processor(id)) if id=="koe"));
+        assert!(click("device:gone").is_none());
+    }
+
+    #[::core::prelude::v1::test]
+    fn group_is_a_single_input_even_before_connecting_it() {
+        let mut data = json!({"selection_fixture":{"rows":[{"id":"bus","uid":"v","name":"アプリ音声","display":{"empty":false,"summary":"Player"}}]}});
+        let mut devices = json!({"all":[{"id":"coreaudio:v","uid":"v","name":"アプリ音声","maxInputChannels":2},{"id":"wet","uid":"W","name":"AU WET","maxOutputChannels":2}]});
+        attach_fixture(&mut devices, &data);
+        let pins = BTreeMap::from([("device:coreaudio:v".into(), "Old".into())]);
+        assert!(displayed_cards(&data, &devices).0.is_empty());
+        for connected in [false, true] {
+            if connected {
+                data["graph"] = json!({"routes":[{"from":"id:coreaudio:v","to":"id:wet","from_channels":[1,2],"to_channels":[1,2]}]});
+            }
+            let (mut nodes, links) = displayed_cards(&data, &devices);
+            include_pins(&mut nodes, &devices, &pins);
+            assert_eq!(nodes.len(), 1 + usize::from(connected));
+            assert_eq!(links.len(), usize::from(connected));
+            let input = &nodes["device:coreaudio:v"];
+            assert_eq!(input.title, "アプリ音声");
+            assert_eq!(input.subtitle.as_deref(), Some("Player"));
+            assert_eq!(input.input.handle.as_deref(), Some("id:coreaudio:v"));
+            assert!(input.output.handle.is_none());
+            assert!(
+                matches!(card_action(&data,&devices,&pins,"device:coreaudio:v"),Some(ActionSpec::DeviceOptions(id)) if id=="v")
+            );
+        }
+        data["selection_fixture"]["rows"][0]["name"] = json!("配信用");
+        devices["all"].as_array_mut().unwrap().remove(0);
+        attach_fixture(&mut devices, &data);
+        let (nodes, links) = displayed_cards(&data, &devices);
+        assert_eq!(nodes.len(), 2);
+        assert_eq!(links[0][0], "device:coreaudio:v");
+        assert_eq!(nodes["device:coreaudio:v"].title, "配信用");
+        assert!(!nodes["device:coreaudio:v"].online);
+    }
+
     #[::core::prelude::v1::test]
     fn system_cards_follow_defaults_without_rebinding_or_merging() {
         let mut inv = json!({"all":[
@@ -345,23 +774,6 @@ mod tests {
         assert_eq!(nodes.len(), 1);
     }
     #[::core::prelude::v1::test]
-    fn capture_is_named_without_leaking_into_hardware_choices() {
-        let mut devices = json!({"all":[],"applications":[{"id":"org.player","label":"Player"}]});
-        attach_capture(
-            &mut devices,
-            &json!({"snapshot":{"app_capture":{"alias":"app:selected","bundle_ids":["org.player"]}},"app_capture":{"code":"active"}}),
-        );
-        let (nodes, _) = cards(
-            &[json!({"from":"app:selected","to":"sink","from_channels":[1,2]})],
-            &Value::Null,
-            &Value::Null,
-            &devices,
-        );
-        assert_eq!(nodes["device:app:selected"].title, "Player");
-        assert!(nodes["device:app:selected"].online);
-        assert!(list(&devices["all"]).is_empty());
-    }
-    #[::core::prelude::v1::test]
     fn bare_names_match_only_unique_inventory_entries() {
         let inv = json!({"all":[{"name":"PC音声","id":"A","maxInputChannels":2,"maxOutputChannels":2},
             {"name":"カラオケ","id":"B","maxInputChannels":2,"maxOutputChannels":2},
@@ -411,5 +823,47 @@ mod tests {
         let (offline, _) = cards(&routes, &graph, &Value::Null, &Value::Null);
         assert_eq!(offline.len(), 3);
         assert!(!offline["missing:src"].online);
+    }
+    #[::core::prelude::v1::test]
+    fn virtual_ids_resolve_only_to_the_registered_uid() {
+        let mut devices = json!({"all":[
+            {"id":"other","name":"stream","uid":"unrelated"},
+            {"id":"mix","name":"Renamed","uid":"published"}
+        ]});
+        attach_registry(
+            &mut devices,
+            &json!({"snapshot":{"virtual_refs":[{"id":"stream","uid":"published"}]}}),
+        );
+        assert_eq!(resolve(&devices, "stream").unwrap()["name"], "Renamed");
+        assert_eq!(resolve(&devices, "id:other").unwrap()["uid"], "unrelated");
+        devices["all"].as_array_mut().unwrap().pop();
+        assert!(resolve(&devices, "stream").is_none());
+        attach_registry(
+            &mut devices,
+            &json!({"snapshot":{"virtual_refs":[{"id":"stream","missing":true}]}}),
+        );
+        assert!(resolve(&devices, "stream").is_none());
+    }
+
+    #[::core::prelude::v1::test]
+    fn limiter_virtual_card_uses_registry_even_when_pinned_or_renamed() {
+        let mut devices = json!({"virtual_outputs":{"out":"mix"},"virtual":[{"id":"mix","uid":"pub","limiter":false}],
+        "all":[{"id":"system:output","uid":"system:output","resolvedId":"coreaudio:pub"},{"id":"coreaudio:pub","uid":"pub","name":"Renamed"}]});
+        let graph = json!({"devices":[{"name":"out","device":"system:output","limiter":true}]});
+        let routes = [json!({"from":"id:coreaudio:pub","to":"out"})];
+        let (before, _) = cards(&routes, &graph, &Value::Null, &devices);
+        assert!(!before["device:system:output"].limiter);
+        devices["virtual"][0]["limiter"] = json!(true);
+        let (after, _) = cards(&routes, &graph, &Value::Null, &devices);
+        assert!(after["device:system:output"].limiter);
+        assert!(after["device:coreaudio:pub"].limiter);
+        let mut pins = BTreeMap::new();
+        include_pins(
+            &mut pins,
+            &devices,
+            &BTreeMap::from([("device:coreaudio:pub".into(), "Old".into())]),
+        );
+        assert!(pins["device:coreaudio:pub"].limiter);
+        assert_eq!(pins["device:coreaudio:pub"].title, "Renamed");
     }
 }

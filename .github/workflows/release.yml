@@ -101,6 +101,10 @@ jobs:
       - name: Build binary
         run: cargo build --locked --workspace --release --target ${{ matrix.target }}
 
+      - name: Test macOS audio contracts
+        if: runner.os == 'macOS'
+        run: scripts/test-audio-node.sh
+
       - name: Package (Unix)
         if: matrix.archive == 'tar.gz'
         run: |
@@ -108,14 +112,17 @@ jobs:
           bin=target/${{ matrix.target }}/release
           if [ "$RUNNER_OS" = macOS ]; then
             scripts/stage-macos.sh "$bin" dist
-            driver/test.sh
-            cp -R driver/build/AudioRouter.driver dist/
-            mkdir -p dist/scripts
-            cp scripts/install-driver.sh dist/scripts/
           else
             cp "$bin/audiorouter" "$bin/audiorouter-dashboard" dist/
           fi
           tar czf audiorouter-${{ matrix.target }}.tar.gz -C dist .
+          if [ "$RUNNER_OS" = macOS ]; then
+            check=$(mktemp -d)
+            tar xzf audiorouter-${{ matrix.target }}.tar.gz -C "$check"
+            cmp scripts/install-driver.sh "$check/scripts/install-driver.sh"
+            "$check/scripts/install-driver.sh" --both --verify-only
+            scripts/verify-appcapture.sh "$check/AppCapture.app"
+          fi
 
       - name: Package (Windows)
         if: matrix.archive == 'zip'

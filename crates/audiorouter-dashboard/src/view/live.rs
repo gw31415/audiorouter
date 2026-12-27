@@ -146,6 +146,7 @@ impl Dashboard {
             let cancelled = Arc::new(AtomicBool::new(false));
             let stop = cancelled.clone();
             let mut generation = drag.generation.clone();
+            let inventory = self.data()["inventory_generation"].clone();
             let base = drag.revision.as_u64().expect("connected revision");
             let refresh = self.tx.clone();
             let key = control.clone();
@@ -196,7 +197,10 @@ impl Dashboard {
                     if stop.load(Ordering::Acquire) {
                         break;
                     }
-                    let (op, args) = key.request(value, &generation);
+                    let (op, mut args) = key.request(value, &generation);
+                    if matches!(key, Control::Route(_)) {
+                        args["inventory_generation"] = inventory.clone();
+                    }
                     let retry = removal.then(|| args.clone());
                     let mut result = cx
                         .background_executor()
@@ -282,7 +286,10 @@ impl Dashboard {
                         {
                             this.cancel_drag();
                         }
-                        this.message = format!("変更を反映できませんでした。 {error}");
+                        crate::failure::report(
+                            None,
+                            &format!("変更を反映できませんでした。 {error}"),
+                        );
                     }
                     if !stop.load(Ordering::Acquire) {
                         this.live.last_ack = Some(rev);

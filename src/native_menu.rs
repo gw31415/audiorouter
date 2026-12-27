@@ -12,6 +12,9 @@ fn modified(s: &Value) -> bool {
     s["override"] == true || list(&s["form"]).iter().any(|f| f["source"] == "live")
 }
 pub fn title(status: &Value) -> String {
+    if status["waiting"] == true {
+        return "AudioRouter — 応答待ち".into();
+    }
     if status["ok"] != true {
         return "AudioRouter — 未接続".into();
     }
@@ -79,7 +82,11 @@ define_class!(
         let _=std::thread::Builder::new().name("menu-status".into()).spawn(move||{
             if let Ok(status)=crate::request("status",json!({})){let _=tx.send(status);}
         });
-        let status=rx.recv_timeout(Duration::from_millis(150)).unwrap_or_default();
+        let status=match rx.recv_timeout(Duration::from_millis(150)) {
+            Ok(status)=>status,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout)=>json!({"waiting":true}),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected)=>Value::Null,
+        };
         let menu=self.build(&status);
         // Let AppKit place the menu below the status bar on its own screen.
         // Restore the button action after tracking so left-click opens the dashboard.
@@ -133,23 +140,14 @@ impl AudioRouterMenuTarget {
         let connected = status["ok"] == true;
         let cmd = |key: &str| action(status, key);
         let off = status["data"]["paused"] == true;
-        self.add(presets, "オフ", cmd("off"), connected && !off)
+        self.add(presets, "ルーティングをオフ", cmd("off"), connected && !off)
             .setState(i64::from(off) as _);
         if off && (s["override"] == true || status["data"]["has_draft"] == true) {
-            self.add(presets, "現在の配線", cmd("resume-wiring"), connected);
+            self.add(presets, "現在の配線を再開", cmd("resume-wiring"), connected);
         }
         let automatic = !off && s["selection"] == json!({}) && s["override"] != true;
         self.add(presets, "自動", cmd("auto"), connected && !automatic)
             .setState(i64::from(automatic) as _);
-        let startup = NSMenu::new(self.mtm());
-        startup.setAutoenablesItems(false);
-        let mut auto = cmd("set-startup");
-        auto["mode"] = json!("auto");
-        let checked = s["startup"] == json!({});
-        self.add(&startup, "自動", auto, connected && !checked)
-            .setState(i64::from(checked) as _);
-        let manage = NSMenu::new(self.mtm());
-        manage.setAutoenablesItems(false);
         let mut choices = Vec::new();
         for (key, items) in [("scene", "scenes"), ("preset", "presets")] {
             for entry in list(&s[items]) {
@@ -165,16 +163,10 @@ impl AudioRouterMenuTarget {
                 {
                     continue;
                 }
-                choices.push((
-                    key,
-                    id,
-                    entry["label"].as_str().unwrap_or(id),
-                    entry,
-                    referenced,
-                ));
+                choices.push((key, id, entry["label"].as_str().unwrap_or(id), entry));
             }
         }
-        for &(key, id, name, entry, referenced) in &choices {
+        for &(key, id, name, entry) in &choices {
             let label = if matches!(name, "自動" | "オフ" | "現在の配線")
                 || choices.iter().filter(|item| item.2 == name).count() > 1
             {
@@ -188,7 +180,7 @@ impl AudioRouterMenuTarget {
             };
             let enabled = connected && entry["available"] != false && entry["enabled"] != false;
             let selected = !off && s["override"] != true && s["selection"][key] == id;
-            let start = s["startup"][key] == id;
+
             let make = |op: &str| {
                 let mut value = cmd(op);
                 value["id"] = json!(id);
@@ -197,35 +189,8 @@ impl AudioRouterMenuTarget {
             };
             self.add(presets, &label, make(key), enabled && !selected)
                 .setState(i64::from(selected) as _);
-            self.add(&startup, &label, make("set-startup"), enabled && !start)
-                .setState(i64::from(start) as _);
-            let protected = s[key] == id || start || referenced;
-            if !protected || !enabled {
-                let detail = submenu(&manage, &label);
-                if !enabled {
-                    self.add(
-                        &detail,
-                        entry["reason"].as_str().unwrap_or("使用不可"),
-                        Value::Null,
-                        false,
-                    );
-                }
-                if !protected {
-                    if key == "scene" {
-                        self.add(&detail, "名前を変更…", make("rename"), true);
-                    }
-                    self.add(&detail, "プリセットを削除…", make("delete"), true);
-                }
-            }
         }
-        separator(presets);
-        self.add(presets, "起動時", Value::Null, connected)
-            .setSubmenu(Some(&startup));
-        if manage.numberOfItems() > 0 {
-            self.add(presets, "プリセットを管理", Value::Null, true)
-                .setSubmenu(Some(&manage));
-        }
-        if !(s["override"] == true && list(&s["processors"]).is_empty())
+        if s["selection"]["manual"] != true
             && list(&s["form"]).iter().any(|f| {
                 f["visible"] != false
                     && !list(&s["processors"]).iter().any(|p| {
@@ -235,7 +200,34 @@ impl AudioRouterMenuTarget {
                     })
             })
         {
+            separator(presets);
             self.add(presets, "現在のプリセットを調整…", cmd("fields"), true);
+        }
+        separator(presets);
+        self.add(
+            presets,
+            "プリセットを管理…",
+            cmd("manage-presets"),
+            connected,
+        );
+    }
+    fn tools(&self, menu: &NSMenu, status: &Value) {
+        let connected = status["ok"] == true;
+        for (label, key) in [
+            ("デバイスを追加…", "virtuals"),
+            ("デバイスを管理…", "devices"),
+            ("設定…", "settings"),
+            ("診断とログ…", "bottom"),
+        ] {
+            if key == "settings" {
+                separator(menu);
+            }
+            self.add(
+                menu,
+                label,
+                action(status, key),
+                connected || key == "bottom",
+            );
         }
     }
     fn build(&self, status: &Value) -> Retained<NSMenu> {
@@ -247,6 +239,11 @@ impl AudioRouterMenuTarget {
         let cmd = |key: &str| action(status, key);
         let sep = || menu.addItem(&NSMenuItem::separatorItem(self.mtm()));
         self.add(&menu, &title(status), Value::Null, false);
+        if d["panic"] == true {
+            self.add(&menu, "緊急停止を解除…", cmd("clear"), true);
+        } else if d["muted"] == true {
+            self.add(&menu, "ミュートを解除…", cmd("unmute"), true);
+        }
         self.add(&menu, "ダッシュボードを開く", Value::Null, true);
         sep();
         let presets = NSMenu::new(self.mtm());
@@ -254,33 +251,22 @@ impl AudioRouterMenuTarget {
         self.add(&menu, "プリセット", Value::Null, connected)
             .setSubmenu(Some(&presets));
         self.fill_presets(&presets, status);
+        separator(&presets);
         if modified(s) && s["scene"].is_string() {
-            self.add(&menu, "上書き保存…", cmd("overwrite"), true);
+            self.add(&presets, "上書き保存…", cmd("overwrite"), true);
         }
         self.add(
-            &menu,
+            &presets,
             "別名で保存…",
             cmd("save"),
             connected && (s["preset"].is_string() || !list(&d["graph"]["routes"]).is_empty()),
         );
         if modified(s) {
-            self.add(&menu, "一時的な変更を取り消す…", cmd("reset"), true);
+            self.add(&presets, "一時的な変更を取り消す…", cmd("reset"), true);
         }
         sep();
-        for (label, key) in [
-            ("デバイスを追加…", "virtuals"),
-            ("設定…", "settings"),
-            ("診断とログ…", "bottom"),
-            ("設定を再読み込み…", "reload"),
-        ] {
-            self.add(&menu, label, cmd(key), connected);
-        }
+        self.tools(&menu, status);
         sep();
-        if d["panic"] == true {
-            self.add(&menu, "緊急停止を解除…", cmd("clear"), true);
-        } else if d["muted"] == true {
-            self.add(&menu, "ミュートを解除…", cmd("unmute"), true);
-        }
         self.add(&menu, "AudioRouter を終了", cmd("quit"), true);
         menu
     }
@@ -477,17 +463,20 @@ pub fn refresh(status: &Value, _inventory: &Value) {
                 ok && (s["preset"].is_string() || !list(&d["graph"]["routes"]).is_empty()),
             )
             .setKeyEquivalent(ns_string!("S"));
+            separator(file);
             t.add(file, "設定を再読み込み…", cmd("reload"), ok);
             t.fill_presets(presets, status);
             if modified(s) {
                 separator(presets);
                 t.add(presets, "一時的な変更を取り消す…", cmd("reset"), true);
             }
-            t.add(audio, &title(status), Value::Null, false);
             t.add(audio, "デバイスを追加…", cmd("virtuals"), ok);
+            t.add(audio, "デバイスを管理…", cmd("devices"), ok);
             if d["panic"] == true {
+                separator(audio);
                 t.add(audio, "緊急停止を解除…", cmd("clear"), true);
             } else if d["muted"] == true {
+                separator(audio);
                 t.add(audio, "ミュートを解除…", cmd("unmute"), true);
             }
         })
@@ -525,7 +514,10 @@ pub fn popup(status: Value, presets_only: bool) {
             target.fill_presets(&menu, &status);
             menu
         } else {
-            target.build(&status)
+            let menu = NSMenu::new(mtm);
+            menu.setAutoenablesItems(false);
+            target.tools(&menu, &status);
+            menu
         };
         menu.popUpMenuPositioningItem_atLocation_inView(None, NSPoint::new(x, y), None);
     });
@@ -536,6 +528,7 @@ mod tests {
 
     #[test]
     fn title_reports_status_and_prioritizes_emergency_stop() {
+        assert_eq!(title(&json!({"waiting":true})), "AudioRouter — 応答待ち");
         assert!(title(&Value::Null).contains("未接続"));
         let mut status = json!({"ok":true,"data":{"paused":true,"snapshot":{
             "scene":"Voice","selection":{},"form":[{"source":"live"}]}}});

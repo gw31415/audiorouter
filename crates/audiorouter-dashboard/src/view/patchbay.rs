@@ -7,6 +7,51 @@ pub(super) fn reduced_motion() -> bool {
 use cable::{Cable, Port};
 use std::{cell::Cell, collections::BTreeMap, rc::Rc};
 
+// Keep the same anchor for the meter, hit target and both ends of every cable.
+fn port_offset(card: &group::Card, first: bool, height: f32) -> f32 {
+    let detail = card.subtitle.is_some();
+    let single = card.input.handle.is_some() != card.output.handle.is_some();
+    height
+        * match (detail, single, first) {
+            (true, true, _) => 0.68,
+            (true, false, true) => 0.50,
+            (_, _, true) => 0.42,
+            (_, _, false) => 0.79,
+        }
+}
+
+// Resolve at mouse-down using the same geometry as primary clicks. Never
+// select or start a drag just to display a menu.
+pub(super) trait PatchMenu: InteractiveElement + Sized {
+    fn patch_menu(
+        self,
+        revision: &Value,
+        cx: &Context<Dashboard>,
+        show_mute: bool,
+        hit: impl Fn(Point<Pixels>) -> ActionSpec + 'static,
+    ) -> Self {
+        #[cfg(target_os = "macos")]
+        {
+            let revision = revision.clone();
+            self.on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, e: &MouseDownEvent, w, cx| {
+                    cx.stop_propagation();
+                    if this.state.status["revision"] == revision {
+                        this.open_context_menu(hit(e.position), show_mute, w, cx);
+                    }
+                }),
+            )
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (revision, cx, show_mute, hit);
+            self
+        }
+    }
+}
+impl<T: InteractiveElement> PatchMenu for T {}
+
 #[derive(Default)]
 pub(crate) struct Layout {
     origin: Rc<Cell<Point<Pixels>>>,
@@ -16,11 +61,18 @@ pub(crate) struct Layout {
     targets: Vec<Port>,
     cable: Option<Cable>,
     hover: Option<usize>,
+    pub(super) context_open: bool,
     pub(crate) flowing: bool,
     pub(crate) pins: BTreeMap<String, String>,
     reveal: Option<String>,
+    located: Option<String>,
+    editing: Option<String>,
     positions: HashMap<String, Point<f32>>,
     pan: Point<f32>,
+    visible: std::collections::BTreeSet<String>,
+    centered: Option<Point<f32>>,
+    auto_pan: Point<f32>,
+    pub(crate) layout_epoch: u64,
     projection: f32,
     press_cancelled: bool,
     press: Option<(Point<Pixels>, ActionSpec)>,
@@ -29,7 +81,34 @@ pub(crate) struct Layout {
     pub(crate) locked: bool,
 }
 impl Layout {
-    fn busy(&self) -> bool {
+    fn locate(&mut self, key: String) {
+        self.clear_card();
+        self.reveal = Some(key.clone());
+        self.located = Some(key);
+    }
+    pub(crate) fn clear_card(&mut self) {
+        self.reveal = None;
+        self.located = None;
+        self.editing = None;
+    }
+    #[cfg(native_forms)]
+    pub(crate) fn edit_card(&mut self, key: String) {
+        self.clear_card();
+        self.editing = Some(key);
+    }
+    #[cfg(native_forms)]
+    pub(crate) fn close_card(&mut self) {
+        self.editing = None;
+    }
+    fn active_card(&self) -> Option<&str> {
+        self.drag
+            .as_ref()
+            .and_then(|(key, _, _)| key.as_deref())
+            .or(self.editing.as_deref())
+            .or(self.located.as_deref())
+    }
+
+    pub(super) fn busy(&self) -> bool {
         self.press_cancelled
             || self.press.is_some()
             || self.drag.is_some()
@@ -56,6 +135,33 @@ impl Layout {
         let from = self.wheel_origin.unwrap_or(pan);
         self.wheel_origin = Some(cursor - (cursor - from) * (next / zoom));
         Some(next)
+    }
+    // Resolve a named placeholder once. A later device with the same name
+    // must not take the position or identity of the original.
+    pub(crate) fn bind_pins(&mut self, devices: &Value) -> bool {
+        let changes: Vec<_> = self
+            .pins
+            .keys()
+            .filter(|k| k.starts_with("missing:"))
+            .filter_map(|k| {
+                let id = group::pinned_key(devices, k);
+                (id != *k).then(|| (k.clone(), id))
+            })
+            .collect();
+        for (old, new) in &changes {
+            if let Some(title) = self.pins.remove(old) {
+                self.pins.entry(new.clone()).or_insert(title);
+            }
+            if let Some(location) = self.positions.remove(old) {
+                self.positions.entry(new.clone()).or_insert(location);
+            }
+            for key in [&mut self.reveal, &mut self.located, &mut self.editing] {
+                if key.as_ref() == Some(old) {
+                    *key = Some(new.clone());
+                }
+            }
+        }
+        !changes.is_empty()
     }
     pub(crate) fn load() -> (Self, f32) {
         let value = audiorouter::state_dir()
@@ -98,13 +204,74 @@ impl Layout {
         std::fs::rename(tmp, dir.join("dashboard-layout.json"))
     }
 
-    pub(crate) fn is_aligned(&self) -> bool {
-        self.positions.is_empty() && self.pan == point(0., 0.)
+    fn changed(&mut self) {
+        self.layout_epoch = self.layout_epoch.wrapping_add(1);
+    }
+    pub(super) fn clear_canvas(&mut self) {
+        if !self.visible.is_empty() {
+            self.visible.clear();
+            self.centered = None;
+            self.changed();
+        }
+    }
+    // Both targets use the same viewport origin as the rendered card positions.
+    // Camera offsets are pixels, manual coordinates are unscaled canvas units.
+    fn track_canvas(
+        &mut self,
+        nodes: &Positions,
+        viewport: Point<f32>,
+        card: Point<f32>,
+        origin: Point<f32>,
+        zoom: f32,
+    ) {
+        if !self.visible.iter().eq(nodes.keys()) {
+            if self
+                .active_card()
+                .is_some_and(|key| !nodes.contains_key(key))
+            {
+                self.clear_card();
+            }
+            self.visible = nodes.keys().cloned().collect();
+            self.changed();
+        }
+        let center = (viewport - card) * 0.5 - origin;
+        let (lo, hi) = self.extents(nodes);
+        let manual = center - (lo + hi) * (0.5 * zoom);
+        let extent = nodes
+            .values()
+            .fold(point(0f32, 0f32), |p, n| point(p.x.max(n.x), p.y.max(n.y)));
+        let automatic = center - extent * (0.5 * zoom);
+        if self.centered != Some(manual) || self.auto_pan != automatic {
+            self.centered = Some(manual);
+            self.auto_pan = automatic;
+            self.changed();
+        }
+    }
+    pub(crate) fn can_align(&self) -> bool {
+        !self.locked && self.visible.iter().any(|k| self.positions.contains_key(k))
+    }
+    pub(crate) fn can_center(&self) -> bool {
+        self.centered
+            .is_some_and(|p| (p.x - self.pan.x).abs() > 0.01 || (p.y - self.pan.y).abs() > 0.01)
     }
     pub(crate) fn align(&mut self) {
-        self.positions.clear();
-        self.pan = point(0., 0.);
+        if !self.can_align() {
+            return;
+        }
+        self.positions.retain(|key, _| !self.visible.contains(key));
+        self.move_camera(self.auto_pan);
+    }
+    pub(crate) fn center(&mut self) {
+        if let Some(target) = self.centered {
+            self.move_camera(target);
+        }
+    }
+    fn move_camera(&mut self, pan: Point<f32>) {
+        self.pan = pan;
+        self.wheel_origin = None;
+        self.reveal = None;
         self.cancel_drag();
+        self.changed();
     }
     pub(super) fn cancel_drag(&mut self) {
         self.press_cancelled = false;
@@ -141,7 +308,7 @@ impl Layout {
         let (_, action) = self.press.take()?;
         if click {
             self.drag = None;
-            Some(action)
+            (!matches!(action, ActionSpec::Port(_))).then_some(action)
         } else {
             None
         }
@@ -177,6 +344,7 @@ impl Layout {
         } else {
             self.pan = pos;
         }
+        self.changed();
         if done {
             self.drag = None;
         }
@@ -358,7 +526,7 @@ impl Layout {
         }
         let graph = &data["graph"];
         let mut devices = state.devices.clone();
-        group::attach_capture(&mut devices, data);
+        group::attach_registry(&mut devices, data);
         let (mut cards, links) = group::cards(
             list(&graph["routes"]),
             graph,
@@ -382,7 +550,7 @@ impl Layout {
             46.
         } else {
             0.
-        } + if data["error"].is_string() { 30. } else { 0. };
+        };
         cap(
             width + extra.x,
             (246. + n * 188.).clamp(380., 624.) + extra.y + footer,
@@ -524,6 +692,17 @@ fn hit_route(curves: &[(Curve, u32)], p: Point<f32>) -> Option<usize> {
         .map(|(i, _)| i)
 }
 
+fn wire_target(
+    curves: &[(Curve, u32)],
+    position: Point<Pixels>,
+    origin: Point<Pixels>,
+) -> ActionSpec {
+    let p = position - origin;
+    hit_route(curves, point(f32::from(p.x), f32::from(p.y)))
+        .map(ActionSpec::Focus)
+        .unwrap_or(ActionSpec::Panel(""))
+}
+
 // A port with a single cable identifies the route unambiguously. A shared
 // port opens the device's connection list, never an arbitrary first route.
 fn port_routes(links: &[[String; 2]]) -> HashMap<(&str, usize), Option<usize>> {
@@ -626,13 +805,7 @@ impl Dashboard {
 
     pub(crate) fn pin_device(&mut self, id: String, title: String) {
         let key = group::pinned_key(&self.state.devices, &id);
-        let graph = &self.data()["graph"];
-        let (cards, _) = group::cards(
-            list(&graph["routes"]),
-            graph,
-            &self.snapshot()["processors"],
-            &self.state.devices,
-        );
+        let (cards, _) = group::displayed_cards(self.data(), &self.state.devices);
         if !cards.contains_key(&key)
             && !self
                 .layout
@@ -644,27 +817,30 @@ impl Dashboard {
             // should stay attached to its ID, just like a picker choice.
             self.layout.pins.insert(key.clone(), title);
         }
-        self.layout.reveal = Some(key);
+        self.layout.locate(key);
         self.panel = "";
-        self.message.clear();
         self.save_layout();
     }
     pub(crate) fn unpin_device(&mut self, id: &str) {
-        let graph = &self.data()["graph"];
-        let (connected, _) = group::cards(
-            list(&graph["routes"]),
-            graph,
-            &self.snapshot()["processors"],
-            &self.state.devices,
-        );
-        if self.panel != "device" || self.item != id || connected.contains_key(id) {
+        if self.panel == "device" && self.item == id {
+            self.remove_pin(id);
+        }
+    }
+    pub(crate) fn forget_device(&mut self, id: &str) {
+        self.remove_pin(id);
+    }
+    pub(super) fn remove_pin(&mut self, id: &str) {
+        let (connected, _) = group::displayed_cards(self.data(), &self.state.devices);
+        if connected.contains_key(id) {
             return;
         }
         self.layout
             .pins
             .retain(|k, _| group::pinned_key(&self.state.devices, k) != id);
         self.layout.positions.remove(id);
-        self.panel = "";
+        if self.panel == "device" && self.item == id {
+            self.panel = "";
+        }
         self.save_layout();
     }
     pub(super) fn card_name(&self, key: &str, fallback: &str) -> String {
@@ -678,13 +854,7 @@ impl Dashboard {
             .unwrap_or_else(|| fallback.to_owned())
     }
     pub(super) fn device_details(&mut self, cx: &Context<Self>) -> Div {
-        let graph = &self.data()["graph"];
-        let (mut cards, links) = group::cards(
-            list(&graph["routes"]),
-            graph,
-            &self.snapshot()["processors"],
-            &self.state.devices,
-        );
+        let (mut cards, links) = group::displayed_cards(self.data(), &self.state.devices);
         group::include_pins(&mut cards, &self.state.devices, &self.layout.pins);
         let Some(card) = cards.get(&self.item) else {
             return label("機器が見つかりません。");
@@ -720,16 +890,14 @@ impl Dashboard {
         body
     }
     pub(super) fn patchbay(&mut self, routes: &[Value], edge: &Value, cx: &Context<Self>) -> Div {
+        let mut refs = Vec::new();
+        edge_refs(edge, &mut refs);
+        let show_mute = edge.is_null() || refs.contains(&"edge.mute");
         let compact = super::compact::active(self.snapshot());
         let native_canvas = compact && cfg!(all(target_os = "macos", not(test)));
         let height = if native_canvas {
             let draft = !self.state.draft.is_null() && self.state.draft != self.data()["graph"];
-            let footer = (!self.message.is_empty()
-                && self.edit.is_none()
-                && !self.message.starts_with("完了"))
-                || self.data()["error"].is_string();
-            (self.viewport.y - if draft { 46. } else { 0. } - if footer { 30. } else { 0. })
-                .max(218.)
+            (self.viewport.y - if draft { 46. } else { 0. }).max(218.)
         } else if compact {
             (self.viewport.y - 92.).max(218.)
         } else {
@@ -774,14 +942,22 @@ impl Dashboard {
         } else {
             2. * w + gap
         };
-        let mut pan = self.layout.pan
-            + point(
-                ((width - content_w) / 2.).max(16.),
-                ((height - content_h) / 2.).max(16.),
-            );
+        let origin_offset = point(
+            ((width - content_w) / 2.).max(16.),
+            ((height - content_h) / 2.).max(16.),
+        );
+        self.layout.track_canvas(
+            &positions,
+            point(width, height),
+            point(w, h),
+            origin_offset,
+            z,
+        );
+        let mut pan = self.layout.pan + origin_offset;
         // Account for automatic centering changing with the new scale.
         if let Some(target) = self.layout.wheel_origin.take() {
             self.layout.pan = self.layout.pan + (target - pan);
+            self.layout.changed();
             pan = target;
         }
         if let Some(key) = self.layout.reveal.take()
@@ -791,13 +967,14 @@ impl Dashboard {
                 .get(&key)
                 .or_else(|| positions.get(&key))
         {
-            let x = base.x * z + pan.x;
+            let x = base.x * z * projection + pan.x;
             let y = base.y * z + pan.y;
             let delta = point(
                 x.clamp(16., (width - w - 16.).max(16.)) - x,
                 y.clamp(16., (height - h - 16.).max(16.)) - y,
             );
             self.layout.pan = self.layout.pan + delta;
+            self.layout.changed();
             pan = pan + delta;
             self.save_layout();
         }
@@ -816,21 +993,13 @@ impl Dashboard {
                 .entry(to.as_str())
                 .or_insert(if from == to { right } else { !right });
         }
-        let port_y = |name: &str, source: bool| {
-            // System cards use only one port, leaving room for the current device.
-            if matches!(name, "device:system:input" | "device:system:output") {
-                return h * 0.68;
-            }
+        let port_y = |name: &str, card: &group::Card, source: bool| {
             let input_first = source_side
                 .get(name)
                 .or_else(|| sink_side.get(name))
                 .copied()
                 .unwrap_or(true);
-            if source == input_first {
-                h * 0.42
-            } else {
-                h * 0.79
-            }
+            port_offset(card, source == input_first, h)
         };
         self.layout.targets.clear();
         let mut curves = vec![];
@@ -840,7 +1009,6 @@ impl Dashboard {
         let mut chips = vec![];
         let mut occupied = Vec::new();
         // Only admitted routes reach the audio engine, in graph order.
-        let mut runtime_index = 0usize;
         for (i, r) in routes.iter().enumerate() {
             let [from, to] = &links[i];
             let a = positions[from];
@@ -850,11 +1018,11 @@ impl Dashboard {
             let sink_right = sink_side[to.as_str()];
             let start = point(
                 a.x + if source_right { w } else { 0. },
-                a.y + port_y(from, true),
+                a.y + port_y(from, &cards[from], true),
             );
             let end = point(
                 b.x + if sink_right { w } else { 0. },
-                b.y + port_y(to, false),
+                b.y + port_y(to, &cards[to], false),
             );
             let reciprocal = from != to && links.iter().any(|[u, v]| u == to && v == from);
             let lift = if reciprocal {
@@ -873,16 +1041,7 @@ impl Dashboard {
                 &mut occupied,
             );
             let reason = &self.data()["route_reasons"][i]["code"];
-            let pending = reason == "approval_required";
-            let disabled = if reason.is_string() {
-                true
-            } else {
-                let disabled = list(&self.data()["runtime"]["disabledRouteIndices"])
-                    .iter()
-                    .any(|v| *v == runtime_index);
-                runtime_index += 1;
-                disabled
-            };
+            let disabled = reason.is_string();
             let dim = self.route_muted(i, r) || disabled || !running;
             let route_id = self.route_id(i, r);
             let adjusting = self
@@ -965,6 +1124,9 @@ impl Dashboard {
                                 }
                             }))
                             .cursor_pointer()
+                            .patch_menu(&self.state.status["revision"], cx, show_mute, move |_| {
+                                ActionSpec::Focus(i)
+                            })
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(move |this, e: &MouseDownEvent, _, cx| {
@@ -973,15 +1135,6 @@ impl Dashboard {
                                 }),
                             )
                             .child(link)
-                            .when(pending, |bar| {
-                                bar.child(
-                                    self.btn("許可…", PANEL, self.grant_action(i, r), cx)
-                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                            cx.stop_propagation()
-                                        })
-                                        .rounded_full(),
-                                )
-                            })
                             .child(div().w(px(1.)).h(px(19.)).flex_none().bg(rgb(0x526477)))
                             .child(controls),
                     ),
@@ -1010,6 +1163,8 @@ impl Dashboard {
             },
         )
         .size_full();
+        let menu_curves = curves.clone();
+        let menu_origin = origin.clone();
         let hover_curves = curves.clone();
         let hover_origin = origin.clone();
         let mut stage = div()
@@ -1065,27 +1220,50 @@ impl Dashboard {
                             );
                         }
                     }))
+                    .patch_menu(
+                        &self.state.status["revision"],
+                        cx,
+                        show_mute,
+                        move |position| wire_target(&menu_curves, position, menu_origin.get()),
+                    )
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, e: &MouseDownEvent, _, _| {
-                            let p = e.position - origin.get();
-                            let action = hit_route(&curves, point(f32::from(p.x), f32::from(p.y)))
-                                .map(ActionSpec::Focus)
-                                .unwrap_or(ActionSpec::Panel(""));
+                            let action = wire_target(&curves, e.position, origin.get());
                             this.layout.begin(e.position, None, this.layout.pan, action);
                         }),
                     )
                     .child(lines),
             );
-        for (name, p) in positions {
+        let active = if self.panel == "device" {
+            Some(self.item.clone())
+        } else {
+            self.layout.active_card().map(str::to_owned)
+        };
+        // Draw the active card last so overlapping devices cannot obscure it.
+        let front = active.as_ref().and_then(|key| positions.remove_entry(key));
+        for (name, p) in positions.into_iter().chain(front) {
             let key = name.clone();
             let info = cards.remove(&name).expect("layout keys are card keys");
             let loc = point((p.x - pan.x) / (z * projection), (p.y - pan.y) / z);
             let action = info
                 .processor
+                .clone()
                 .map(ActionSpec::Processor)
                 .unwrap_or_else(|| ActionSpec::Device(key.clone()));
-            let title = if info.subtitle.is_some() {
+            let source_y = port_y(&name, &info, true);
+            let sink_y = port_y(&name, &info, false);
+            let title = if info.subtitle.is_none()
+                && (self.snapshot()["static_graph"] == true
+                    || self.snapshot()["selection"]["manual"] == true)
+                && let Some(alias) = info.alias()
+                && alias != info.title
+                && list(&self.data()["graph"]["devices"])
+                    .iter()
+                    .any(|d| d["name"] == alias && d["device"] != alias)
+            {
+                format!("{alias} · {}", self.card_name(&name, &info.title))
+            } else if info.subtitle.is_some() {
                 info.title
             } else {
                 self.card_name(&name, &info.title)
@@ -1104,22 +1282,12 @@ impl Dashboard {
                         .truncate()
                         .child(title),
                 )
-                .when(matches!(&action, ActionSpec::Processor(_)), |r| {
-                    r.child(
-                        div()
-                            .text_size(px(12. * z))
-                            .text_color(rgb(ACCENT))
-                            .child("調整 ›"),
-                    )
-                })
                 .when(!info.online && info.subtitle.is_none(), |r| {
                     r.child(label("未接続"))
                 })
                 .when(info.limiter, |r| r.child(label("LIM")));
             let sink_right = sink_side.get(name.as_str()).copied().unwrap_or(false);
             let source_right = source_side.get(name.as_str()).copied().unwrap_or(true);
-            let source_y = port_y(&name, true);
-            let sink_y = port_y(&name, false);
             let source = info.input.handle.clone();
             let target = info.output.handle.clone();
             let line = |side: &group::Side, input: bool, y: f32| {
@@ -1151,6 +1319,7 @@ impl Dashboard {
                         .when(!running, |bar| bar.opacity(0.48)),
                     )
             };
+            let selected = active.as_ref() == Some(&key);
             let mut port_view = |id: String, input: bool, right: bool, y: f32, channels: u64| {
                 let side = if input { 0 } else { 1 };
                 let kind = if input { "source" } else { "sink" };
@@ -1175,12 +1344,11 @@ impl Dashboard {
                 } else {
                     16.
                 };
-                let action = ports
-                    .get(&(name.as_str(), side))
-                    .copied()
-                    .flatten()
-                    .map(ActionSpec::Focus)
-                    .unwrap_or_else(|| ActionSpec::Device(name.clone()));
+                let action = match ports.get(&(name.as_str(), side)) {
+                    Some(Some(i)) => ActionSpec::Focus(*i),
+                    Some(None) => ActionSpec::Device(name.clone()),
+                    None => ActionSpec::Port(String::new()),
+                };
                 div()
                     .id(SharedString::from(format!("{kind}:{name}")))
                     .debug_selector(|| format!("{kind}:{name}"))
@@ -1205,6 +1373,13 @@ impl Dashboard {
                     } else {
                         CursorStyle::PointingHand
                     })
+                    .patch_menu(&self.state.status["revision"], cx, show_mute, {
+                        let target = match &action {
+                            ActionSpec::Device(key) => ActionSpec::Port(key.clone()),
+                            _ => action.clone(),
+                        };
+                        move |_| target.clone()
+                    })
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, e: &MouseDownEvent, _, cx| {
@@ -1218,11 +1393,9 @@ impl Dashboard {
                         }),
                     )
             };
-            let selected = (self.panel == "device" && self.item == key)
-                || matches!(&action,ActionSpec::Processor(id) if self.panel=="processor" && self.processor==*id);
             let card = col()
                 .debug_selector(|| name.clone())
-                .gap_1()
+                .gap(px(4. * z))
                 .absolute()
                 .left(px(p.x))
                 .top(px(p.y))
@@ -1232,16 +1405,24 @@ impl Dashboard {
                 .rounded_lg()
                 .border_1()
                 .border_color(rgb(if selected { 0x00beff } else { LINE }))
-                .when(selected, |d| d.shadow(flow::glow(0x00beff)))
+                .when(selected, |d| d.border_2().shadow(flow::glow(0x00beff)))
                 .when(!selected, |d| d.hover(|x| x.border_color(rgb(0x6699b6))))
-                .bg(rgb(PANEL))
+                .bg(rgb(if selected { 0x15394f } else { PANEL }))
                 .cursor_move()
                 .block_mouse_except_scroll()
+                .patch_menu(&self.state.status["revision"], cx, show_mute, {
+                    let target = action.clone();
+                    move |_| target.clone()
+                })
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, e: &MouseDownEvent, _, _| {
-                        this.layout
-                            .begin(e.position, Some(key.clone()), loc, action.clone());
+                        this.layout.begin(
+                            e.position,
+                            Some(key.clone()),
+                            loc,
+                            ActionSpec::Card(key.clone()),
+                        );
                     }),
                 )
                 .when(
@@ -1253,6 +1434,7 @@ impl Dashboard {
                     card.child(
                         div()
                             .text_size(px(12. * z))
+                            .line_height(px(16. * z))
                             .text_color(rgb(MUTED))
                             .truncate()
                             .child(actual),
@@ -1285,6 +1467,51 @@ impl Dashboard {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[::core::prelude::v1::test]
+    fn reveal_persists_after_pan_until_dismissed() {
+        let mut layout = Layout::default();
+        layout.locate("A".into());
+        assert_eq!(layout.reveal.take().as_deref(), Some("A"));
+        assert_eq!(layout.active_card(), Some("A"));
+        layout.locate("B".into());
+        assert_eq!(layout.active_card(), Some("B"));
+        layout.clear_card();
+        assert_eq!(layout.active_card(), None);
+        assert!(layout.reveal.is_none());
+    }
+    #[cfg(native_forms)]
+    #[::core::prelude::v1::test]
+    fn closing_settings_does_not_clear_a_newer_reveal() {
+        let mut layout = Layout::default();
+        layout.edit_card("A".into());
+        layout.edit_card("B".into());
+        assert_eq!(layout.active_card(), Some("B"));
+        layout.close_card();
+        assert_eq!(layout.active_card(), None);
+        layout.edit_card("B".into());
+        layout.locate("A".into());
+        layout.close_card();
+        assert_eq!(layout.active_card(), Some("A"));
+    }
+    #[::core::prelude::v1::test]
+    fn detail_has_space_above_meter_at_all_zoom_levels() {
+        let mut card = group::Card::default();
+        card.input.handle = Some("in".into());
+        assert!((port_offset(&card, true, 150.) - 63.).abs() < 0.001);
+        for z in [0.7, 1., 1.6] {
+            let h = 150. * z;
+            card.subtitle = Some("長いアプリ名".repeat(30));
+            for first in [true, false] {
+                assert_eq!(port_offset(&card, first, h), h * 0.68);
+            }
+            card.output.handle = Some("out".into());
+            let header = (10. + 22. + 4. + 16.) * z;
+            assert!(port_offset(&card, true, h) - 15. * z >= header + 6. * z);
+            assert_eq!(port_offset(&card, false, h), h * 0.79);
+            card.output.handle = None;
+        }
+    }
+
     fn sync(routes: &[(&str, &str)]) -> Update {
         let routes = routes
             .iter()
@@ -1433,6 +1660,20 @@ mod tests {
         }
     }
     #[::core::prelude::v1::test]
+    fn typed_pin_keeps_resolved_identity_and_position() {
+        let (mut layout, _) =
+            Layout::decode(&json!({"pins":{"missing:Mix":"Mix"},"nodes":{"missing:Mix":[2,5]}}));
+        layout.locate("missing:Mix".into());
+        assert!(layout.bind_pins(&json!({"all":[{"name":"Mix","id":"coreaudio:X"}]})));
+        assert!(!layout.bind_pins(&json!({"all":[{"name":"Mix","id":"coreaudio:Y"}]})));
+        assert_eq!(layout.active_card(), Some("device:coreaudio:X"));
+        assert_eq!(layout.positions["device:coreaudio:X"], point(2., 5.));
+        assert!(layout.pins.contains_key("device:coreaudio:X"));
+        let p = point(px(2.), px(5.));
+        layout.press = Some((p, ActionSpec::Port(String::new())));
+        assert!(layout.release_click(p).is_none());
+    }
+    #[::core::prelude::v1::test]
     fn port_click_is_directional_and_shared_ports_do_not_guess() {
         let links = [
             ["a".into(), "b".into()],
@@ -1444,6 +1685,34 @@ mod tests {
         assert_eq!(p[&("b", 1)], Some(0));
         assert_eq!(p[&("a", 0)], None);
         assert_eq!(p[&("a", 1)], Some(1));
+    }
+    #[::core::prelude::v1::test]
+    fn context_wire_target_uses_canvas_origin_and_topmost_crossing() {
+        let origin = point(px(140.), px(80.));
+        let curves = [
+            (
+                [
+                    point(0., 0.),
+                    point(30., 30.),
+                    point(70., 70.),
+                    point(100., 100.),
+                ],
+                0,
+            ),
+            (
+                [
+                    point(0., 100.),
+                    point(30., 70.),
+                    point(70., 30.),
+                    point(100., 0.),
+                ],
+                0,
+            ),
+        ];
+        let hit = |x, y| wire_target(&curves, origin + point(px(x), px(y)), origin);
+        assert!(matches!(hit(50., 50.), ActionSpec::Focus(1)));
+        assert!(matches!(hit(10., 10.), ActionSpec::Focus(0)));
+        assert!(matches!(hit(50., 0.), ActionSpec::Panel("")));
     }
     #[::core::prelude::v1::test]
     fn hit_uses_whole_visible_cubic_and_nearest_lane() {
@@ -1489,15 +1758,21 @@ mod tests {
                 p,
                 Some("A".into()),
                 point(2., 3.),
-                ActionSpec::Device("A".into()),
+                ActionSpec::Card("A".into()),
             );
             assert!(!l.update(jitter, 1., false));
-            assert!(matches!(
-                l.release_click(jitter),
-                Some(ActionSpec::Device(_))
-            ));
+            assert!(matches!(l.release_click(jitter), Some(ActionSpec::Card(_))));
             assert!(l.positions.is_empty());
         }
+        l.begin(
+            p,
+            Some("A".into()),
+            point(2., 3.),
+            ActionSpec::Card("A".into()),
+        );
+        assert!(l.update(point(px(18.), px(20.)), 1., false));
+        assert!(l.release_click(p).is_none());
+        l.update(p, 1., true);
         l.begin(p, None, l.pan, ActionSpec::Focus(4));
         assert!(l.update(point(px(18.), px(20.)), 1., false));
         assert!(l.release_click(p).is_none());
@@ -1529,6 +1804,44 @@ mod tests {
         assert_eq!(route_color("channels", 1, 1, true), 0x89a9c1);
     }
     #[::core::prelude::v1::test]
+    fn visible_alignment_is_one_shot_and_camera_is_independent() {
+        let (mut l, z) = Layout::decode(
+            &json!({"pins":{"A":"A"},"zoom":1.5,"nodes":{"A":[-80,50],"hidden":[90,10]},"pan":[44,-20]}),
+        );
+        let nodes = Positions::from([("A".into(), point(0., 0.)), ("B".into(), point(300., 100.))]);
+        let track = |l: &mut Layout, n: &Positions| {
+            l.track_canvas(n, point(600., 400.), point(180., 150.), point(16., 30.), z)
+        };
+        track(&mut l, &nodes);
+        let original = l.encode(z);
+        assert!(l.can_align());
+        l.locked = true;
+        l.align();
+        assert_eq!(l.pan, point(44., -20.));
+        l.center();
+        assert_eq!(l.pan, point(29., -17.5));
+        assert_eq!(l.encode(z)["nodes"], original["nodes"]);
+        l.locked = false;
+        l.pan = point(44., -20.);
+        l.align();
+        assert_eq!(l.pan, point(-31., 20.));
+        assert_eq!(l.encode(z)["nodes"], json!({"hidden":[90.0,10.0]}));
+        assert!(!l.can_align());
+        track(&mut l, &nodes);
+        assert!(!l.can_center());
+        assert_eq!(l.encode(z)["pins"], original["pins"]);
+        let p = point(px(0.), px(0.));
+        l.begin(p, Some("A".into()), point(0., 0.), ActionSpec::Panel(""));
+        l.update(point(px(30.), px(18.)), z, true);
+        assert!(l.can_align());
+        track(&mut l, &nodes);
+        assert!(l.can_align());
+        l.align();
+        track(&mut l, &Positions::from([("A".into(), point(0., 0.))]));
+        assert!(!l.can_align());
+    }
+
+    #[::core::prelude::v1::test]
     fn alignment_does_not_change_user_preferences() {
         let mut l = Layout {
             locked: true,
@@ -1537,7 +1850,7 @@ mod tests {
         };
         l.align();
         assert!(l.locked);
-        assert_eq!(l.pan, point(0., 0.));
+        assert_eq!(l.pan, point(12., 12.));
     }
     #[::core::prelude::v1::test]
     fn pinned_devices_survive_layout_reset_and_reload() {

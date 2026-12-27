@@ -17,6 +17,9 @@ use std::{
     path::{Path, PathBuf},
 };
 pub use system::with_system_devices;
+pub fn valid_role(id: &str) -> bool {
+    valid(id).is_ok()
+}
 
 pub const OPS: &[&str] = &[
     "config.paths",
@@ -39,6 +42,9 @@ pub const OPS: &[&str] = &[
     "role.explain",
     "preset.list",
     "preset.form",
+    "settings.form",
+    "settings.delete",
+    "settings.edit",
     "preset.describe",
     "preset.apply",
     "preset.create",
@@ -49,6 +55,7 @@ pub const OPS: &[&str] = &[
     "scene.show",
     "scene.apply",
     "scene.save",
+    "scene.param_clear",
     "scene.rename",
     "scene.duplicate",
     "scene.delete",
@@ -65,7 +72,6 @@ pub const OPS: &[&str] = &[
     "processor.list",
     "processor.show",
     "processor.set",
-    "processor.save",
     "processor.reset",
     "view.list",
     "view.describe",
@@ -234,8 +240,67 @@ impl Policy {
         }
         p
     }
+    /// Called only by the publication transaction. Policy reload and rollback
+    /// cannot adopt unpublished edits or resurrect a removed device.
+    pub fn accept_virtuals(&mut self, text: &str) -> Result<(), String> {
+        if let Some(previous) = self.model.files.get("virtual.toml")
+            && (previous == text
+                || (toml::from_str::<toml::Value>(previous)
+                    .ok()
+                    .zip(toml::from_str::<toml::Value>(text).ok())
+                    .is_some_and(|(a, b)| a == b)))
+        {
+            return Ok(());
+        }
+        let mut m = self.model.clone();
+        m.files.insert("virtual.toml".into(), text.into());
+        let s = runtime::evaluate(&m, &self.inventory, &json!({}), false)
+            .map_err(|e| format!("{e:#}"))?;
+        if self.load_error.is_some() {
+            return Err("accepted configuration corrupt".into());
+        }
+        // Preserve policy rollback history across device-only changes.
+        if self.state.join("accepted.json").exists() {
+            files::atomic(
+                &self.state.join("accepted.json"),
+                &serde_json::to_vec(&m).map_err(|e| e.to_string())?,
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        // A device-only limiter edit does not change the active form.
+        let topology = |src: &str| {
+            toml::from_str::<crate::virtual_config::File>(src)
+                .ok()
+                .map(|file| {
+                    (
+                        file.engine,
+                        file.virtual_devices
+                            .into_iter()
+                            .map(|e| (e.id, e.device))
+                            .collect::<Vec<_>>(),
+                    )
+                })
+        };
+        let preserve_generation = self
+            .model
+            .files
+            .get("virtual.toml")
+            .is_some_and(|old| topology(old) == topology(text));
+        let generation = self.snapshot["selection_generation"].clone();
+        self.accept(m, s, false).map_err(|e| format!("{e:#}"))?;
+        if preserve_generation && generation.is_u64() {
+            self.snapshot["selection_generation"] = generation;
+        }
+        Ok(())
+    }
     pub fn revision(&self) -> u64 {
         self.revision
+    }
+    pub fn static_graph(&self) -> bool {
+        self.snapshot["preset"].as_str().is_some_and(|id| {
+            self.model.files.contains_key(&format!("presets/{id}.toml"))
+                && !self.model.files.contains_key(&format!("presets/{id}.luau"))
+        })
     }
     pub fn snapshot(&self) -> &Value {
         &self.snapshot
@@ -363,12 +428,21 @@ impl Policy {
             }
             "config.rollback" => {
                 m = serde_json::from_slice(&fs::read(self.state.join("previous.json"))?)?;
+                m.files.remove("virtual.toml");
+                if let Some(src) = self.model.files.get("virtual.toml") {
+                    m.files.insert("virtual.toml".into(), src.clone());
+                }
                 m.selection = m.startup.clone();
                 m.live = json!({});
                 persist = true
             }
             "config.diff" | "config.check" | "config.test" | "config.plan" | "config.reload" => {
-                m.adopt_files(files::collect(root)?, &self.retired)?;
+                let mut candidate = files::collect(root)?;
+                candidate.remove("virtual.toml");
+                if let Some(src) = m.files.get("virtual.toml") {
+                    candidate.insert("virtual.toml".into(), src.clone());
+                }
+                m.adopt_files(candidate, &self.retired)?;
                 if op != "config.reload" {
                     let mut result = runtime::evaluate(
                         &m,
@@ -429,6 +503,92 @@ impl Policy {
             "role.unbind" => {
                 m.roles.remove(valid(id)?);
                 persist = true
+            }
+            "settings.delete" => {
+                valid(id)?;
+                ensure!(
+                    s["preset"] != id
+                        && m.selection["preset"] != id
+                        && m.startup["preset"] != id
+                        && !s["scenes"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .any(|scene| scene["preset"] == id),
+                    "preset is in use"
+                );
+                let path = ["luau", "toml"]
+                    .into_iter()
+                    .map(|ext| format!("presets/{id}.{ext}"))
+                    .find(|path| m.files.contains_key(path))
+                    .context("unknown preset")?;
+                let mut candidate = m.files.clone();
+                candidate.remove(&path);
+                m.adopt_files(candidate, &Default::default())?;
+                delete = Some(path);
+                persist = true;
+            }
+            "settings.form" | "settings.edit" => {
+                let mode = text(a, "mode")?;
+                ensure!(matches!(mode, "scene" | "preset"), "invalid preset type");
+                let mut target = m.clone();
+                target.selection = json!({(mode):valid(id)?});
+                // A scene editor displays saved parameters, even while live
+                // adjustments are masking them. Never copy those into TOML.
+                if mode == "scene" {
+                    target.live = json!({});
+                }
+                let current = runtime::evaluate(&target, &self.inventory, &json!({}), false)?;
+                if op == "settings.form" {
+                    return Ok(form(&current));
+                }
+                ensure!(patch != json!({}), "missing parameter");
+                for key in patch.as_object().unwrap().keys() {
+                    ensure!(
+                        current["form"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .any(|f| f["id"] == key.as_str()
+                                && f["visible"] != false
+                                && f["enabled"] != false
+                                && f["locked"] != true),
+                        "disabled {key}"
+                    );
+                }
+                let edited = runtime::evaluate(&target, &self.inventory, &patch, false)?;
+                ensure!(
+                    edited["reason"] != "scene_topology_unavailable",
+                    "scene topology unavailable"
+                );
+                if mode == "scene" {
+                    let path = scene_path(id)?;
+                    let mut data: Value =
+                        toml::from_str(m.files.get(&path).context("unknown scene")?)?;
+                    for key in patch.as_object().unwrap().keys() {
+                        data["params"][key] = edited["params"][key].clone();
+                    }
+                    let src = toml::to_string_pretty(&data)?;
+                    target.files.insert(path.clone(), src.clone());
+                    // Validate the saved result both with and without overrides.
+                    for live in [json!({}), m.live.clone()] {
+                        target.live = live;
+                        let restored =
+                            runtime::evaluate(&target, &self.inventory, &json!({}), false)?;
+                        ensure!(
+                            restored["reason"] != "scene_topology_unavailable",
+                            "scene topology unavailable"
+                        );
+                    }
+                    staged = Some((path, src, true));
+                    persist = true;
+                } else {
+                    let key = selected(&edited)?;
+                    for (k, v) in patch.as_object().unwrap() {
+                        m.live[key][k] = v.clone();
+                    }
+                }
+                patch = json!({});
             }
             "preset.list" => return Ok(s["presets"].clone()),
             "preset.describe" | "preset.form" | "preset.apply" => {
@@ -565,36 +725,45 @@ impl Policy {
                 )?);
             }
             "scene.apply" => m.selection = json!({"scene":valid(id)?}),
-            "scene.save" | "processor.save" => {
-                let (target, data, replace) = if op == "processor.save" {
-                    let path = scene_path(text(s, "scene")?)?;
-                    let mut scene: Value =
-                        toml::from_str(m.files.get(&path).context("unknown scene")?)?;
-                    ensure!(
-                        scene.is_object() && scene.get("params").is_none_or(Value::is_object),
-                        "invalid scene"
-                    );
-                    for binding in processor(s, id)?["bindings"]
-                        .as_object()
-                        .context("unbound processor")?
-                        .values()
-                    {
-                        let k = binding.as_str().context("invalid binding")?;
-                        scene["params"][k] = s["params"][k].clone()
-                    }
-                    (path, scene, true)
-                } else {
-                    selected(s)?;
-                    let mut data = json!({"preset":s["preset"],"version":1,"params":s["params"]});
-                    overlay::save(&m, s, a.get("overlay"), &mut data)?;
-                    m.retire_scene(id);
-                    (
-                        scene_path(id)?,
-                        data,
-                        a["replace"] == true || a["overwrite"] == true,
-                    )
-                };
-                staged = Some((target, toml::to_string_pretty(&data)?, replace));
+            "scene.param_clear" => {
+                let scene = text(a, "scene")?;
+                ensure!(
+                    s["scene"] == scene && a["selection_generation"].is_u64() && !id.is_empty(),
+                    "stale_form"
+                );
+                let field = s["form"]
+                    .as_array()
+                    .and_then(|form| form.iter().find(|f| f["id"] == id))
+                    .context("unknown parameter")?;
+                ensure!(
+                    field["enabled"] != false && field["locked"] != true,
+                    "disabled {id}"
+                );
+                let path = scene_path(scene)?;
+                let mut data: Value = toml::from_str(m.files.get(&path).context("unknown scene")?)?;
+                ensure!(
+                    data["params"]
+                        .as_object_mut()
+                        .and_then(|params| params.remove(id))
+                        .is_some(),
+                    "no saved parameter"
+                );
+                if let Some(obj) = m.live[selected(s)?].as_object_mut() {
+                    obj.remove(id);
+                }
+                staged = Some((path, toml::to_string_pretty(&data)?, true));
+                persist = true
+            }
+            "scene.save" => {
+                selected(s)?;
+                let mut data = json!({"preset":s["preset"],"version":1,"params":s["params"]});
+                overlay::save(&m, s, a.get("overlay"), &mut data)?;
+                m.retire_scene(id);
+                staged = Some((
+                    scene_path(id)?,
+                    toml::to_string_pretty(&data)?,
+                    a["replace"] == true || a["overwrite"] == true,
+                ));
                 persist = true
             }
             "scene.rename" | "scene.duplicate" | "scene.delete" => {
@@ -606,7 +775,7 @@ impl Policy {
                 }
                 if op != "scene.duplicate" {
                     ensure!(
-                        m.startup["scene"] != id && s["scene"] != id,
+                        m.startup["scene"] != id && m.selection["scene"] != id && s["scene"] != id,
                         "scene is in use"
                     );
                     m.retire_scene(id);
@@ -678,7 +847,10 @@ impl Policy {
         if persist
             && m.startup != json!({})
             && m.startup != m.selection
-            && matches!(op, "config.reload" | "scene.delete" | "scene.rename")
+            && matches!(
+                op,
+                "config.reload" | "scene.delete" | "scene.rename" | "settings.delete"
+            )
         {
             let mut startup = m.clone();
             startup.selection = m.startup.clone();
@@ -699,7 +871,8 @@ impl Policy {
             let mut test = m.clone();
             test.selection = json!({"scene":id});
             let restored = runtime::evaluate(&test, &self.inventory, &json!({}), false)?;
-            let expected: Config = serde_json::from_value(graph.clone())?;
+            let mut expected: Config = serde_json::from_value(graph.clone())?;
+            overlay::clear_virtual_limiters(&mut expected);
             let actual = &restored["graph"];
             ensure!(
                 actual["routes"] == json!(expected.routes)
@@ -843,6 +1016,72 @@ mod identity_tests {
         ] {
             assert!(valid(name).is_err());
         }
+    }
+
+    #[test]
+    fn settings_delete_checks_defaults_and_references_before_removing_a_definition() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut p = Policy::new(dir.path().join("config"), dir.path().join("state"));
+        p.inventory(&json!({"all":[]})).unwrap();
+        p.call("config.init", &json!({})).unwrap();
+        p.call("config.reload", &json!({})).unwrap();
+        let current = p.snapshot()["key"].clone();
+        let record = json!({"id":"record"});
+        p.call("startup.set", &json!({"mode":"preset","id":"record"}))
+            .unwrap();
+        assert!(p.call("settings.delete", &record).is_err());
+        p.call("startup.set", &json!({"mode":"auto"})).unwrap();
+        assert!(p.call("settings.delete", &json!({"id":"voice"})).is_err());
+        assert!(
+            p.call(
+                "settings.edit",
+                &json!({"mode":"scene","id":"desk","set":{"formant":2}})
+            )
+            .is_err()
+        );
+        assert_eq!(
+            p.call("scene.show", &json!({"id":"desk"})).unwrap()["params"]["formant"],
+            1.5
+        );
+        p.call("settings.delete", &record).unwrap();
+        assert!(!dir.path().join("config/presets/record.luau").exists());
+        assert_eq!(p.snapshot()["key"], current);
+        assert!(p.call("preset.apply", &record).is_err());
+    }
+
+    #[test]
+    fn settings_edit_preserves_other_selection_and_scene_overrides() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut p = Policy::new(dir.path().join("config"), dir.path().join("state"));
+        p.inventory(&json!({"all":[]})).unwrap();
+        p.call("config.init", &json!({})).unwrap();
+        p.call("config.reload", &json!({})).unwrap();
+        p.call(
+            "preset.apply",
+            &json!({"id":"record","set":{"gain_db":-24,"muted":true}}),
+        )
+        .unwrap();
+        p.call("scene.save", &json!({"id":"record"})).unwrap();
+        p.call("scene.apply", &json!({"id":"record","set":{"gain_db":-3}}))
+            .unwrap();
+        p.call("preset.apply", &json!({"id":"record"})).unwrap();
+        let edit = json!({"mode":"scene","id":"record","set":{"gain_db":-12}});
+        p.call("settings.edit", &edit).unwrap();
+        assert_eq!(p.snapshot()["key"], "preset:record");
+        assert_eq!(p.snapshot()["params"]["gain_db"], -24);
+        let saved = p.call("settings.form", &edit).unwrap();
+        assert_eq!(saved["params"]["gain_db"], -12);
+        assert_eq!(saved["params"]["muted"], true);
+        p.call("scene.apply", &json!({"id":"record"})).unwrap();
+        assert_eq!(p.snapshot()["params"]["gain_db"], -3);
+        p.call(
+            "settings.edit",
+            &json!({"mode":"preset","id":"record","set":{"muted":false}}),
+        )
+        .unwrap();
+        assert_eq!(p.snapshot()["params"]["muted"], true);
+        p.call("preset.apply", &json!({"id":"record"})).unwrap();
+        assert_eq!(p.snapshot()["params"]["muted"], false);
     }
 
     #[test]

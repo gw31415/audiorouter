@@ -50,6 +50,8 @@ pub(crate) struct Editor {
     pub(super) index: Option<usize>,
     pub(super) route: Value,
     pub(super) revision: Value,
+    pub(super) selection: Value,
+    pub(super) inventory: Value,
     pub(super) start: [usize; 2],
 }
 #[derive(Clone, Hash)]
@@ -91,11 +93,7 @@ pub(crate) struct Matrix {
 }
 impl Matrix {
     pub(crate) fn new(f: &Value) -> Option<Self> {
-        if f["type"] != "matrix"
-            || f["visible"] == false
-            || f["enabled"] == false
-            || f["locked"] == true
-        {
+        if f["type"] != "matrix" || f["enabled"] == false || f["locked"] == true {
             return None;
         }
         let channel = |v: &Value| {
@@ -178,9 +176,22 @@ impl Dashboard {
             index: None,
             route: r,
             revision: self.state.status["revision"].clone(),
+            selection: self.snapshot()["selection_generation"].clone(),
+            inventory: self.data()["inventory_generation"].clone(),
             start: [0, 0],
         });
         self.panel = "new";
+    }
+    pub(crate) fn open_channels(&mut self) {
+        self.matrix = self.current_editor();
+    }
+    pub(super) fn mapping_stale(&self, edit: &Editor) -> bool {
+        edit.revision != self.state.status["revision"]
+            || edit.selection != self.snapshot()["selection_generation"]
+            || edit.inventory != self.data()["inventory_generation"]
+            || edit
+                .index
+                .is_some_and(|i| self.route_access(i).channels.is_some())
     }
     pub(super) fn current_editor(&self) -> Option<Editor> {
         let revision = &self.state.status["revision"];
@@ -198,6 +209,8 @@ impl Dashboard {
             index: Some(self.focus),
             route: route.clone(),
             revision: revision.clone(),
+            selection: self.snapshot()["selection_generation"].clone(),
+            inventory: self.data()["inventory_generation"].clone(),
             start: [0, 0],
         })
     }
@@ -205,7 +218,7 @@ impl Dashboard {
         let Some(mut edit) = self.current_editor() else {
             return;
         };
-        if edit.revision != self.state.status["revision"] {
+        if self.mapping_stale(&edit) {
             return;
         }
         match change {
@@ -225,11 +238,22 @@ impl Dashboard {
                 if let Some(i) = edit.index {
                     let mut graph = self.data()["graph"].clone();
                     graph["routes"][i] = edit.route;
-                    self.send("graph.apply".into(), json!({"graph":graph}), edit.revision);
+                    let summary = format!(
+                        "チャンネル割り当てを変更します。\n{}{}",
+                        describe_route(&graph, &graph["routes"][i], &self.state.devices),
+                        route_access::manual_warning(self.data(), list(&graph["routes"]).len())
+                    );
+                    self.send(
+                        "graph.apply".into(),
+                        json!({"graph":graph,
+                        "inventory_generation":edit.inventory,"selection_generation":edit.selection,
+                        "_device_edit":{"base":self.data()["graph"],"summary":summary}}),
+                        edit.revision,
+                    );
                 } else {
                     self.send(
                         "route.draft_add".into(),
-                        json!({"route":edit.route}),
+                        json!({"route":edit.route,"inventory_generation":edit.inventory,"selection_generation":edit.selection}),
                         edit.revision,
                     );
                 }
@@ -340,7 +364,7 @@ impl Dashboard {
         let Some(edit) = self.current_editor() else {
             return label("接続を選択してください");
         };
-        if edit.revision != self.state.status["revision"] {
+        if self.mapping_stale(&edit) {
             return label("接続が変更されました。もう一度選択してください。");
         }
         let r = &edit.route;

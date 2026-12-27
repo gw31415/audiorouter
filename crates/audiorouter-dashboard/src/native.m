@@ -1,5 +1,49 @@
 #import <AppKit/AppKit.h>
 extern void ARWake(void);
+// One FIFO for explicit failures. The producer coalesces repeated polling states.
+static __weak NSWindow *ARMainWindow;
+static NSMutableArray<void (^)(void)> *ARFailures;
+static BOOL ARPresenting;
+static void ARNextFailure(void) {
+    if (ARPresenting || !ARFailures.count) return;
+    ARPresenting = YES;
+    void (^next)(void) = ARFailures.firstObject;
+    [ARFailures removeObjectAtIndex:0];
+    dispatch_async(dispatch_get_main_queue(), next);
+}
+static void ARShowFailure(NSWindow *parent, NSString *message) {
+    if (!parent.visible) parent = ARMainWindow;
+    if (!parent) { ARPresenting = NO; ARNextFailure(); return; }
+    // A validation error belongs to the editor, even when its parent is key.
+    // AppKit queues other sheets behind an in-progress confirmation.
+    if ([parent.attachedSheet.identifier isEqual:@"ar.edit"]) parent=parent.attachedSheet;
+    if (!parent.visible || parent.miniaturized || !NSApp.active) {
+        __weak NSWindow *weak = parent;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC/3),dispatch_get_main_queue(),^{
+            ARShowFailure(weak, message);
+        });
+        return;
+    }
+    NSAlert *a = [NSAlert new];
+    a.messageText = message;
+    [a addButtonWithTitle:@"OK"];
+    [a beginSheetModalForWindow:parent completionHandler:^(NSModalResponse response) {
+        ARPresenting = NO;
+        ARNextFailure();
+    }];
+}
+void ARPresentFailure(NSWindow *parent, NSString *message) {
+    if (!message.length) return;
+    if (!ARFailures) ARFailures = [NSMutableArray array];
+    __weak NSWindow *weak = parent;
+    [ARFailures addObject:^{ ARShowFailure(weak, message); }];
+    ARNextFailure();
+}
+void ARReportFailure(void *view, const char *message) {
+    NSWindow *parent = ((__bridge NSView *)view).window ?: NSApp.keyWindow ?: ARMainWindow;
+    ARPresentFailure(parent, [NSString stringWithUTF8String:message]);
+}
+
 // GPUI positions windows relative to the top-left corner of the target screen.
 uint32_t AROpeningScreen(float *rect) {
     NSPoint mouse = NSEvent.mouseLocation;
@@ -21,20 +65,34 @@ uint32_t AROpeningScreen(float *rect) {
 }
 // The GPUI view owns its Metal layer. Keep the glass underneath as a
 // sibling so the patchbay's controls, wires and text are never filtered.
+void AREmit(NSDictionary *event);
 @interface ARBackdrop : NSView
 @end
 @implementation ARBackdrop
+- (void)updateVisibility:(NSNotification *)notification {
+    NSWindow *window = notification.object ?: self.window;
+    BOOL visible = (window.occlusionState & NSWindowOcclusionStateVisible) != 0;
+    AREmit(@{@"dashboardVisible": @(visible)});
+}
+- (void)observeVisibility:(NSWindow *)window {
+    if (!window) return;
+    [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(updateVisibility:)
+        name:NSWindowDidChangeOcclusionStateNotification object:window];
+    [self updateVisibility:nil];
+}
 - (void)updateTransparency:(NSNotification *)notification {
     BOOL reduced = NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceTransparency;
     self.subviews.firstObject.hidden = reduced;
     self.layer.backgroundColor = reduced ? [NSColor colorWithSRGBRed:0.047 green:0.067 blue:0.094 alpha:1].CGColor : nil;
 }
 - (void)dealloc {
+    [NSNotificationCenter.defaultCenter removeObserver:self];
     [NSWorkspace.sharedWorkspace.notificationCenter removeObserver:self];
 }
 @end
 
 void ARInstallBackdrop(void *view) {
+    ARMainWindow = ((__bridge NSView *)view).window;
     NSView *metal = (__bridge NSView *)view;
     NSView *parent = metal.superview;
     if (!parent) return;
@@ -67,6 +125,7 @@ void ARInstallBackdrop(void *view) {
     [NSWorkspace.sharedWorkspace.notificationCenter addObserver:back selector:@selector(updateTransparency:)
         name:NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification object:nil];
     [back updateTransparency:nil];
+    [back observeVisibility:metal.window];
 }
 
 static NSMutableArray *events;
@@ -79,6 +138,67 @@ void AREmit(NSDictionary *event) {
     [events addObject:event];
     ARWake();
 }
+// The token is an opaque generation number, never a pointer to a Rust object.
+void ARDeviceEmit(void *token, const char *json) {
+    if (!token || !json || !NSThread.isMainThread) return;
+    size_t len = strnlen(json, 1048577);
+    if (len > 1048576) return;
+    id e = [NSJSONSerialization JSONObjectWithData:[NSData dataWithBytes:json length:len] options:0 error:nil];
+    if ([e isKindOfClass:NSDictionary.class])
+        AREmit(@{@"deviceToken":@((uintptr_t)token), @"event":e});
+}
+@interface ARPatchTarget : NSObject
+@property(nonatomic, weak) NSWindow *owner;
+@property(nonatomic) NSPoint point;
+@property(nonatomic, strong) NSDictionary *model;
+@property(nonatomic, strong) NSDictionary *choice;
+@end
+@implementation ARPatchTarget
+- (void)choose:(NSMenuItem *)sender {
+    self.choice = sender.representedObject;
+}
+- (void)showMenu {
+    NSWindow *owner = self.owner;
+    if (!owner.isKeyWindow || !owner.isVisible || owner.isMiniaturized || owner.attachedSheet) {
+        AREmit(@{@"context":@YES});
+        return;
+    }
+    NSMenu *menu = [NSMenu new];
+    menu.autoenablesItems = NO;
+    for (NSDictionary *row in self.model[@"items"]) {
+        if ([row isEqual:NSNull.null]) {
+            [menu addItem:NSMenuItem.separatorItem];
+            continue;
+        }
+        NSMenuItem *item = [[NSMenuItem alloc] initWithTitle:row[@"title"]
+            action:@selector(choose:) keyEquivalent:@""];
+        if ([row[@"reason"] isKindOfClass:NSString.class])
+            item.toolTip = row[@"reason"];
+        item.enabled = [row[@"enabled"] boolValue] && [row[@"op"] isKindOfClass:NSString.class];
+        item.state = [row[@"checked"] boolValue] ? NSControlStateValueOn : NSControlStateValueOff;
+        if (item.enabled) {
+            item.target = self;
+            item.representedObject = @{@"context":@YES, @"op":row[@"op"], @"target":self.model[@"target"]};
+        }
+        [menu addItem:item];
+    }
+    [menu popUpMenuPositioningItem:nil atLocation:self.point inView:nil];
+    AREmit(self.choice ?: @{@"context":@YES});
+}
+@end
+
+void ARContextMenu(void *view, const char *data) {
+    ARPatchTarget *handler = [ARPatchTarget new];
+    handler.owner = [(__bridge NSView *)view window];
+    handler.point = NSEvent.mouseLocation;
+    NSData *bytes = [NSData dataWithBytes:data length:strlen(data)];
+    handler.model = [NSJSONSerialization JSONObjectWithData:bytes options:0 error:NULL];
+    // GPUI delivers display-link ticks and foreground tasks via the main
+    // dispatch queue. Start AppKit tracking from a run-loop timer instead,
+    // so the nested tracking loop can continue servicing that queue.
+    [handler performSelector:@selector(showMenu) withObject:nil afterDelay:0];
+}
+
 // The content view owns the button while the router is off. Its target is
 // non-retaining, and neither the window nor a detached button is kept alive.
 @interface ARResumeButton : NSButton
@@ -262,6 +382,13 @@ static void ARPlace(NSPanel *panel, NSWindow *main) {
     }
     if ([s isEqual:_state] && _panel.visible)
         return;
+    BOOL same = _state && [_state[@"target"][0] isEqual:s[@"target"][0]] && [_state[@"target"][1] isEqual:s[@"target"][1]];
+    BOOL stale = [s[@"stale"] boolValue];
+    BOOL notifyStale = stale && ![_state[@"stale"] boolValue];
+    NSScrollView *old = [_panel.contentView isKindOfClass:NSScrollView.class] ? (NSScrollView *)_panel.contentView : nil;
+    CGFloat offset = same && old ? NSMaxY(old.documentView.bounds)-NSMaxY(old.documentVisibleRect) : 0;
+    NSView *focus = [_panel.firstResponder isKindOfClass:NSView.class] ? (NSView *)_panel.firstResponder : nil;
+    id focused = same && [focus isKindOfClass:NSButton.class] ? [(NSButton *)focus cell].representedObject : nil;
     _state = s;
     BOOL device = s[@"rows"] != nil;
     if (!_panel) {
@@ -289,11 +416,18 @@ static void ARPlace(NSPanel *panel, NSWindow *main) {
         height += n[0] * 27;
         if ([s[@"maps"] count] > 1)
             height += 34;
-        if ([s[@"stale"] boolValue])
-            height = 128;
+        // Stale mappings remain visible and disabled until dismissed.
     }
     CGFloat frameHeight = MIN(height, 455);
-    [_panel setContentSize:NSMakeSize(374, frameHeight)];
+    NSPoint top=NSMakePoint(NSMinX(_panel.frame),NSMaxY(_panel.frame));
+    if (_panel.contentView.frame.size.height != frameHeight) {
+        [_panel setContentSize:NSMakeSize(374, frameHeight)];
+        if (_panel.visible) {
+            NSRect screen = (_panel.screen ?: main.screen ?: NSScreen.mainScreen).visibleFrame;
+            top.y = MIN(NSMaxY(screen), MAX(top.y, NSMinY(screen) + NSHeight(_panel.frame)));
+            [_panel setFrameTopLeftPoint:top];
+        }
+    }
     NSView *v = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 374, height)];
     if (height > frameHeight) {
         NSScrollView *scroll = [[NSScrollView alloc] initWithFrame:NSMakeRect(0, 0, 374, frameHeight)];
@@ -301,7 +435,7 @@ static void ARPlace(NSPanel *panel, NSWindow *main) {
         scroll.drawsBackground = NO;
         scroll.documentView = v;
         _panel.contentView = scroll;
-        [v scrollPoint:NSMakePoint(0, height - frameHeight)];
+        [v scrollPoint:NSMakePoint(0, MAX(0,height - frameHeight - offset))];
     } else {
         _panel.contentView = v;
     }
@@ -318,14 +452,15 @@ static void ARPlace(NSPanel *panel, NSWindow *main) {
           return b;
         };
     if (device) {
+        CGFloat y = 9;
         if (!count)
-            put(button(@"配線図から取り除く", @{@"op":@"unpin"}), 9, 12, 352, 32);
-        for (int i = 0; i < count; i++) {
-            NSDictionary *r = s[@"rows"][i];
-            NSButton *b = button([r[@"title"] stringByAppendingString:@"    ›"],
-                                 @{@"op" : @"focus", @"index" : r[@"id"]});
-            b.toolTip = r[@"title"];
-            put(b, 9, 9 + i * 35, 352, 32);
+            put([NSTextField labelWithString:@"接続はありません"], 17, y + 7, 336, 20);
+        for (NSDictionary *row in s[@"rows"]) {
+            NSButton *b = button(row[@"title"], row);
+            b.enabled = !row[@"enabled"] || [row[@"enabled"] boolValue];
+            b.toolTip = row[@"reason"] ?: row[@"title"];
+            put(b, 9, y, 352, 32);
+            y += 35;
         }
     } else {
         NSTextField *title = [NSTextField labelWithString:s[@"title"]];
@@ -337,10 +472,7 @@ static void ARPlace(NSPanel *panel, NSWindow *main) {
             button(existing ? @"接続に戻る" : @"キャンセル", @{@"op" : existing ? @"back" : @"close"});
         cancel.keyEquivalent = @"\e";
         put(cancel, 10, height - 42, 140, 32);
-        if ([s[@"stale"] boolValue]) {
-            put([NSTextField labelWithString:@"接続が変更されました。選び直してください。"], 17, 44, 342,
-                26);
-        } else {
+        {
             CGFloat y = 40;
             if ([s[@"maps"] count] > 1) {
                 NSSegmentedControl *map =
@@ -394,6 +526,14 @@ static void ARPlace(NSPanel *panel, NSWindow *main) {
             put(apply, 217, height - 42, 147, 32);
         }
     }
+    for (NSView *control in v.subviews) {
+        if (stale && [control isKindOfClass:NSControl.class] && !([control isKindOfClass:NSButton.class] && [[(NSButton *)control keyEquivalent] isEqual:@"\e"]))
+            [(NSControl *)control setEnabled:NO];
+        if (focused && [control isKindOfClass:NSButton.class] &&
+            [[(NSButton *)control cell].representedObject isEqual:focused])
+            [_panel makeFirstResponder:control];
+    }
+    if (notifyStale) ARPresentFailure(_panel, @"接続が変更されました。選び直してください。");
     if (!_panel.visible)
         ARPlace(_panel, main);
 }
@@ -401,8 +541,8 @@ static void ARPlace(NSPanel *panel, NSWindow *main) {
 
 @interface ARRoute : NSObject <NSWindowDelegate, NSTextFieldDelegate>
 @property NSPanel *panel;
-@property NSTextField *name, *status, *value, *muteLabel;
-@property NSButton *channels, *permission, *removeRoute;
+@property NSTextField *name, *status, *value, *muteLabel, *scope;
+@property NSButton *channels, *removeRoute;
 @property NSSwitch *mute, *limiter;
 @property NSSlider *slider;
 @property NSDictionary *state;
@@ -422,7 +562,9 @@ static void ARPlace(NSPanel *panel, NSWindow *main) {
         _slider.doubleValue = n;
         _value.doubleValue = n;
     }
-    AREmit(@{@"op" : op, @"target" : _state[@"target"], @"value" : @(n)});
+    if (sender==_limiter) _limiter.state=[_state[@"limiter"] boolValue];
+    AREmit(@{@"op" : op, @"target" : _state[@"target"], @"value" : @(n),
+             @"revision":_state[@"revision"]?:@0});
 }
 - (void)update:(NSDictionary *)s main:(NSWindow *)main {
     if (!s[@"target"]) {
@@ -430,7 +572,7 @@ static void ARPlace(NSPanel *panel, NSWindow *main) {
         return;
     }
     if (!_panel) {
-        _panel = [[NSPanel alloc] initWithContentRect:NSMakeRect(0, 0, 364, 226)
+        _panel = [[NSPanel alloc] initWithContentRect:NSMakeRect(0, 0, 364, 252)
                                             styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable
                                               backing:NSBackingStoreBuffered
                                                 defer:NO];
@@ -453,18 +595,18 @@ static void ARPlace(NSPanel *panel, NSWindow *main) {
         _name = [NSTextField labelWithString:@""];
         _name.font = [NSFont boldSystemFontOfSize:14];
         _name.lineBreakMode = NSLineBreakByTruncatingMiddle;
-        put(_name, 16, 190, 332, 21);
+        put(_name, 16, 216, 332, 21);
         _status = [NSTextField labelWithString:@""];
         _status.textColor = NSColor.secondaryLabelColor;
         _status.font = [NSFont systemFontOfSize:12];
-        put(_status, 16, 170, 332, 18);
-        put([NSTextField labelWithString:@"ゲイン"], 16, 134, 55, 20);
+        put(_status, 16, 196, 332, 18);
+        put([NSTextField labelWithString:@"ゲイン"], 16, 160, 55, 20);
         _slider = [ARSlider new];
         _slider.target = self;
         _slider.action = @selector(fire:);
         _slider.continuous = YES;
         _slider.identifier = @"gain";
-        put(_slider, 70, 134, 182, 22);
+        put(_slider, 70, 160, 182, 22);
         _value = [NSTextField textFieldWithString:@""];
         _value.identifier = @"gain";
         _value.target = self;
@@ -475,33 +617,36 @@ static void ARPlace(NSPanel *panel, NSWindow *main) {
         f.minimumFractionDigits = 1;
         f.maximumFractionDigits = 2;
         _value.formatter = f;
-        put(_value, 260, 133, 60, 24);
-        put([NSTextField labelWithString:@"dB"], 324, 134, 26, 20);
+        put(_value, 260, 159, 60, 24);
+        put([NSTextField labelWithString:@"dB"], 324, 160, 26, 20);
         _muteLabel = [NSTextField labelWithString:@"ミュート"];
-        put(_muteLabel, 16, 98, 70, 20);
-        put([NSTextField labelWithString:@"出力リミッター"], 176, 98, 121, 20);
+        put(_muteLabel, 16, 124, 70, 20);
+        put([NSTextField labelWithString:@"出力リミッター（LIM）"], 141, 124, 165, 20);
         _mute = [NSSwitch new];
         _limiter = [NSSwitch new];
         for (NSSwitch *sw in @[ _mute, _limiter ]) {
             sw.target = self;
             sw.action = @selector(fire:);
             sw.identifier = sw == _mute ? @"mute" : @"limiter";
-            put(sw, sw == _mute ? 87 : 306, 98, 40, 23);
+            put(sw, sw == _mute ? 87 : 306, 124, 40, 23);
         }
+        _scope=[NSTextField labelWithString:@""];
+        _scope.font=[NSFont systemFontOfSize:12];
+        _scope.textColor=NSColor.secondaryLabelColor;
+        _scope.lineBreakMode=NSLineBreakByTruncatingMiddle;
+        put(_scope,16,94,332,19);
         _channels = button(@"", @"channels");
         put(_channels, 10, 52, 344, 32);
-        _permission = button(@"この接続を許可…", @"grant");
-        put(_permission, 10, 10, 170, 32);
         _removeRoute = button(@"接続を削除…", @"remove");
         _removeRoute.contentTintColor = NSColor.systemRedColor;
-        put(_removeRoute, 221, 10, 133, 32);
+        put(_removeRoute, 10, 10, 344, 32);
         [_slider setAccessibilityLabel:@"ゲイン"];
         [_value setAccessibilityLabel:@"ゲイン dB"];
         [_mute setAccessibilityLabel:@"ミュート"];
         [_limiter setAccessibilityLabel:@"出力リミッター"];
     }
-    if (![_state[@"target"] isEqual:s[@"target"]])
-        [_panel endEditingFor:nil];
+    if (![_state[@"target"] isEqual:s[@"target"]] || ![_state[@"revision"] isEqual:s[@"revision"]])
+        [_value abortEditing];
     _state = s;
     _name.stringValue = s[@"name"];
     _name.toolTip = _name.stringValue;
@@ -519,13 +664,20 @@ static void ARPlace(NSPanel *panel, NSWindow *main) {
     _muteLabel.font = muted ? [NSFont boldSystemFontOfSize:13] : [NSFont systemFontOfSize:13];
     _muteLabel.textColor = muted ? NSColor.systemRedColor : NSColor.labelColor;
     _status.textColor = muted ? NSColor.labelColor : NSColor.secondaryLabelColor;
+    _scope.stringValue=s[@"limiterScope"]?:@"";
+    _scope.toolTip=_limiter.toolTip=_scope.stringValue;
     _limiter.state = [s[@"limiter"] boolValue];
     _slider.enabled = _value.enabled = [s[@"gainEnabled"] boolValue];
     _mute.enabled = [s[@"muteEnabled"] boolValue];
     _limiter.enabled = [s[@"limiterEnabled"] boolValue];
+    _slider.toolTip = _value.toolTip = s[@"gainReason"];
+    _mute.toolTip = _muteLabel.toolTip = s[@"muteReason"];
     _channels.title = s[@"channels"];
-    _permission.hidden = ![s[@"approvalRequired"] boolValue];
-    _removeRoute.frame = _permission.hidden ? NSMakeRect(10, 10, 344, 32) : NSMakeRect(221, 10, 133, 32);
+    _channels.enabled = [s[@"channelsEnabled"] boolValue];
+    _channels.toolTip = s[@"channelsReason"];
+    _removeRoute.enabled = [s[@"removeEnabled"] boolValue];
+    _removeRoute.title = s[@"removeTitle"];
+    _removeRoute.toolTip = s[@"removeReason"];
     if (!_panel.visible)
         ARPlace(_panel, main);
 }
@@ -534,9 +686,7 @@ static void ARPlace(NSPanel *panel, NSWindow *main) {
 @property NSPanel *panel;
 @property NSButton *confirm;
 @property BOOL requiresName;
-@property CGFloat baseHeight;
-@property NSTextField *input, *error;
-@property NSPopUpButton *count;
+@property NSTextField *input;
 @property NSDictionary *state;
 @end
 @implementation AREditSheet
@@ -560,25 +710,11 @@ static void ARPlace(NSPanel *panel, NSWindow *main) {
         @"sheet" : @YES,
         @"token" : _state[@"token"],
         @"op" : @"save",
-        @"text" : _input.stringValue,
-        @"channels" : @(_count.indexOfSelectedItem + 1)
+        @"text" : _input.stringValue
     });
 }
 - (void)cancel:(id)sender {
     AREmit(@{@"sheet" : @YES, @"token" : _state[@"token"], @"op" : @"cancel"});
-}
-- (void)remove:(id)sender {
-    NSAlert *alert = [NSAlert new];
-    alert.messageText = _state[@"remove"];
-    alert.alertStyle = NSAlertStyleWarning;
-    [alert addButtonWithTitle:@"キャンセル"];
-    [alert addButtonWithTitle:@"削除"].hasDestructiveAction = YES;
-    NSString *token = _state[@"token"];
-    [alert beginSheetModalForWindow:_panel
-                  completionHandler:^(NSModalResponse result) {
-                    if (result == NSAlertSecondButtonReturn)
-                        AREmit(@{@"sheet" : @YES, @"token" : token, @"op" : @"delete"});
-                  }];
 }
 - (void)update:(NSDictionary *)s main:(NSWindow *)main {
     if (_panel && ![s[@"token"] isEqual:_state[@"token"]]) {
@@ -589,26 +725,17 @@ static void ARPlace(NSPanel *panel, NSWindow *main) {
     }
     if (!s[@"token"])
         return;
-    if (_panel) {
-        _error.stringValue = s[@"error"];
-        _error.toolTip = _error.stringValue;
-        CGFloat lines = MAX(18, ceil([_error.cell cellSizeForBounds:NSMakeRect(0, 0, 370, 500)].height));
-        CGFloat height = _baseHeight + lines - 18;
-        if (_panel.contentView.frame.size.height != height)
-            [_panel setContentSize:NSMakeSize(410, height)];
-        _error.frame = NSMakeRect(20, 45, 370, lines);
-        return;
-    }
+    if (_panel) return;
     _state = s;
-    BOOL device = [s[@"virtual"] boolValue], numeric = [s[@"hint"] length] > 0;
-    _requiresName = device || ([s[@"label"] isEqual:@"プリセット名"] &&
+    BOOL numeric = [s[@"hint"] length] > 0;
+    _requiresName = ([s[@"label"] isEqual:@"プリセット名"] &&
                                [@[@"保存", @"複製"] containsObject:s[@"verb"]]);
-    CGFloat height = device ? 182 : (numeric ? 164 : 144);
-    _baseHeight = height;
+    CGFloat height = numeric ? 150 : 130;
     _panel = [[NSPanel alloc] initWithContentRect:NSMakeRect(0, 0, 410, height)
                                         styleMask:NSWindowStyleMaskTitled
                                           backing:NSBackingStoreBuffered
                                             defer:NO];
+    _panel.identifier=@"ar.edit";
     _panel.releasedWhenClosed = NO;
     NSView *v = _panel.contentView;
     void (^put)(NSView *, CGFloat, CGFloat, CGFloat, CGFloat) =
@@ -622,40 +749,22 @@ static void ARPlace(NSPanel *panel, NSWindow *main) {
     put(title, 20, height - 38, 370, 21);
     NSTextField *label = [NSTextField labelWithString:s[@"label"]];
     label.lineBreakMode = NSLineBreakByTruncatingTail;
-    put(label, 20, height - 71, device ? 110 : 157, 20);
+    put(label, 20, height - 71, 157, 20);
     _input = [NSTextField textFieldWithString:s[@"value"]];
     _input.accessibilityLabel = s[@"label"];
     _input.delegate = self;
     _input.target = self;
     _input.action = @selector(submit:);
     _input.cell.sendsActionOnEndEditing = NO;
-    put(_input, device ? 144 : 177, height - 74, device ? 246 : 213, 24);
+    put(_input, 177, height - 74, 213, 24);
     if (numeric) {
         NSTextField *hint = [NSTextField labelWithString:s[@"hint"]];
         hint.font = [NSFont systemFontOfSize:11];
         hint.textColor = NSColor.secondaryLabelColor;
         put(hint, 20, height - 94, 370, 16);
     }
-    if (device) {
-        put([NSTextField labelWithString:@"チャンネル数"], 20, height - 105, 120, 20);
-        _count = [[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO];
-        for (int i = 1; i <= 16; i++)
-            [_count addItemWithTitle:[NSString stringWithFormat:@"%d ch", i]];
-        [_count selectItemAtIndex:[s[@"channels"] integerValue] - 1];
-        _count.accessibilityLabel = @"チャンネル数";
-        put(_count, 141, height - 112, 106, 29);
-    }
     for (NSView *field in v.subviews)
         field.autoresizingMask = NSViewMinYMargin;
-    _error = [NSTextField wrappingLabelWithString:@""];
-    _error.font = [NSFont systemFontOfSize:12];
-    _error.textColor = NSColor.systemRedColor;
-    put(_error, 20, 45, 370, 18);
-    if ([s[@"remove"] length]) {
-        NSButton *remove = [NSButton buttonWithTitle:@"削除…" target:self action:@selector(remove:)];
-        remove.contentTintColor = NSColor.systemRedColor;
-        put(remove, 12, 12, 85, 31);
-    }
     NSButton *cancel = [NSButton buttonWithTitle:@"キャンセル" target:self action:@selector(cancel:)];
     cancel.keyEquivalent = @"\e";
     _confirm = [NSButton buttonWithTitle:s[@"verb"] target:self action:@selector(submit:)];
@@ -680,6 +789,7 @@ void ARSync(void *view, const char *json) {
                                                                                 length:strlen(json)]
                                                          options:0
                                                            error:NULL];
+    ARMainWindow = main;
     ARUpdateResume((__bridge NSView *)view, data[@"resume"]);
     static ARRoute *route;
     if (!route)

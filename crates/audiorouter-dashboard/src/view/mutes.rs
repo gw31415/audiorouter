@@ -23,6 +23,9 @@ fn target(status: &Value, id: &str) -> Option<Value> {
     let i = list(&snapshot["routes"])
         .iter()
         .position(|r| r["id"] == id)?;
+    if route_access::access(snapshot, i, false).mute.is_some() {
+        return None;
+    }
     let route = &graph["routes"][i];
     let endpoints = ["from", "to"].map(|side| {
         let alias = &route[side];
@@ -50,7 +53,7 @@ impl Dashboard {
             return;
         }
         if let Err(error) = self.live.mutes.finish(reply, next, &self.tx) {
-            self.message = error;
+            crate::failure::report(None, &error);
             return;
         }
         // Mouse-down may precede the first response while mouse-up follows it.
@@ -76,7 +79,7 @@ impl Mutes {
             return Ok(());
         };
         let generation = &status["data"]["snapshot"]["selection_generation"];
-        let args = json!({"id":m.id,"set":{"mute":m.mute},"selection_generation":generation});
+        let args = json!({"id":m.id,"set":{"mute":m.mute},"selection_generation":generation,"inventory_generation":status["data"]["inventory_generation"]});
         if tx
             .try_send(("route.set".into(), args, status["revision"].clone()))
             .is_err()

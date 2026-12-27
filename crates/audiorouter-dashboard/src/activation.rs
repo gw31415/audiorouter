@@ -82,18 +82,29 @@ fn processor(id: &str) -> io::Result<String> {
 
 fn parse_menu(value: Value) -> io::Result<Value> {
     let key = strval(&value["action"]);
+    if key == "device_options" {
+        if ["provider", "uid"].iter().all(|k| {
+            value[*k].as_str().is_some_and(|v| {
+                !v.trim().is_empty() && v.len() <= 1024 && !v.chars().any(char::is_control)
+            })
+        }) {
+            return Ok(value);
+        }
+        return Err(io::Error::other("invalid device target"));
+    }
     let allowed = matches!(
         key,
         "virtuals"
+            | "devices"
             | "settings"
             | "bottom"
             | "pick"
-            | "startup"
-            | "set-startup"
             | "rename"
             | "delete"
             | "auto"
+            | "capture"
             | "fields"
+            | "manage-presets"
             | "overwrite"
             | "save"
             | "reset"
@@ -107,12 +118,10 @@ fn parse_menu(value: Value) -> io::Result<Value> {
             | "scene"
     );
     if !allowed
-        || (key != "quit-ui" && !value["revision"].is_u64())
-        || (matches!(key, "rename" | "delete" | "set-startup")
-            && !matches!(strval(&value["mode"]), "preset" | "scene")
-            && !(key == "set-startup" && value["mode"] == "auto"))
-        || ((matches!(key, "preset" | "scene" | "rename" | "delete")
-            || (key == "set-startup" && value["mode"] != "auto"))
+        || (!matches!(key, "quit-ui" | "bottom") && !value["revision"].is_u64())
+        || (matches!(key, "rename" | "delete")
+            && !matches!(strval(&value["mode"]), "preset" | "scene"))
+        || (matches!(key, "preset" | "scene" | "rename" | "delete")
             && processor(strval(&value["id"])).is_err())
     {
         return Err(io::Error::other("invalid menu action"));
@@ -264,7 +273,10 @@ pub(super) fn listen(handle: WindowHandle<Dashboard>, rx: Requests, cx: &mut App
                         .is_err()
                         && id.is_some()
                     {
-                        this.message = "操作が混み合っています。もう一度操作してください。".into();
+                        crate::failure::report(
+                            None,
+                            "操作が混み合っています。もう一度操作してください。",
+                        );
                     }
                     cx.notify();
                 })
@@ -277,9 +289,49 @@ pub(super) fn listen(handle: WindowHandle<Dashboard>, rx: Requests, cx: &mut App
     .detach();
 }
 
+fn owner<'a>(catalog: &'a Value, provider: &str, uid: &str) -> Option<&'a Value> {
+    let p = view::group::provider(catalog, uid)?;
+    (p["id"] == provider
+        && list(&p["devices"])
+            .iter()
+            .filter(|d| d["uid"] == uid)
+            .count()
+            == 1)
+        .then_some(p)
+}
+
+pub(super) fn valid_target(catalog: &Value, provider: &str, uid: &str) -> bool {
+    #[cfg(target_os = "macos")]
+    return owner(catalog, provider, uid).is_some_and(signed_ui::allowed);
+    #[cfg(not(target_os = "macos"))]
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[::core::prelude::v1::test]
+    fn device_navigation_requires_unique_provider_and_uid() {
+        let req = json!({"action":"device_options","provider":"p","uid":"u"});
+        assert!(parse_menu(req.clone()).is_ok());
+        for bad in [json!(""), json!("u\n"), Value::Null] {
+            for field in ["provider", "uid"] {
+                let mut invalid = req.clone();
+                invalid[field] = bad.clone();
+                assert!(parse_menu(invalid).is_err());
+            }
+        }
+        let mut catalog = json!({"providers":[{"id":"p","devices":[{"uid":"u","name":"v"}]}]});
+        assert!(owner(&catalog, "p", "u").is_some());
+        assert!(owner(&catalog, "q", "u").is_none());
+        assert!(owner(&catalog, "p", "v").is_none());
+        catalog["providers"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"id":"q","devices":[{"uid":"u"}]}));
+        assert!(owner(&catalog, "p", "u").is_none());
+    }
+
     #[::core::prelude::v1::test]
     fn accepts_only_processor_or_focus() {
         assert_eq!(args(&[]).unwrap(), None);
@@ -307,6 +359,7 @@ mod tests {
             Some(json!({"action":"settings","revision":1})),
             Some(json!({"action":"off","revision":1})),
             Some(json!({"action":"resume-wiring","revision":1})),
+            Some(json!({"action":"bottom"})),
             Some(json!({"action":"quit-ui"})),
             None,
         ] {
@@ -355,9 +408,11 @@ pub(super) fn install_menu(handle: WindowHandle<Dashboard>, cx: &mut App) {
                         | "dashboard"
                         | "bottom"
                         | "virtuals"
+                        | "devices"
                         | "pick"
-                        | "startup"
+                        | "capture"
                         | "fields"
+                        | "manage-presets"
                 ) {
                     let _ = updates.try_send(Update::Activate(action));
                 } else if tx
@@ -391,13 +446,24 @@ pub(super) fn dispatch(parent: AnyWindowHandle, value: Value, cx: &mut Context<D
                     return;
                 }
                 "virtuals" => ActionSpec::Panel("virtuals"),
+                "devices" => ActionSpec::Panel("devices"),
                 "settings" => ActionSpec::Panel("settings"),
                 "bottom" => ActionSpec::Panel("bottom"),
                 "pick" => ActionSpec::Panel("pick"),
-                "startup" => ActionSpec::Panel("startup"),
+                "capture" => ActionSpec::Panel("capture"),
+                #[cfg(target_os = "macos")]
+                "manage-presets" => {
+                    cx.activate(true);
+                    ui.open_presets();
+                    cx.notify();
+                    return;
+                }
                 "fields" => ActionSpec::Panel("preset"),
                 _ if !fresh => {
-                    ui.message = "設定が変更されました。メニューを開き直してください。".into();
+                    crate::failure::report(
+                        None,
+                        "設定が変更されました。メニューを開き直してください。",
+                    );
                     cx.notify();
                     return;
                 }
@@ -419,13 +485,6 @@ pub(super) fn dispatch(parent: AnyWindowHandle, value: Value, cx: &mut Context<D
                     }
                     ActionSpec::Connect(a, b)
                 }
-                "set-startup" if value["mode"] == "auto" => {
-                    call("startup.set", json!({"id":"auto"}))
-                }
-                "set-startup" => call(
-                    "startup.set",
-                    json!({"mode":value["mode"],"id":value["id"]}),
-                ),
                 "rename" if value["mode"] == "scene" => ask(
                     "scene.rename",
                     json!({"id":value["id"]}),

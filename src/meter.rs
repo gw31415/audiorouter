@@ -410,7 +410,7 @@ fn fixed_to_lin(x: usize) -> f32 {
 ///
 /// Contains per-device-channel meters that the TUI reads. Each entry is
 /// keyed by direction, device alias and channel.
-#[derive(Debug, Ord, PartialOrd, PartialEq, Eq)]
+#[derive(Clone, Debug, Ord, PartialOrd, PartialEq, Eq)]
 pub struct MeterKey {
     pub alias: String,
     pub channel: usize,
@@ -435,32 +435,14 @@ pub struct MeterBank {
 }
 
 impl MeterBank {
-    // Per-app streams have independent clocks. Report the strongest observed
-    // peak and combined RMS power for each logical input channel. The actual
-    // post-mix levels (including any clipping) remain on the output meter.
     pub fn logical_levels(
         &self,
         detail: bool,
     ) -> std::collections::BTreeMap<MeterKey, MeterSnapshot> {
-        let mut levels = std::collections::BTreeMap::new();
-        for (key, meter) in &self.meters {
-            let alias = if crate::app_capture::private_uid(&key.alias).is_some() {
-                crate::app_capture::SOURCE
-            } else {
-                &key.alias
-            };
-            let value = meter.read(detail);
-            levels
-                .entry(MeterKey::new(alias, key.channel, key.input))
-                .and_modify(|level: &mut MeterSnapshot| {
-                    level.peak = level.peak.max(value.peak);
-                    level.peak_hold = level.peak_hold.max(value.peak_hold);
-                    level.rms = level.rms.hypot(value.rms);
-                    level.clipped |= value.clipped;
-                })
-                .or_insert(value);
-        }
-        levels
+        self.meters
+            .iter()
+            .map(|(key, meter)| (key.clone(), meter.read(detail)))
+            .collect()
     }
 
     pub fn monitor_label(&self) -> &'static str {
@@ -662,25 +644,6 @@ mod tests {
         writer
             .history()
             .record::<false>(data.iter().copied(), data.len());
-    }
-
-    #[test]
-    fn private_app_levels_share_one_meter_per_channel() {
-        let mut bank = MeterBank::empty();
-        let mut writers = vec![];
-        for (suffix, value) in [("a", 0.3), ("b", 0.4)] {
-            let alias = format!("app:{}{}", crate::app_capture::PRIVATE_PREFIX, suffix);
-            let meter = Arc::new(ChannelMeter::new());
-            let writer = meter.claim(false).unwrap();
-            update(&writer, &[value; 256]);
-            bank.meters.push((MeterKey::new(&alias, 1, true), meter));
-            writers.push(writer);
-        }
-        let levels = bank.logical_levels(false);
-        assert_eq!(levels.len(), 1);
-        let level = &levels[&MeterKey::new(crate::app_capture::SOURCE, 1, true)];
-        assert!((level.rms - 0.5).abs() < 0.002);
-        assert!((level.peak - 0.4).abs() < 0.002);
     }
 
     #[test]

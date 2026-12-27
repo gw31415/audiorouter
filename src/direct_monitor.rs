@@ -49,6 +49,10 @@ struct Status {
 }
 
 impl Status {
+    fn idle(&self) -> bool {
+        !self.enabled && self.advance == 0 && self.blocks == 0
+    }
+
     fn parse(packet: &[u8]) -> Option<Self> {
         if packet.len() != 16 || &packet[..4] != b"DM02" {
             return None;
@@ -147,87 +151,165 @@ fn request(id: u32, enable: bool) -> bool {
     }
 }
 
+#[derive(Default, Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Endpoint {
+    pub id: u32,
+    pub uid: String,
+    pub driver: String,
+    pub rate: u32,
+    pub channels: u32,
+    pub inline: bool,
+    direct: bool,
+}
+
+impl Endpoint {
+    fn current(&self) -> bool {
+        device_id(&self.uid) == Some(self.id)
+            && crate::audio::inline_monitor::provider(self.id).as_ref() == Some(&self.driver)
+            && advertises(self.id, MONITOR.mSelector)
+            && unsafe { AudioObjectHasProperty(self.id, NonNull::from(&MONITOR)) }
+    }
+}
+
+pub(crate) type MonitorPlan = std::collections::BTreeMap<String, Endpoint>;
+
+pub(crate) fn prepare(
+    plan: &ValidatedConfig,
+    devices: &ResolvedAudioDevices,
+    controls: &crate::provider::RouteControls,
+) -> MonitorPlan {
+    let mut result = MonitorPlan::new();
+    for dev in devices.devices.values() {
+        let (Some(input), Some(output), Some(rx), Some(tx)) = (
+            &dev.input,
+            &dev.output,
+            &dev.input_config,
+            &dev.output_config,
+        ) else {
+            continue;
+        };
+        let routes = plan
+            .routes
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| devices.route_enabled(*i))
+            .map(|(_, r)| (r.from.as_str(), r.to.as_str()));
+        if !is_bridge(&dev.alias, routes) || rx.config.sample_rate() != tx.config.sample_rate() {
+            continue;
+        }
+        let (Ok(uid), Ok(target)) = (input.id(), output.id()) else {
+            continue;
+        };
+        if uid != target {
+            continue;
+        }
+        let Some(id) = device_id(uid.id()) else {
+            continue;
+        };
+        let Some(driver) = crate::audio::inline_monitor::provider(id) else {
+            continue;
+        };
+        let shared = controls.get(&format!("id:{uid}")).is_some_and(|c| c.shared);
+        let inline = !shared
+            && rx.config.channels() == tx.config.channels()
+            && rx.config.sample_format() == cpal::SampleFormat::F32
+            && tx.config.sample_format() == cpal::SampleFormat::F32
+            && crate::audio::inline_monitor::virtual_transport(id);
+        let direct = rx.frames == tx.frames
+            && advertises(id, MONITOR.mSelector)
+            && crate::inline_loader::timing_driver(uid.id(), &driver);
+        result.insert(
+            dev.alias.clone(),
+            Endpoint {
+                id,
+                uid: uid.id().to_owned(),
+                driver,
+                inline,
+                rate: rx.config.sample_rate(),
+                channels: rx.config.channels().into(),
+                direct,
+            },
+        );
+    }
+    result
+}
+
 pub struct Monitor {
-    id: u32,
+    endpoint: Endpoint,
     alias: String,
+    requested: bool,
     blocks: u32,
     advance: u32,
 }
 
 impl Monitor {
-    pub fn reconcile(
-        previous: &mut Vec<Self>,
-        plan: &ValidatedConfig,
-        devices: &ResolvedAudioDevices,
-    ) {
+    pub fn reconcile(previous: &mut Vec<Self>, plan: &MonitorPlan) {
         let mut monitors = Vec::new();
-        for dev in devices.devices.values() {
-            let (Some(input), Some(output), Some(rx), Some(tx)) = (
-                &dev.input,
-                &dev.output,
-                &dev.input_config,
-                &dev.output_config,
-            ) else {
-                continue;
-            };
-            let routes = plan
-                .routes
-                .iter()
-                .enumerate()
-                .filter(|(i, _)| devices.route_enabled(*i))
-                .map(|(_, r)| (r.from.as_str(), r.to.as_str()));
-            if !is_bridge(&dev.alias, routes)
-                || rx.config.sample_rate() != tx.config.sample_rate()
-                || rx.frames != tx.frames
+        for (alias, endpoint) in plan {
+            if !endpoint.direct
+                || monitors
+                    .iter()
+                    .any(|m: &Monitor| m.endpoint.id == endpoint.id)
             {
                 continue;
             }
-            let (Ok(uid), Ok(target)) = (input.id(), output.id()) else {
+            if let Some(index) = previous.iter().position(|m| {
+                m.endpoint.id == endpoint.id
+                    && m.endpoint.uid == endpoint.uid
+                    && m.endpoint.driver == endpoint.driver
+            }) {
+                let mut m = previous.swap_remove(index);
+                m.alias = alias.clone();
+                monitors.push(m);
                 continue;
+            }
+            let mut monitor = Self {
+                endpoint: endpoint.clone(),
+                alias: alias.clone(),
+                requested: false,
+                blocks: 0,
+                advance: 0,
             };
-            if uid != target {
-                continue;
-            }
-            let Some(id) = device_id(uid.id()) else {
-                continue;
-            };
-            if let Some(index) = previous.iter().position(|monitor| monitor.id == id) {
-                monitors.push(previous.swap_remove(index));
-                continue;
-            }
-            // SAFETY: a global address on a live device. Unsupported devices
-            // are never written to, even if the selector happens to collide.
-            if !unsafe { AudioObjectHasProperty(id, NonNull::from(&MONITOR)) }
-                || !advertises(id, MONITOR.mSelector)
-            {
-                continue;
-            }
-            if !matches!(
-                read(id),
-                Some(Status {
-                    enabled: false,
-                    advance: 0,
-                    blocks: 0
-                })
-            ) {
-                continue;
-            }
-            if request(id, true) {
-                tracing::debug!(alias = dev.alias, "requested direct monitor");
-                monitors.push(Self {
-                    id,
-                    alias: dev.alias.clone(),
-                    blocks: 0,
-                    advance: 0,
-                });
-            }
+            monitor.try_start();
+            monitors.push(monitor);
         }
         *previous = monitors;
     }
 
+    fn try_start(&mut self) {
+        let e = &self.endpoint;
+        if e.current()
+            && read(e.id).is_some_and(|status| status.idle())
+            && crate::audio::inline_monitor::exclusive_device(e.id) == Some(true)
+            && e.current()
+        {
+            self.requested = request(e.id, true);
+        }
+    }
+
     pub fn poll(&mut self) -> bool {
+        if !self.requested {
+            self.try_start();
+            return false;
+        }
+        if !self.endpoint.current() {
+            return false;
+        }
+        // DM02 is global on older drivers. Observe late joiners, never
+        // toggle timestamps in the middle of a shared session.
+        let exclusive = crate::audio::inline_monitor::exclusive_device(self.endpoint.id);
+        tracing::trace!(?exclusive, alias = self.alias, "direct monitor ownership");
+        self.observe(read(self.endpoint.id))
+    }
+
+    fn observe(&mut self, status: Option<Status>) -> bool {
         let mut advance = 0;
-        if let Some(status) = read(self.id) {
+        if let Some(status) = status {
+            // HAL may reset without changing IDs. Retry through the full
+            // ownership and exclusivity checks on the next poll only.
+            if status.idle() {
+                self.requested = false;
+            }
             let blocks = status.blocks.wrapping_sub(self.blocks);
             self.blocks = status.blocks;
             if status.enabled && blocks > 0 {
@@ -249,13 +331,45 @@ impl Monitor {
 
 impl Drop for Monitor {
     fn drop(&mut self) {
-        request(self.id, false);
+        if self.requested && self.endpoint.current() && read(self.endpoint.id).is_some() {
+            request(self.endpoint.id, false);
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_explicit_idle_rearms_direct_after_hal_reset() {
+        let mut monitor = Monitor {
+            endpoint: Endpoint::default(),
+            alias: "fx".into(),
+            requested: true,
+            blocks: 50,
+            advance: 15,
+        };
+        assert!(!monitor.observe(None));
+        assert!(monitor.requested);
+        for (enabled, advance, blocks) in
+            [(true, 0, 0), (true, 0, 51), (false, 15, 0), (false, 0, 1)]
+        {
+            assert!(!monitor.observe(Some(Status {
+                enabled,
+                advance,
+                blocks
+            })));
+            assert!(monitor.requested);
+        }
+        assert!(!monitor.observe(Some(Status {
+            enabled: false,
+            advance: 0,
+            blocks: 0
+        })));
+        assert!(!monitor.requested);
+        assert_eq!((monitor.advance, monitor.blocks), (0, 0));
+    }
+
     #[test]
     fn requires_both_directions_and_ignores_self_routes() {
         let bridge = |edges: &[(&str, &str)]| is_bridge("fx", edges.iter().copied());

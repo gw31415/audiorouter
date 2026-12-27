@@ -1,5 +1,6 @@
 #import <AppKit/AppKit.h>
 #import <objc/runtime.h>
+#import "native_management.h"
 
 // NSPopUpButtonCell can change its represented object with the selection.
 // Keep the binding on the control itself for the lifetime of this form row.
@@ -53,6 +54,10 @@ extern void AREmit(NSDictionary *);
 - (void)mouseUp:(NSEvent *)event {
     if (!_tracking) return;
     _tracking = NO;
+    if ([_context[@"manager"] boolValue]) {
+        [self sendAction:self.action to:self.target];
+        return;
+    }
     AREmit(@{@"preset":@YES,@"op":@"end"});
 }
 @end
@@ -61,13 +66,17 @@ extern void AREmit(NSDictionary *);
 @implementation ARParameterList
 - (BOOL)isFlipped { return YES; }
 @end
-@interface ARPreset : NSObject<NSWindowDelegate>
+@interface ARPreset : NSObject<NSWindowDelegate,NSTableViewDataSource,NSTableViewDelegate,NSSplitViewDelegate>
+@property NSTableView *table;
+@property NSButton *remove;
+@property NSTextField *heading;
+@property BOOL loading;
 @property NSPanel *panel;
 @property NSScrollView *scroll;
 @property NSDictionary *state;
 @property NSArray *schema;
 @property NSMutableDictionary<NSString *,ARParameterSlider *> *sliders;
-@property NSTextField *message;
+@property NSTextField *empty;
 @end
 
 static NSString *text(id v) { return [v isKindOfClass:NSString.class] ? v : @""; }
@@ -79,6 +88,103 @@ static NSString *number(double value, NSDictionary *field) {
     return [NSString stringWithFormat:@"%.10g %@",value,text(field[@"unit"])];
 }
 @implementation ARPreset
+- (NSInteger)numberOfRowsInTableView:(NSTableView *)table {
+    return [_state[@"rows"] count];
+}
+- (NSView *)tableView:(NSTableView *)table viewForTableColumn:(NSTableColumn *)column row:(NSInteger)i {
+    NSDictionary *row = _state[@"rows"][i];
+    NSString *label = row[@"label"];
+    return ARManagementCell(table,column,label,@"");
+}
+- (void)tableViewSelectionDidChange:(NSNotification *)note {
+    NSInteger i = _table.selectedRow;
+    if (_loading || i < 0 || i >= [_state[@"rows"] count]) return;
+    NSArray *key = _state[@"rows"][i][@"key"];
+    if ([key isEqual:_state[@"target"][0]]) return;
+    _remove.enabled = NO;
+    _scroll.hidden = YES;
+    AREmit(@{@"preset":@YES,@"target":_state[@"target"],@"op":@"select",@"key":key});
+}
+- (void)removePreset:(id)sender {
+    NSArray *target = _state[@"target"];
+    NSAlert *alert = [NSAlert new];
+    alert.messageText = [NSString stringWithFormat:@"プリセット「%@」を削除しますか？",_state[@"item"][@"label"]];
+    [alert addButtonWithTitle:@"削除"].hasDestructiveAction = YES;
+    [alert addButtonWithTitle:@"キャンセル"];
+    [alert beginSheetModalForWindow:_panel completionHandler:^(NSModalResponse response) {
+        if (response == NSAlertFirstButtonReturn)
+            AREmit(@{@"preset":@YES,@"target":target,@"op":@"delete"});
+    }];
+}
+- (void)buildManager {
+    [_panel setContentSize:NSMakeSize(728,470)];
+    _panel.contentMinSize = NSMakeSize(610,320);
+    _panel.contentView = [[ARParameterList alloc] initWithFrame:_panel.contentView.bounds];
+    _panel.title = @"プリセットを管理";
+    _panel.identifier = @"ar.preset.manager";
+    _panel.floatingPanel = NO;
+    _panel.hidesOnDeactivate = NO;
+    NSSplitView *split = ARManagementSplit(_panel.contentView,self);
+    NSView *left = split.subviews[0], *right = split.subviews[1];
+    CGFloat w = NSWidth(right.bounds), h = NSHeight(right.bounds);
+    NSScrollView *list = [[NSScrollView alloc] initWithFrame:NSMakeRect(0,0,NSWidth(left.bounds),h-26)];
+    list.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+    list.hasVerticalScroller = YES;
+    list.autohidesScrollers = YES;
+    list.drawsBackground = NO;
+    _table = [[NSTableView alloc] initWithFrame:list.bounds];
+    NSTableColumn *column = [[NSTableColumn alloc] initWithIdentifier:@"name"];
+    column.width = NSWidth(list.bounds);
+    [_table addTableColumn:column];
+    ARManagementTable(_table);
+    _table.accessibilityLabel = @"プリセット";
+    _panel.initialFirstResponder = _table;
+    _table.allowsEmptySelection = NO;
+    _table.delegate = self;
+    _table.dataSource = self;
+    list.documentView = _table;
+    [left addSubview:list];
+    [_table sizeToFit];
+    _remove = ARManagementBar(left,NO,self,@selector(removePreset:)).lastObject;
+    _remove.accessibilityLabel = @"プリセットを削除";
+    _heading = [NSTextField labelWithString:@""];
+    _heading.font = [NSFont boldSystemFontOfSize:15];
+    _heading.lineBreakMode = NSLineBreakByTruncatingTail;
+    _heading.frame = NSMakeRect(20,17,w-40,20);
+    _heading.autoresizingMask = NSViewWidthSizable;
+    [right addSubview:_heading];
+    _scroll.frame = NSMakeRect(2,48,w-10,h-60);
+    _scroll.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+    _scroll.drawsBackground = NO;
+    [right addSubview:_scroll];
+    _empty.frame = NSMakeRect(20,52,w-40,35);
+    _empty.autoresizingMask = NSViewWidthSizable;
+    _empty.lineBreakMode = NSLineBreakByTruncatingTail;
+    [right addSubview:_empty];
+    [split adjustSubviews];
+}
+- (CGFloat)splitView:(NSSplitView *)split constrainMinCoordinate:(CGFloat)min ofSubviewAt:(NSInteger)i { return 190; }
+- (CGFloat)splitView:(NSSplitView *)split constrainMaxCoordinate:(CGFloat)max ofSubviewAt:(NSInteger)i { return NSWidth(split.bounds)-420; }
+- (BOOL)splitView:(NSSplitView *)split shouldAdjustSizeOfSubview:(NSView *)view { return view == split.subviews.lastObject; }
+- (BOOL)splitView:(NSSplitView *)split canCollapseSubview:(NSView *)view { return NO; }
+- (void)showItem:(NSDictionary *)item {
+    _loading = YES;
+    [_table reloadData];
+    NSInteger index = [_state[@"rows"] indexOfObject:item];
+    if (index != NSNotFound) {
+        [_table selectRowIndexes:[NSIndexSet indexSetWithIndex:index] byExtendingSelection:NO];
+        [_table scrollRowToVisible:index];
+    }
+    _loading = NO;
+    _heading.stringValue = [item[@"key"][0] isEqual:@"preset"]
+        ? [item[@"label"] stringByAppendingString:@"（一時変更）"] : item[@"label"];
+    _heading.toolTip = [item[@"key"][0] isEqual:@"scene"] ? @"保存値を編集します。一時的な変更は保持されます。" :
+        [item[@"key"][0] isEqual:@"preset"] ? @"定義の調整は一時的です。" : @"";
+    _empty.stringValue = text(_state[@"message"]);
+    _empty.toolTip = _empty.stringValue;
+    _remove.enabled = [item[@"remove"] boolValue];
+    _remove.toolTip = _remove.enabled ? @"プリセットを削除" : @"使用中のため削除できません";
+}
 - (void)windowWillClose:(NSNotification *)notification {
     AREmit(@{@"preset":@YES,@"op":@"close"});
 }
@@ -89,6 +195,26 @@ static NSString *number(double value, NSDictionary *field) {
     NSMutableDictionary *e = [action mutableCopy];
     e[@"preset"] = @YES;
     e[@"target"] = _state[@"target"];
+    if ([_state[@"manager"] boolValue] && [action[@"op"] isEqual:@"edit"]) {
+        for (NSDictionary *field in _state[@"fields"]) {
+            if (![field[@"id"] isEqual:e[@"id"]]) continue;
+            NSAlert *alert = [NSAlert new];
+            alert.messageText = field[@"label"];
+            NSTextField *input = [NSTextField textFieldWithString:[field[@"value"] description]];
+            input.frame = NSMakeRect(0,0,260,24);
+            alert.accessoryView = input;
+            [alert addButtonWithTitle:@"OK"];
+            [alert addButtonWithTitle:@"キャンセル"];
+            alert.window.initialFirstResponder = input;
+            [alert beginSheetModalForWindow:_panel completionHandler:^(NSModalResponse response) {
+                if (response != NSAlertFirstButtonReturn) return;
+                e[@"op"] = @"text";
+                e[@"value"] = input.stringValue;
+                AREmit(e);
+            }];
+            return;
+        }
+    }
     if ([control isKindOfClass:NSPopUpButton.class]) {
         NSInteger i = [(NSPopUpButton *)control indexOfSelectedItem];
         if (i<0) return;
@@ -111,6 +237,7 @@ static NSString *number(double value, NSDictionary *field) {
         }
         s.doubleValue = n;
         s.readout.title = number(n,f);
+        if (s.tracking && [_state[@"manager"] boolValue]) return;
         e[@"value"] = @(n);
         e[@"tracking"] = s.tracking ? @YES : @NO;
     } else if ([action[@"op"] isEqual:@"boolean"] || [action[@"op"] isEqual:@"multi"]) {
@@ -140,17 +267,28 @@ static NSString *number(double value, NSDictionary *field) {
         return;
     }
     if ([_state isEqual:state]) return;
+    BOOL manager = [state[@"manager"] boolValue];
+    if (_panel && manager != (_table != nil)) {
+        [_panel orderOut:nil];
+        _panel.delegate = nil;
+        _panel = nil;
+        _table = nil;
+        _state = nil;
+        _schema = nil;
+    }
     BOOL opening = !_state;
+    if (manager && !opening && state[@"presentation"] &&
+        ![state[@"presentation"] isEqual:_state[@"presentation"]]) {
+        [_panel makeKeyAndOrderFront:nil];
+    }
     _state = state;
     NSArray *fields = state[@"fields"];
-    CGFloat contentHeight = fields.count ? 16 : 6;
+    CGFloat contentHeight = fields.count ? 16 : 54;
     for (NSDictionary *f in fields) contentHeight += rowHeight(f);
-    NSString *message = fields.count ? text(state[@"message"]) : @"調整できる項目がありません。";
-    CGFloat footer = message.length ? 32 : 0;
-    CGFloat height = MIN(500,contentHeight + footer);
+    CGFloat height = MIN(500,contentHeight);
     if (!_panel) {
         _panel = [[NSPanel alloc] initWithContentRect:NSMakeRect(0,0,398,height)
-            styleMask:NSWindowStyleMaskClosable|NSWindowStyleMaskTitled
+            styleMask:NSWindowStyleMaskClosable|NSWindowStyleMaskTitled|(manager ? NSWindowStyleMaskResizable | NSWindowStyleMaskMiniaturizable : 0)
             backing:NSBackingStoreBuffered defer:NO];
         _panel.identifier = @"ar.preset";
         _panel.title = @"現在のプリセット";
@@ -159,22 +297,23 @@ static NSString *number(double value, NSDictionary *field) {
         _panel.hidesOnDeactivate = YES;
         _scroll = [NSScrollView new];
         _scroll.hasVerticalScroller = YES;
+        _scroll.autohidesScrollers = YES;
         [_panel.contentView addSubview:_scroll];
-        _message = [NSTextField labelWithString:@""];
-        _message.lineBreakMode = NSLineBreakByTruncatingTail;
-        _message.textColor = NSColor.secondaryLabelColor;
-        _message.frame = NSMakeRect(16,6,365,21);
-        [_panel.contentView addSubview:_message];
+        _empty = [NSTextField labelWithString:@"調整できる項目がありません。"];
+        _empty.textColor = NSColor.secondaryLabelColor;
+        _empty.frame = NSMakeRect(18,16,362,21);
+        [_panel.contentView addSubview:_empty];
+        if (manager) [self buildManager];
     }
-    _message.stringValue = message;
-    _message.hidden = !message.length;
-    if (_panel.contentView.bounds.size.height != height) {
+    _empty.hidden = fields.count > 0;
+    _scroll.hidden = !fields.count;
+    if (manager) [self showItem:state[@"item"]];
+    else if (_panel.contentView.bounds.size.height != height) {
         NSPoint origin = NSMakePoint(NSMinX(_panel.frame), NSMaxY(_panel.frame));
         [_panel setContentSize:NSMakeSize(398,height)];
         [_panel setFrameTopLeftPoint:origin];
     }
-    _scroll.frame = NSMakeRect(0,footer,398,height-footer);
-    _message.toolTip = _message.stringValue;
+    if (!manager) _scroll.frame = NSMakeRect(0,0,398,height);
     NSMutableArray *schema = [NSMutableArray arrayWithObject:state[@"target"][0]];
     for (NSDictionary *f in fields) {
         NSMutableDictionary *row = [f mutableCopy];
@@ -184,10 +323,11 @@ static NSString *number(double value, NSDictionary *field) {
         [schema addObject:row];
     }
     if (![_schema isEqual:schema]) {
+        BOOL resetScroll = ![_schema.firstObject isEqual:schema.firstObject];
         _schema = schema;
         _sliders = [NSMutableDictionary dictionary];
 
-        NSPoint offset = opening ? NSZeroPoint : _scroll.contentView.bounds.origin;
+        NSPoint offset = opening || resetScroll ? NSZeroPoint : _scroll.contentView.bounds.origin;
         NSView *doc = [[ARParameterList alloc] initWithFrame:NSMakeRect(0,0,378,contentHeight)];
         _scroll.documentView = doc;
         CGFloat y = 10;
@@ -232,7 +372,7 @@ static NSString *number(double value, NSDictionary *field) {
                         NSURL *url = [NSWorkspace.sharedWorkspace URLForApplicationWithBundleIdentifier:key];
                         if (absent && url) {
                             NSString *display = [NSFileManager.defaultManager displayNameAtPath:url.path].stringByDeletingPathExtension;
-                            label = [display stringByAppendingString:@"（未起動）"];
+                            label = [display stringByAppendingString:@"（利用不可）"];
                         }
                     }
                     NSButton *check = [NSButton checkboxWithTitle:label target:self action:@selector(fire:)];
@@ -249,6 +389,7 @@ static NSString *number(double value, NSDictionary *field) {
             } else if ([kind isEqual:@"boolean"]) {
                 NSButton *check = [NSButton checkboxWithTitle:name target:nil action:nil];
                 check.state = [v boolValue];
+                check.cell.lineBreakMode = NSLineBreakByTruncatingTail;
                 title.hidden = YES;
                 put(check,@"boolean",18,348);
             } else if ([kind isEqual:@"number"] || [kind isEqual:@"integer"]) {
@@ -281,7 +422,7 @@ static NSString *number(double value, NSDictionary *field) {
                     popup.selectedItem.title = text(f[@"placeholder"]);
                     popup.selectedItem.enabled = NO;
                 }
-                put(popup,@"option",12,354);
+                put(popup,@"option",manager ? 21 : 12,manager ? 345 : 354);
             } else {
                 BOOL matrix = [kind isEqual:@"matrix"];
                 NSString *summary = matrix ? [NSString stringWithFormat:@"チャンネル割り当て（%lu 件）…",(unsigned long)[v count]] : [v description];
@@ -298,6 +439,15 @@ static NSString *number(double value, NSDictionary *field) {
                 [doc addSubview:note];
             }
         }
+
+        if (manager) {
+            for (NSView *control in doc.subviews) {
+                if ([control isKindOfClass:NSSlider.class] && [(NSSlider *)control sliderType] == NSSliderTypeCircular) continue;
+                control.autoresizingMask = NSMinX(control.frame) > 200 ? NSViewMinXMargin : NSViewWidthSizable;
+            }
+            doc.autoresizingMask = NSViewWidthSizable;
+            [doc setFrameSize:NSMakeSize(_scroll.contentSize.width,contentHeight)];
+        }
         [_scroll.contentView scrollToPoint:offset];
         [_scroll reflectScrolledClipView:_scroll.contentView];
     }
@@ -309,7 +459,11 @@ static NSString *number(double value, NSDictionary *field) {
         slider.doubleValue = [f[@"value"] doubleValue];
         slider.readout.title = number([f[@"value"] doubleValue],f);
     }
-    if (opening) {
+    if (opening && manager) {
+        [_panel center];
+        [_panel makeFirstResponder:_table];
+        [_panel makeKeyAndOrderFront:nil];
+    } else if (opening) {
         NSRect a=main.frame, screen=(main.screen ?: NSScreen.mainScreen).visibleFrame;
         CGFloat x=NSMaxX(a)+8;
         if (x+398>NSMaxX(screen)) x=MAX(NSMinX(screen),NSMinX(a)-406);

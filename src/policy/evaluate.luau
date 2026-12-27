@@ -1,5 +1,11 @@
-return function(main,presets,scenes,roles,inventory,selection,live,patch,preview)
-    local ctx={devices=inventory.all or inventory, roles=roles, applications=inventory.applications or {}}
+return function(main,presets,scenes,roles,inventory,selection,live,patch,preview,virtualNames,virtualDevices)
+    local ctx={devices=inventory.all or inventory, roles=roles}
+    local published={}
+    for i,d in ipairs(virtualDevices) do
+        published[i]=table.freeze({id=d.id,name=d.name,channels=d.channels})
+    end
+    ctx.virtualDevices=table.freeze(published)
+    function ctx:virtualName(id) return virtualNames[id] end
     ctx.system=table.freeze({input="system:input", output="system:output"})
     local function device(role) return roles[role] or role end
     function ctx:device(id)
@@ -159,6 +165,7 @@ return function(main,presets,scenes,roles,inventory,selection,live,patch,preview
         elseif f.type=="device" then assert(type(v)=="string","expected device id")
         else error("unknown parameter type "..tostring(f.type)) end
         values[k]=v
+        field.saved=scene~=nil and scene.params~=nil and scene.params[k]~=nil
         field.id=k;field.value=v;field.source=source;field.label=f.label or k
         table.insert(form,field)
     end
@@ -189,7 +196,7 @@ return function(main,presets,scenes,roles,inventory,selection,live,patch,preview
             for _,id in ipairs(f.value) do
                 if not seen[id] then
                     assert(patch[f.id]==nil or table.find(previous[f.id],id),"unknown option "..f.id)
-                    table.insert(f.options,{id=id,label=id.."（未起動）",unavailable=true})
+                    table.insert(f.options,{id=id,label=id.."（利用不可）",unavailable=true})
                 end
             end
         elseif f.type=="enum" or f.type=="device" then
@@ -223,18 +230,11 @@ return function(main,presets,scenes,roles,inventory,selection,live,patch,preview
         local g={engine={sample_rate=opts.sample_rate,buffer_size=opts.buffer~="auto" and opts.buffer or nil},routes=routes}
         local methods={}
         function methods:bind(name) assert(fields[name],"unknown binding");return {binding=name} end
-        function methods:application(binding)
-            assert(not result.app_capture,"only one application capture is supported")
-            local k=type(binding)=="table" and binding.binding
-            assert(fields[k] and fields[k].type=="multiselect" and #values[k]>0,"expected nonempty multiselect binding")
-            result.app_capture={alias="app:selected",bundle_ids=values[k],binding=k}
-            return result.app_capture.alias
-        end
-        function methods:virtual(name,channels)
-            assert(type(name)=="string" and channel(channels,16),"expected virtual name and 1–16 channels")
-            result.preset_virtuals=result.preset_virtuals or {}
-            table.insert(result.preset_virtuals,{name=name,channels=channels})
-            return name
+        function methods:virtual(id,...)
+            assert(type(id)=="string" and select("#",...)==0,"expected one virtual ID")
+            result.virtual_refs=result.virtual_refs or {}
+            table.insert(result.virtual_refs,id)
+            return id
         end
         function methods:processor(name,spec)
             local target=roles[name] or spec.device or name

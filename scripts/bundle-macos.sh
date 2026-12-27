@@ -1,5 +1,5 @@
 #!/bin/sh
-# Assemble a development app from existing binaries. Never sign, install or run it.
+# Assemble a development app from existing binaries. Sign only the embedded options library.
 set -eu
 root=$(CDPATH="" cd "$(dirname "$0")/.." && pwd)
 if [ "$#" -gt 2 ]; then
@@ -29,6 +29,27 @@ mkdir "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp "$root/assets/AppIcon.icns" "$app/Contents/Resources/"
 cp "$bin/audiorouter" "$bin/audiorouter-dashboard" "$app/Contents/MacOS/"
+# The GUI resident runs both AppKit and the service under the existing menu identity.
+menu="$app/Contents/Helpers/AudioRouterMenu.app"
+mkdir -p "$menu/Contents/MacOS" "$menu/Contents/Resources"
+cp "$bin/audiorouter" "$menu/Contents/MacOS/AudioRouterMenu"
+cp "$root/assets/AppIcon.icns" "$menu/Contents/Resources/"
+cat > "$menu/Contents/Info.plist" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+    <key>CFBundleExecutable</key><string>AudioRouterMenu</string>
+    <key>CFBundleIconFile</key><string>AppIcon.icns</string>
+    <key>CFBundleIdentifier</key><string>dev.amas.audiorouter.menu</string>
+    <key>CFBundleName</key><string>AudioRouter</string>
+    <key>CFBundlePackageType</key><string>APPL</string>
+    <key>CFBundleShortVersionString</key><string>$version</string>
+    <key>CFBundleVersion</key><string>$build</string>
+    <key>LSUIElement</key><true/>
+    <key>NSMicrophoneUsageDescription</key><string>選択した入力の音声を、選択した出力に接続します。</string>
+    <key>NSAudioCaptureUsageDescription</key><string>選択したアプリの音声を、指定した出力に接続します。</string>
+</dict></plist>
+PLIST
+plutil -lint -s "$menu/Contents/Info.plist"
 cat > "$app/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -42,10 +63,11 @@ cat > "$app/Contents/Info.plist" <<PLIST
     <key>CFBundleShortVersionString</key><string>$version</string>
     <key>CFBundleVersion</key><string>$build</string>
     <key>LSUIElement</key><true/>
-    <key>NSAudioCaptureUsageDescription</key><string>選択したアプリの再生音を、許可した出力に接続します。</string>
-    <key>NSMicrophoneUsageDescription</key><string>選択した入力の音声を、許可した出力に接続します。</string>
+    <key>NSMicrophoneUsageDescription</key><string>選択した入力の音声を、選択した出力に接続します。</string>
+    <key>NSAudioCaptureUsageDescription</key><string>選択したアプリの音声を、指定した出力に接続します。</string>
 </dict>
 </plist>
 PLIST
+"$root/apps/virtual-device/build.sh" "$app"
 plutil -lint -s "$app/Contents/Info.plist"
 printf '%s\n' "$app"

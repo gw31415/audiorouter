@@ -18,8 +18,14 @@ For a test session, set `AUDIOROUTER_HOME` to a new absolute directory
 before starting the service and keep it set for every client. Use a short
 path for Unix sockets. Finish with `audiorouter service stop`.
 This isolates service files. Real audio devices and installed OS drivers
-are still shared. Use synthetic inventories and avoid granting routes
+are still shared. Use synthetic inventories and avoid applying live graphs
 during control-only tests.
+
+On macOS, run `scripts/test-audio-node.sh` for C and C++ compatibility,
+Rust provider tests and synthetic AppCapture and driver checks. This path
+does not install a driver, register a login service or request recording
+access. The [macOS staging instructions](https://github.com/gw31415/audiorouter/blob/main/protocol/DEPLOYMENT.md)
+cover the separate signed integration test.
 
 For latency work use the scripts under `scripts/` on a dedicated test host.
 Measure callbacks, xruns and loopback latency separately. Record the build,

@@ -1,5 +1,12 @@
+#[cfg(target_os = "macos")]
+mod capture;
 pub(crate) mod channels;
 pub(crate) mod compact;
+#[cfg(target_os = "macos")]
+pub(crate) mod context_menu;
+#[cfg(target_os = "macos")]
+pub(crate) mod device_edit;
+use patchbay::PatchMenu;
 pub(crate) mod group;
 pub(crate) mod live;
 pub(crate) mod manage;
@@ -11,6 +18,8 @@ pub(crate) mod native;
 #[path = "native_preset.rs"]
 pub(crate) mod native_preset;
 pub(crate) mod patchbay;
+mod roles;
+mod route_access;
 pub(crate) mod tools;
 pub(crate) mod virtuals;
 mod widgets;
@@ -324,14 +333,11 @@ impl Dashboard {
             states.push("全体をミュート");
         }
         match strval(&d["route_reasons"][i]["code"]) {
-            "approval_required" => states.push("要許可"),
             "stream_unavailable" => states.push("音声ストリームを利用できません"),
             "digital_feedback" => states.push("ループを検出"),
             "device_unavailable" => states.push("機器待ち"),
-            "app_pending" => states.push("アプリの再生待ち"),
-            "app_unavailable" => states.push("アプリ音声を取得できません"),
-            "app_disabled" => states.push("アプリ音声は無効"),
-            _ => {}
+            "app_unavailable" => states.push("入力を利用できません"),
+            _ => states.extend(group::empty_summary(d, &self.state.devices, i)),
         }
         if self.route_muted(i, &d["graph"]["routes"][i]) {
             states.push("ミュート");
@@ -463,7 +469,7 @@ impl Dashboard {
     fn project_field(f: &Value) -> Value {
         let mut row = f.clone();
         row["label"] = json!(Self::field_title(f));
-        let mut editable = f["enabled"] != false && f["locked"] != true && f["visible"] != false;
+        let mut editable = f["enabled"] != false && f["locked"] != true;
         let mut note = match strval(&f["reason"]) {
             "device_unavailable" => "未接続",
             "" if f["locked"] == true => "変更できません",
@@ -597,9 +603,6 @@ impl Dashboard {
         cx.notify();
     }
     fn field(&mut self, f: &Value, cx: &Context<Self>) -> Div {
-        if f["visible"] == false {
-            return div();
-        }
         let row_data = Self::project_field(f);
         let f = &row_data;
         let id = strval(&f["id"]);
@@ -860,10 +863,9 @@ impl Dashboard {
                 .find(|f| f["id"] == id)
         };
         let gain = bound("gain_db").unwrap_or(&Value::Null);
-        let gain_locked = route["bindings"]["gain_db"].is_string()
-            && (gain.is_null() || gain["enabled"] == false || gain["locked"] == true);
-        let mute_locked = route["bindings"]["mute"].is_string()
-            && bound("mute").is_none_or(|f| f["enabled"] == false || f["locked"] == true);
+        let access = self.route_access(i);
+        let gain_locked = access.gain.is_some();
+        let mute_locked = access.mute.is_some();
         if !refs.is_empty() {
             let gain_locked = gain_locked || !refs.contains(&"edge.gain_db");
             let mute_locked = mute_locked || !refs.contains(&"edge.mute");
@@ -1006,7 +1008,7 @@ impl Dashboard {
                 .text_size(px(13.))
                 .text_color(rgb(if mute { 0xffa9af } else { ACCENT }))
                 .child(name)
-                .when(self.gesture.is_none(), |d| {
+                .when(self.gesture.is_none() && !self.layout.context_open, |d| {
                     let above = hint_above.unwrap_or(true);
                     let offset = if above && mute && show_gain { 54. } else { 35. };
                     d.child(
@@ -1068,9 +1070,21 @@ impl Dashboard {
     fn layout_tools(&mut self, cx: &Context<Self>) -> Div {
         let mut body = col().gap_3();
         let locked = self.layout.locked;
-        body = body
-            .child(self.switch("位置を固定", locked, ActionSpec::Lock, cx))
-            .child(self.btn("配置をリセット", PANEL, ActionSpec::Align, cx));
+        for (title, action, enabled) in [
+            ("機器を整列", ActionSpec::Align, self.layout.can_align()),
+            (
+                "表示を中央に戻す",
+                ActionSpec::Center,
+                self.layout.can_center(),
+            ),
+        ] {
+            body = if enabled {
+                body.child(self.btn(title, PANEL, action, cx))
+            } else {
+                body.child(label(title).opacity(0.5))
+            };
+        }
+        body = body.child(self.switch("機器の位置を固定", locked, ActionSpec::Lock, cx));
         let scale = widgets::slider((self.zoom - 0.7) / 0.9)
             .flex_1()
             .mx_2()
@@ -1096,6 +1110,12 @@ impl Dashboard {
         let glass = cfg!(all(target_os = "macos", not(test))) && compact::active(self.snapshot());
         let mut root = col().flex_1().min_w_0().when(!glass, |d| d.bg(rgb(BG)));
         let empty = routes.is_empty() && self.layout.pins.is_empty();
+        if empty {
+            self.layout.clear_canvas();
+            root = root.patch_menu(&self.state.status["revision"], cx, false, |_| {
+                ActionSpec::Panel("")
+            });
+        }
         if empty && let Some((reason, id)) = recovery(self.snapshot()) {
             let action = call("preset.apply", json!({"id":id}));
             root = root.child(
@@ -1264,15 +1284,6 @@ impl Dashboard {
         }
         root
     }
-    fn grant_action(&self, i: usize, r: &Value) -> ActionSpec {
-        let id = self.snapshot()["routes"][i]["id"]
-            .as_str()
-            .or_else(|| r["id"].as_str())
-            .map(str::to_owned)
-            .unwrap_or_else(|| i.to_string());
-        let display = describe_route(&self.data()["graph"], r, &self.state.devices);
-        ask("policy.grant", json!({"id":id,"display":display}), "", "")
-    }
     fn inspector(&mut self, channels: bool, cx: &Context<Self>) -> Div {
         let i = self.focus;
         if channels {
@@ -1283,11 +1294,7 @@ impl Dashboard {
         if !r.is_object() {
             return label("配線を選択してください");
         }
-        let id = self.snapshot()["routes"][i]["id"]
-            .as_str()
-            .or_else(|| r["id"].as_str())
-            .map(str::to_owned)
-            .unwrap_or_else(|| i.to_string());
+        let access = self.route_access(i);
         let mut root = col().child(format!(
             "{}  →  {}",
             self.device_label(strval(&r["from"])),
@@ -1295,51 +1302,46 @@ impl Dashboard {
         ));
         root = root.child(label(self.route_label(i)));
         let count = list(&r["from_channels"]).len();
-        root = root.child(self.entry(
-            "チャンネル",
-            if count == 1
-                && let (Some(a), Some(b)) =
-                    (r["from_channels"][0].as_u64(), r["to_channels"][0].as_u64())
-            {
-                format!("{a} → {b}")
+        root = if let Some(reason) = access.channels {
+            root.child(label(reason))
+        } else {
+            root.child(self.entry(
+                "チャンネル",
+                if count == 1
+                    && let (Some(a), Some(b)) =
+                        (r["from_channels"][0].as_u64(), r["to_channels"][0].as_u64())
+                {
+                    format!("{a} → {b}")
+                } else {
+                    format!("割り当て {count} 件")
+                },
+                ActionSpec::Panel("channels"),
+                cx,
+            ))
+        };
+        let limit = virtuals::OutputLimit::new(self.data(), strval(&r["to"]));
+        let action = limit.action(!limit.active);
+        let active = limit.active;
+        let scope = limit.label;
+        root = if let Some(action) = action {
+            root.child(self.switch("出力リミッター（LIM）", active, action, cx))
+        } else {
+            root.child(label(if active {
+                "出力リミッター（LIM） オン"
             } else {
-                format!("割り当て {count} 件")
-            },
-            ActionSpec::Panel("channels"),
-            cx,
-        ));
-        let reason = &self.data()["route_reasons"][i];
-        if reason["code"] == "approval_required" {
-            root = root.child(self.btn("この接続を許可…", ACTIVE, self.grant_action(i, r), cx));
+                "出力リミッター（LIM） 変更不可"
+            }))
         }
-        let output = strval(&r["to"]).to_owned();
-        let mut graph = graph.clone();
-        if let Some(devices) = graph["devices"].as_array_mut() {
-            if let Some(d) = devices
-                .iter_mut()
-                .find(|d| d["name"] == output || (!d["name"].is_string() && d["device"] == output))
-            {
-                let active = d["limiter"] == true;
-                d["limiter"] = json!(!active);
-                root = root.child(self.switch(
-                    "出力リミッター",
-                    active,
-                    call("graph.apply", json!({"graph":graph})),
-                    cx,
-                ));
-            }
-        }
-        let display = describe_route(&self.data()["graph"], r, &self.state.devices);
-        root.child(self.controls(i, r, &Value::Null, None, cx))
-            .child(
-                self.btn(
-                    "接続を削除…",
-                    PANEL,
-                    ask("route.remove", json!({"id":id,"display":display}), "", ""),
-                    cx,
-                )
-                .text_color(rgb(0xff9eab)),
+        .child(label(scope));
+        root = root.child(self.controls(i, r, &Value::Null, None, cx));
+        if let Some(reason) = access.remove {
+            root.child(label(reason))
+        } else {
+            root.child(
+                self.btn(access.remove_title, PANEL, self.remove_action(i), cx)
+                    .text_color(rgb(0xff9eab)),
             )
+        }
     }
     fn component(&mut self, n: &Value, s: &Value, cx: &Context<Self>) -> AnyElement {
         let kind = strval(&n["kind"]);
@@ -1449,16 +1451,6 @@ impl Dashboard {
                     }
                     root = root.child(self.field(f, cx))
                 }
-                if kind == "form" {
-                    for proc in list(&s["processors"]) {
-                        root = root.child(self.entry(
-                            "Koe",
-                            "調整",
-                            ActionSpec::Processor(strval(&proc["id"]).to_owned()),
-                            cx,
-                        ));
-                    }
-                }
                 if kind == "form" && list(&s["form"]).is_empty() && !compact::active(s) {
                     root = root.child(label("プリセットを選択すると調整項目が表示されます"))
                 }
@@ -1526,19 +1518,9 @@ impl Dashboard {
                 }
             }
             "list" => {
-                let e = &self.data()["error"];
-                root = root.child(label(if e.is_null() {
-                    match strval(&s["reason"]) {
-                        _ if recovery(s).is_some() => recovery(s).unwrap().0,
-                        other => other,
-                    }
-                    .to_owned()
-                } else {
-                    e.as_str()
-                        .or_else(|| e["message"].as_str())
-                        .unwrap_or("機器の接続を確認してください")
-                        .to_owned()
-                }));
+                if let Some((status, _)) = recovery(s) {
+                    root = root.child(label(status));
+                }
                 for r in list(&s["inactive"]) {
                     root = root.child(label(format!(
                         "{}   ·   {}",
@@ -1657,31 +1639,31 @@ impl Render for Dashboard {
         // Initial startup can render before the first status reply.
         if connected
             && self.edit.is_none()
+            && self.state.devices["registry_discovering"] != true
             && let Some(id) = self.pending_processor.take()
         {
-            if list(&s["processors"]).iter().any(|p| p["id"] == id) {
-                self.popup = "";
-                self.panel = "processor";
-                self.processor = id;
-                self.keyboard.focus(window);
+            if let Some(p) = list(&s["processors"]).iter().find(|p| p["id"] == id) {
+                if group::has_device_settings(&self.state.devices, strval(&p["uid"])) {
+                    self.popup = "";
+                    self.act(ActionSpec::Processor(id), window, cx);
+                } else {
+                    crate::failure::report(None, "指定したデバイスの設定を開けません。");
+                }
             } else {
-                self.message = "指定した Koe は現在の接続で使用されていません。".into();
+                crate::failure::report(None, "指定したデバイスは現在の接続で使用されていません。");
             }
         }
-        if self.panel == "processor"
-            && (!connected
-                || !list(&s["processors"])
-                    .iter()
-                    .any(|p| strval(&p["id"]) == self.processor))
+        if connected
+            && self.edit.is_none()
+            && self.state.devices["registry_discovering"] != true
+            && let Some((provider, uid)) = self.pending_device.take()
         {
-            self.panel = "";
-        }
-        #[cfg(target_os = "macos")]
-        if !cfg!(test) {
-            if self.panel != "processor" {
-                self.host.sync(None, window, cx);
+            if activation::valid_target(&self.state.devices, &provider, &uid) {
+                self.popup = "";
+                self.act(ActionSpec::DeviceOptions(uid), window, cx);
+            } else {
+                crate::failure::report(None, "指定したデバイスの設定を開けません。");
             }
-            self.native_sync(window, cx);
         }
         self.sync_inspector(window, cx);
         self.viewport = point(
@@ -1721,10 +1703,6 @@ impl Render for Dashboard {
                         .child(self.btn("設定再読込", LINE, call("config.reload", json!({})), cx)),
                 )
             }
-            if let Some(e) = s["view_error"].as_str() {
-                body =
-                    body.child(label(e.to_owned()).when(glass, |d| d.bg(rgb(PANEL)).px_4().py_1()))
-            }
             if compact::active(&s) {
                 if !new_setup {
                     if cfg!(all(target_os = "macos", not(test)))
@@ -1751,6 +1729,12 @@ impl Render for Dashboard {
                         cx,
                     )),
             )
+        }
+        #[cfg(target_os = "macos")]
+        if !cfg!(test) {
+            self.native_sync(window, cx);
+            #[cfg(native_forms)]
+            self.sync_manager_panel(window, cx);
         }
         let mut root = col()
             .gap_0()
@@ -1815,6 +1799,7 @@ impl Render for Dashboard {
                         cx.notify();
                         return;
                     }
+                    this.layout.clear_card();
                     this.panel = "";
                     this.act(ActionSpec::Cancel, w, cx);
                     return;
@@ -1862,23 +1847,6 @@ impl Render for Dashboard {
         } else {
             root.child(workspace)
         };
-        if let Some(reason) = self.data()["error"].as_str().filter(|s| !s.is_empty()) {
-            root = root.child(
-                label(format!("音声を開始できません。 {reason}"))
-                    .when(glass, |d| d.bg(rgb(PANEL)))
-                    .px_4()
-                    .py_1()
-                    .text_color(rgb(0xff9eab)),
-            );
-        }
-        if !self.message.is_empty() && self.edit.is_none() && !self.message.starts_with("完了") {
-            root = root.child(
-                label(self.message.clone())
-                    .when(glass, |d| d.bg(rgb(PANEL)))
-                    .px_4()
-                    .py_1(),
-            )
-        }
         if connected && !self.popup.is_empty() && self.edit.is_none() {
             root = root.child(self.drawer(&s, cx));
         }

@@ -1,4 +1,4 @@
-//! Exercise the installed CLI/daemon boundary without authorizing any route.
+//! Exercise the installed CLI/daemon boundary using only disconnected audio endpoints.
 use serde_json::{Value, json};
 use std::process::Command;
 struct Session(tempfile::TempDir);
@@ -35,7 +35,7 @@ impl Drop for Session {
     }
 }
 #[test]
-fn resident_roundtrip_never_opens_an_unapproved_route() {
+fn resident_roundtrip_with_disconnected_endpoints() {
     #[cfg(unix)]
     let base = std::path::PathBuf::from("/tmp");
     #[cfg(not(unix))]

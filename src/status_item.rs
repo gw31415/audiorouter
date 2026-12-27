@@ -1,10 +1,15 @@
-//! A packaged per-user daemon owns one menu bar item. Headless and development
-//! launches service NSWorkspace notifications without creating an NSApplication.
-
+//! The GUI resident keeps the existing Dimble identity and owns the engine.
+//! CLI and LaunchAgent entry points exec it without leaving a supervisor.
+use objc2::{MainThreadOnly, define_class, msg_send, rc::Retained, runtime::ProtocolObject};
 use objc2_app_kit::{
     NSApplication, NSApplicationActivationPolicy, NSImage, NSSquareStatusItemLength, NSStatusBar,
 };
+use objc2_app_kit::{
+    NSApplicationDelegate, NSApplicationTerminateReply, NSEvent, NSEventModifierFlags, NSEventType,
+    NSStatusItem,
+};
 use objc2_foundation::{MainThreadMarker, ns_string};
+use objc2_foundation::{NSObject, NSObjectProtocol, NSPoint};
 use std::{ffi::c_void, path::Path};
 
 #[link(name = "CoreGraphics", kind = "framework")]
@@ -34,9 +39,6 @@ fn graphical() -> bool {
     ]
     .iter()
     .any(|key| std::env::var_os(key).is_some())
-        || !std::env::current_exe()
-            .and_then(|path| path.canonicalize())
-            .is_ok_and(|p| packaged(&p))
     {
         return false;
     }
@@ -51,22 +53,96 @@ fn graphical() -> bool {
     }
     true
 }
-unsafe extern "C" {
-    fn ar_prepare_workspace();
-    fn ar_run_workspace_loop() -> !;
+
+const HELPER: &str = "Helpers/AudioRouterMenu.app/Contents/MacOS/AudioRouterMenu";
+
+fn menu_path(daemon: &Path) -> Option<std::path::PathBuf> {
+    (packaged(daemon) && !daemon.ends_with(HELPER))
+        .then(|| daemon.parent().unwrap().parent().unwrap().join(HELPER))
 }
 
-pub fn serve() -> anyhow::Result<()> {
-    let mtm = MainThreadMarker::new().expect("daemon main thread");
-    if !graphical() {
-        // SAFETY: initialize on the main thread before any worker queries.
-        unsafe { ar_prepare_workspace() };
-        start_control()?;
-        // SAFETY: called on the main thread. The control worker exits the
-        // process after daemon cleanup, just as it does for the menu bar.
-        unsafe { ar_run_workspace_loop() }
+pub fn enter_resident() -> anyhow::Result<bool> {
+    let exe = std::env::current_exe()?.canonicalize()?;
+    if !packaged(&exe) || !graphical() {
+        return Ok(false);
     }
+    enter_gui(&exe)
+}
+
+fn enter_gui(exe: &Path) -> anyhow::Result<bool> {
+    use std::os::unix::process::CommandExt;
+    if let Some(menu) = menu_path(exe) {
+        return Err(std::process::Command::new(menu).arg("daemon").exec().into());
+    }
+    Ok(exe.ends_with(HELPER))
+}
+
+pub fn cli_path(exe: &Path) -> std::path::PathBuf {
+    if exe.ends_with(HELPER) {
+        exe.ancestors().nth(5).unwrap().join("MacOS/audiorouter")
+    } else {
+        exe.to_owned()
+    }
+}
+
+pub static MENU_RUNNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+thread_local! {
+    static ITEM: std::cell::OnceCell<Retained<NSStatusItem>> = const { std::cell::OnceCell::new() };
+    static TERMINATING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+define_class!(
+    // SAFETY: AppKit owns the delegate callbacks on the main thread.
+    #[unsafe(super=NSObject)]
+    #[thread_kind=MainThreadOnly]
+    struct ResidentDelegate;
+    unsafe impl NSObjectProtocol for ResidentDelegate {}
+    unsafe impl NSApplicationDelegate for ResidentDelegate {
+        #[unsafe(method(applicationShouldTerminate:))]
+        fn application_should_terminate(&self, _: &NSApplication) -> NSApplicationTerminateReply {
+            TERMINATING.set(true);
+            crate::daemon::shutdown();
+            NSApplicationTerminateReply::TerminateLater
+        }
+    }
+);
+
+// Run on the main queue even on early errors or a controller panic. A menu
+// may still be tracking when a CLI stop or SIGTERM arrives.
+struct WorkerDone;
+impl Drop for WorkerDone {
+    fn drop(&mut self) {
+        dispatch2::DispatchQueue::main().exec_async(|| {
+            let mtm = MainThreadMarker::new().unwrap();
+            let app = NSApplication::sharedApplication(mtm);
+            ITEM.with(|slot| {
+                if let Some(menu) = slot.get().and_then(|item| item.menu(mtm)) {
+                    menu.cancelTrackingWithoutAnimation();
+                }
+            });
+            if TERMINATING.get() {
+                app.replyToApplicationShouldTerminate(true);
+            }
+            app.stop(None);
+            // stop: takes effect after the next event, even with no input.
+            if let Some(event) = NSEvent::otherEventWithType_location_modifierFlags_timestamp_windowNumber_context_subtype_data1_data2(
+                NSEventType::ApplicationDefined, NSPoint::default(), NSEventModifierFlags::empty(),
+                0., 0, None, 0, 0, 0
+            ) {
+                app.postEvent_atStart(&event, true);
+            }
+        });
+    }
+}
+
+pub fn run_menu(serve: impl FnOnce() -> anyhow::Result<()> + Send + 'static) -> anyhow::Result<()> {
+    let mtm = MainThreadMarker::new().expect("menu main thread");
     let app = NSApplication::sharedApplication(mtm);
+    // SAFETY: NSObject's init is used on the allocated delegate on main.
+    let delegate: Retained<ResidentDelegate> =
+        unsafe { msg_send![ResidentDelegate::alloc(mtm), init] };
+    app.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
     app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
     let bar = NSStatusBar::systemStatusBar();
     let item = bar.statusItemWithLength(NSSquareStatusItemLength);
@@ -97,19 +173,31 @@ pub fn serve() -> anyhow::Result<()> {
                             }
                         })
                         .map(drop),
-                    _ => crate::dashboard::menu(item),
+                    _ => crate::dashboard::menu(Some(item)),
                 }
             } else {
-                crate::dashboard::launch(None)
+                crate::dashboard::menu(None)
             };
             if let Err(err) = result {
                 tracing::warn!("cannot open dashboard: {err}");
             }
         });
+        MENU_RUNNING.store(true, std::sync::atomic::Ordering::Release);
     }
-    start_control()?;
+    ITEM.with(|slot| {
+        let _ = slot.set(item);
+    });
+    let worker = std::thread::Builder::new()
+        .name("audio-controller".into())
+        .spawn(move || {
+            let _done = WorkerDone;
+            serve()
+        })?;
     app.run();
-    Ok(())
+    crate::daemon::shutdown();
+    worker
+        .join()
+        .map_err(|_| anyhow::anyhow!("audio controller panicked"))?
 }
 
 fn close_dashboard(dir: &Path) -> std::io::Result<()> {
@@ -139,35 +227,47 @@ fn quit() {
     {
         tracing::warn!(%error, "cannot close dashboard");
     }
-    let reply = audiorouter::request("service.stop", serde_json::json!({}));
-    if !matches!(&reply, Ok(v) if v["ok"] == true) {
-        tracing::warn!(?reply, "cannot stop service through IPC");
-        crate::daemon::shutdown();
-    }
+    crate::daemon::shutdown();
 }
 
-fn start_control() -> anyhow::Result<()> {
-    std::thread::Builder::new()
-        .name("router-control".into())
-        .spawn(|| {
-            // serve drops streams, releases leases and removes the socket and marker
-            // before returning.
-            let result = std::panic::catch_unwind(crate::daemon::serve);
-            let code = match result {
-                Ok(Ok(())) => 0,
-                Ok(Err(e)) => {
-                    eprintln!("{e:#}");
-                    1
-                }
-                Err(_) => 1,
-            };
-            std::process::exit(code)
-        })?;
-    Ok(())
-}
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn gui_exec_keeps_pid_and_passes_daemon_argument() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::process::{Command, Stdio};
+        // Run exec in a separate test process against a stub. No AppKit or
+        // real service instance is started, even inside a GUI login session.
+        const STUB: &str = "AUDIOROUTER_TEST_RESIDENT_STUB";
+        if let Some(exe) = std::env::var_os(STUB) {
+            panic!("exec returned: {:?}", enter_gui(Path::new(&exe)));
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let exe = tmp
+            .path()
+            .join("Audio Router.app/Contents/MacOS/audiorouter");
+        let helper = menu_path(&exe).unwrap();
+        assert!(enter_gui(&helper).unwrap());
+        std::fs::create_dir_all(helper.parent().unwrap()).unwrap();
+        std::fs::write(&helper, "#!/bin/sh\necho RESIDENT=$$,$#,$1\n").unwrap();
+        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let child = Command::new(std::env::current_exe().unwrap())
+            .arg("status_item::tests::gui_exec_keeps_pid_and_passes_daemon_argument")
+            .arg("--exact")
+            .env(STUB, exe)
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        assert!(
+            String::from_utf8_lossy(&out.stdout).contains(&format!("RESIDENT={pid},1,daemon")),
+            "{out:?}"
+        );
+    }
+
     #[test]
     fn quit_only_contacts_an_existing_dashboard() {
         let dir = tempfile::tempdir().unwrap();
@@ -192,7 +292,19 @@ mod tests {
         assert!(packaged(Path::new(
             "/Users/A/Applications/AudioRouter.app/Contents/MacOS/audiorouter"
         )));
-        assert!(!packaged(Path::new("/opt/bin/audiorouter")));
+        assert_eq!(
+            menu_path(Path::new(
+                "/Applications/AudioRouter.app/Contents/MacOS/audiorouter"
+            ))
+            .unwrap(),
+            Path::new("/Applications/AudioRouter.app/Contents").join(HELPER)
+        );
+        let cli = Path::new("/Applications/Audio Router.app/Contents/MacOS/audiorouter");
+        let menu = menu_path(cli).unwrap();
+        assert!(menu_path(&menu).is_none());
+        assert_eq!(cli_path(&menu), cli);
+        assert_eq!(cli_path(cli), cli);
+        assert!(menu_path(Path::new("/opt/bin/audiorouter")).is_none());
         assert!(!packaged(Path::new(
             "/tmp/nobundle/Contents/MacOS/audiorouter"
         )));

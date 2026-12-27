@@ -139,6 +139,26 @@ pub fn evaluate(model: &Model, inventory: &Value, patch: &Value, preview: bool) 
         roles[k] = json!(v)
     }
     let eval: Function = program(&lua, "policy", include_str!("evaluate.luau"), None)?.call(())?;
+    let published = model
+        .files
+        .get("virtual.toml")
+        .map(|src| toml::from_str::<crate::virtual_config::File>(src))
+        .transpose()?
+        .unwrap_or_default();
+    let mut devices = BTreeMap::new();
+    let names = lua.create_table()?;
+    let mut virtual_devices = Vec::new();
+    for entry in published.virtual_devices {
+        virtual_devices
+            .push(json!({"id":entry.id,"name":entry.device.name,"channels":entry.device.channels}));
+        names.set(entry.id.as_str(), entry.device.name.as_str())?;
+        ensure!(
+            devices
+                .insert(entry.id, (entry.device, entry.limiter))
+                .is_none(),
+            "duplicate virtual ID"
+        );
+    }
     let result = eval.call::<Table>((
         main,
         presets,
@@ -149,6 +169,8 @@ pub fn evaluate(model: &Model, inventory: &Value, patch: &Value, preview: bool) 
         lua.to_value(&model.live)?,
         lua.to_value(patch)?,
         preview,
+        names,
+        lua.to_value(&virtual_devices)?,
     ))?;
     let mut out = export(&lua, result)?;
     ensure!(out.is_object(), "invalid result");
@@ -159,7 +181,7 @@ pub fn evaluate(model: &Model, inventory: &Value, patch: &Value, preview: bool) 
         "routes",
         "processors",
         "inactive",
-        "preset_virtuals",
+        "virtual_refs",
     ] {
         if out[key].is_null() || out[key] == json!({}) {
             out[key] = json!([])
@@ -181,6 +203,14 @@ pub fn evaluate(model: &Model, inventory: &Value, patch: &Value, preview: bool) 
                 .is_some_and(|items| items.iter().all(Value::is_object)),
             "expected object entries in {field}"
         );
+    }
+    let mut processors = std::collections::BTreeSet::new();
+    let mut control_uids = std::collections::BTreeSet::new();
+    for row in out["processors"].as_array().unwrap() {
+        let id = text(row, "id")?;
+        ensure!(processors.insert(id), "duplicate processor id: {id}");
+        let uid = text(row, "uid")?;
+        ensure!(control_uids.insert(uid), "duplicate processor UID: {uid}");
     }
     for index in 0..out["form"].as_array().unwrap().len() {
         let field = &mut out["form"][index];
@@ -215,16 +245,37 @@ pub fn evaluate(model: &Model, inventory: &Value, patch: &Value, preview: bool) 
     if out["graph"]["routes"] == json!({}) {
         out["graph"]["routes"] = json!([])
     }
-    if let Some(src) = model.files.get("virtual.toml") {
-        out["graph"]["virtual_devices"] = parse(src)?["virtual_devices"].clone()
-    }
     let mut config: Config = serde_json::from_value(out["graph"].clone())?;
-    let temporary = out["preset_virtuals"].as_array().unwrap();
-    for device in temporary {
-        config
-            .virtual_devices
-            .push(serde_json::from_value(device.clone())?);
+    // Static graph imports and Luau builds both carry references. Never
+    // let a copied graph override publication metadata or channel counts.
+    let mut references = out["virtual_refs"].take().as_array().unwrap().clone();
+    references.extend(config.virtual_devices.drain(..).map(|v| json!(v.name)));
+    let mut resolved = vec![];
+    let mut seen = std::collections::BTreeSet::new();
+    for reference in &references {
+        let id = reference.as_str().context("expected virtual ID")?;
+        ensure!(!id.starts_with("id:"), "reserved virtual ID");
+        if !seen.insert(id) {
+            continue;
+        }
+        let mut device = if let Some((d, limiter)) = devices.get(id) {
+            resolved.push(json!({"id":id,"name":d.name,"channels":d.channels,"limiter":limiter}));
+            d.clone()
+        } else {
+            resolved.push(json!({"id":id,"missing":true}));
+            // Preserve wiring for offline devices. The daemon resolves only
+            // published UIDs, never this ID as a hardware name.
+            audiorouter_core::config::VirtualDeviceConfig {
+                name: id.into(),
+                channels: 16,
+                low_latency: true,
+            }
+        };
+        device.name = id.into();
+        config.virtual_devices.push(device);
     }
+    out["virtual_refs"] = json!(resolved);
+    overlay::clear_virtual_limiters(&mut config);
     let validated =
         audiorouter_core::validate_config(config).map_err(|e| anyhow!("{}", e.join("; ")))?;
     out["graph"] = json!(validated.config);
@@ -234,77 +285,5 @@ pub fn evaluate(model: &Model, inventory: &Value, patch: &Value, preview: bool) 
     out["selection"] = model.selection.clone();
     out["startup"] = model.startup.clone();
     overlay::restore(model, inventory, &mut out)?;
-    validate_app_capture(&out)?;
     Ok(out)
-}
-
-fn validate_app_capture(snapshot: &Value) -> Result<()> {
-    const ALIAS: &str = "app:selected";
-    let graph = &snapshot["graph"];
-    let capture = &snapshot["app_capture"];
-    let reserved = |name: &Value| name.as_str().is_some_and(|n| n.starts_with("app:"));
-    for v in graph["virtual_devices"].as_array().unwrap() {
-        ensure!(!reserved(&v["name"]), "reserved application endpoint");
-    }
-    for d in graph["devices"].as_array().unwrap() {
-        if reserved(&d["name"]) || reserved(&d["device"]) {
-            ensure!(
-                d["name"] == ALIAS && d["device"] == ALIAS && !capture.is_null(),
-                "application endpoint must be declared and cannot be remapped"
-            );
-        }
-    }
-    if capture.is_null() {
-        return Ok(());
-    }
-    let key = text(capture, "binding")?;
-    let ids = capture["bundle_ids"]
-        .as_array()
-        .context("expected application list")?;
-    ensure!(
-        capture["alias"] == ALIAS
-            && snapshot["params"][key] == capture["bundle_ids"]
-            && snapshot["form"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|f| f["id"] == key
-                    && f["type"] == "multiselect"
-                    && f["value"] == capture["bundle_ids"]
-                    && (f["source"] == "live" || f["source"] == "scene")),
-        "invalid application binding"
-    );
-    let mut seen = std::collections::BTreeSet::new();
-    for value in ids {
-        let id = value.as_str().context("expected bundle ID")?;
-        ensure!(
-            id.len() <= 255
-                && id.split('.').all(|part| !part.is_empty()
-                    && part
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')))
-                && seen.insert(id.to_ascii_lowercase()),
-            "invalid or duplicate bundle ID"
-        );
-    }
-    let routes = graph["routes"].as_array().unwrap();
-    let mut sources = routes.iter().filter(|r| r["from"] == ALIAS);
-    let route = sources.next().context("missing application route")?;
-    ensure!(
-        !ids.is_empty()
-            && sources.next().is_none()
-            && routes.iter().all(|r| r["to"] != ALIAS)
-            && route["from_channels"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .all(|c| c == 1 || c == 2)
-            && snapshot["preset_virtuals"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|v| v["name"] == route["to"]),
-        "application capture requires a single route to a preset virtual device"
-    );
-    Ok(())
 }

@@ -8,4 +8,6 @@ Use the [quick start](guide/quick-start.md) for a first route. The
 [native dashboard](guide/dashboard.md) and [CLI](reference/cli.md)
 share the same device, preset and scene state. The
 [configuration reference](reference/configuration.md) explains how to
-build a custom Luau policy and generate controls from its parameters.
+write Luau presets with generated controls or define static TOML graphs.
+On macOS, [manage devices](guide/dashboard.md#app-audio-inputs) and mix
+selected applications with processed voice.

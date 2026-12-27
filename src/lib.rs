@@ -9,6 +9,7 @@ use std::{
 #[cfg(target_os = "macos")]
 pub mod native_menu;
 pub mod policy;
+pub mod virtual_config;
 pub const LIMIT: u64 = 4 * 1024 * 1024;
 pub fn state_dir() -> io::Result<PathBuf> {
     if let Some(root) = env::var_os("AUDIOROUTER_HOME") {

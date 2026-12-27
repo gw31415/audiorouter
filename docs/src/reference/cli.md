@@ -10,7 +10,6 @@ for discovery. The schema lists local commands separately from daemon methods.
 audiorouter status --json
 audiorouter device list --json
 audiorouter role list --json
-audiorouter policy list --json
 audiorouter route list --json
 audiorouter route explain send --json
 audiorouter preset form voice --set pitch=2 --json
@@ -24,9 +23,126 @@ Each poll needs a fresh response.
 
 Inspect `data.runtime`, `data.route_reasons` and `data.error` after changes.
 A successful change to the desired state can still leave an endpoint waiting
-for hardware, a processor lease or authorization. A grant is directional
-and scoped to a pair of endpoint IDs. Use `policy revoke ROUTE_ID` or
-`policy revoke --all` to remove grants.
+for hardware, a processor lease or OS recording access. A valid route can
+start carrying audio as soon as its endpoints become available. Check the
+proposed wiring with a dry run before applying it.
+
+The RPC method `processor.list` reports the selected preset’s management
+intent even when the microphone is absent. Read `processor.get` for
+`active` and `healthy`. A failed processor lease silences its send and
+return. Independent inputs to the same mix can continue. AudioRouter
+never substitutes the unprocessed microphone on a failed return.
+
+For the starter voice preset, `audiorouter processor set voice_fx --set pitch=2`
+changes the live sound. Use `audiorouter processor reset voice_fx` to discard
+only this processor’s temporary changes. To save the current voice, device
+choices and applied wiring together, run `audiorouter scene save my-call`.
+Add `--overwrite` to replace an existing scene.
+
+## Shared virtual devices
+
+```sh
+audiorouter virtual create mix --name "Voice Mix" --channels 2 --low-latency true --limiter true
+audiorouter virtual list --json
+audiorouter virtual update mix --limiter false
+audiorouter virtual rate --sample-rate 48000
+audiorouter virtual plan --json
+audiorouter virtual publish --hash "$HASH" --if-revision "$REVISION"
+```
+
+The stable ID is at most 127 UTF-8 bytes. Leading and trailing whitespace,
+control characters, the prefix `id:`, and the system input
+and output IDs are reserved. Renaming changes the display name only.
+The output limiter defaults to off and applies once to the combined
+AudioRouter signal sent to the same registered UID through all aliases.
+It does not limit other applications writing directly to the device.
+
+The virtual rate is shared by AudioRouter virtual devices and must be 44100 or 48000 Hz.
+Disconnect affected routes and switch away from referenced devices before
+changing the format. Check `status.data.virtual_sample_rate` and use the
+same engine rate when routing to these devices. An engine-only change can
+be saved with `scene save` while keeping the preset controls available.
+For example, use `audiorouter engine set --set sample_rate=48000`.
+Use `role bind NAME ENDPOINT` or `role unbind NAME` for an override.
+Changes that would invalidate an active scene or pending wiring are refused.
+Apply or discard the draft, save the wiring and select a different preset first.
+To return a single saved field to its preset default, call
+`scene.param_clear` with the field `id`, current `scene` and
+`selection_generation` from the active snapshot.
+
+After editing `virtual.toml`, review `virtual plan` against `virtual list`.
+The plan shows the proposed devices, rate, and any known blocking reason.
+Use its `data.hash` and top-level `revision` to publish the reviewed file.
+Ordinary device edits refuse to publish pending changes. Device availability
+and external use are checked again during publication.
+
+## Device providers on macOS
+
+Read the catalog and check the current Koe controller with
+
+```sh
+printf '%s\n' '{}' | audiorouter rpc provider.list --input - --json
+printf '%s\n' '{"uid":"Koe_UID"}' | audiorouter rpc provider.control_status --input - --json
+```
+
+The resident menu process [manages supported providers automatically](../guide/installation.md#automatic-device-management).
+Listing alone reads metadata and cached state. For providers advertising
+inventory inspection, `provider.inspect` takes `provider` and can read saved
+identities without claiming ownership. Display-only rows cannot be edited.
+Use `provider.refresh` with `provider` to prepare management and request
+current devices. Check `provider.list` again for completion and errors.
+A refresh can restore audio to existing readers.
+
+Use the provider operations for device management. Match the `provider`
+and `kind` to a catalog entry. For example, after checking for an existing
+input, create one with a unique request ID for this intent.
+
+```sh
+intent="$(uuidgen)"
+printf '{"provider":"dev.amas.appcapture","kind":"input","values":{"name":"アプリ音声"},"request_id":"%s"}\n' "$intent" |
+  audiorouter rpc provider.create --input - --request-id "$intent" --json
+```
+
+Use the returned UID when the device appears. Creation leaves the graph
+and system defaults unchanged. For `provider.rename` and `provider.update`
+send `provider`, `uid`, integer `revision` and `values`. For `provider.remove`
+omit `values`. Include the current `owner_epoch` on edits to service devices.
+Only use operations advertised for the kind.
+
+### Input selection
+
+AppCapture uses selection profile 2. The public list contains device
+identities and summaries. AppCapture supplies candidates to its signed
+settings panel for one input at a time. Open it from the dashboard or use
+`provider.open_ui` with `provider` and `uid`. Check
+`provider.ui_status` with the same arguments first. The `opened` flag
+indicates dispatch to the dashboard. The panel may still fail to load.
+
+| Method | Arguments |
+| --- | --- |
+| `provider.panel` | `provider`, `uid`, integer `revision`, `owner_epoch`, `declarationHash`, fresh string `display_id` |
+| `provider.put` | Same binding, replacing `display_id` with the provider-defined `payload` object |
+
+Pass the opaque `panel` response only to the corresponding view. Discard
+stale responses after a new read, device change or window close. After
+a conflict or lost reply, refresh state before another edit. Selections
+apply immediately to all readers. Clearing one silences that input.
+Use [route gain and mute](configuration.md#selected-application-audio)
+for individual destinations.
+
+### Standalone controls
+
+`provider.control_status` takes `uid`. Inspect `mode`, `processor_id`,
+`owned`, `delegated` and `error`. When assigned, use the processor commands
+above and save the complete scene. For an unassigned standalone device,
+send `uid` and the current `owner_epoch` with every edit.
+
+- `provider.control_set` takes a `set` object of live parameter changes.
+- `provider.control_reset` and `provider.control_save` also require the
+  current string `revision` from control status. Saving runs asynchronously.
+  Read status again to check the revision and any error.
+- A pending or busy controller can delay editing. `provider.control_handoff`
+  is for a cooperating prior controller transferring its `params`.
 
 ## Write and verify
 

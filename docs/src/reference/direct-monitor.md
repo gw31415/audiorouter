@@ -9,12 +9,27 @@ limiters in the existing routes apply in each mode.
 | Status label | Local playback |
 | --- | --- |
 | `Inline` | The source callback renders the monitor in process. It can reach the headphones without waiting for the virtual device to return it. |
-| `Direct` | The device delivers a completed block early over its normal input. One period at 48 kHz and 15 frames saves 0.3125 ms. |
+| `Direct` | The device delivers a completed block early over its normal input. A 15-frame period at 48 kHz is 0.3125 ms. |
 | No label | Standard device input. |
 
 The label reflects active monitoring anywhere in the graph. Use `audiorouter status --json` and
 `audiorouter metrics --json` to check service state and counters. Hardware, conversion, and
 scheduling still contribute to total latency.
+
+## Capabilities and shared devices
+
+AudioRouter builds one plan for Inline and Direct from the resolved device
+UID, HAL plug-in, stream formats and route controls. An eligible device can
+support either capability independently. Inline rendering and Direct timing
+do not produce additive latency savings.
+
+AudioRouter defers a new Direct (DM02) request if another client uses the
+device or it cannot establish exclusive use, including uncertain aggregate
+device membership. Both directions must be active in AudioRouter. Older
+drivers may change timing for all readers. If a reader joins later, it can
+inherit the adjusted timing. AudioRouter avoids repeatedly switching an
+active request as clients join. Audio can still be interrupted during
+transitions. Check the result with your actual call or recording clients.
 
 ## Output limiter
 
@@ -58,7 +73,7 @@ extra DSP instance. The timelines are independent, so a dropout or a live
 parameter change can cause a temporary difference. Meters on the virtual
 device continue to reflect its HAL signal.
 
-Opening the virtual mic in a call does not disable Inline. AudioRouter
+A reader alone does not disqualify Inline. AudioRouter
 checks for other writers and refreshes parameters on the control thread
 about every 50 ms. The normal return stays open for fallback. On startup
 and recovery, playback uses that return while the local processor warms
@@ -70,9 +85,28 @@ zero warm-up frames. It applies the incoming mix and limiter locally and
 uses the same exclusive-writer checks and fallback as external providers.
 No library is loaded for this path.
 
-## AudioMonitor ABI 1
+## AudioNode 1.0
 
-A top-level app in `/Applications` can bundle a standalone
+AudioRouter uses an in-place Effect for compatible Koe builds. Creation
+negotiates a fixed processing delay. Invalid blocks, short Effect writes
+and nonfinite samples disable that context and return playback to HAL.
+AppCapture hosts a clocked Source internally. AudioRouter reads its
+published stereo inputs through Core Audio. DM02 remains an independent
+driver capability.
+
+The [C ABI and contract](https://github.com/gw31415/audiorouter/tree/main/protocol)
+describe both roles. The [deployment profile](https://github.com/gw31415/audiorouter/blob/main/protocol/DEPLOYMENT.md)
+specifies the accepted paths, identities and signed manifests. The distributed host allows Koe’s 48 kHz mono Effect with the AC01
+control codec (two little-endian Float32 values). Unknown control codecs
+are rejected. A signed helper, HAL timing support or a valid declaration
+alone cannot authorize an in-process Effect or embedded UI. Additional
+native roles require explicit distribution support.
+
+## AudioMonitor ABI 1 (legacy)
+
+This compatibility path is restricted to the approved Koe role. It is
+available only when both the newer AudioNode declaration and image are
+absent. An invalid new image blocks fallback. The app in `/Applications` bundles
 `Contents/Frameworks/AudioMonitor.dylib`. The app, library and installed
 HAL driver must be Developer ID signed by the same team. AudioRouter
 looks up the live driver through the HAL plugin device list and requires
@@ -87,7 +121,7 @@ The app's Info.plist contains an `AudioMonitorProvider` dictionary.
 | `ABIVersion` | Integer | 1 |
 | `DeviceUID` | String | Core Audio UID |
 | `DriverBundleID` | String | HAL plugin bundle ID |
-| `ParameterSelector` | String | Four printable ASCII characters for a global, unqualified CFPropertyList property advertised in `cust` |
+| `ParameterSelector` | String | `ac01`, a global, unqualified CFPropertyList property advertised in `cust` |
 | `LibrarySHA256` | String | Lowercase SHA-256 hex digest of the signed dylib |
 
 Export the following C symbols.

@@ -1,5 +1,6 @@
-//! macOS audio monitor ABI v1. Only discovery and teardown touch the filesystem,
+//! Signed macOS AudioNode and legacy AudioMonitor providers. Only discovery and teardown touch the filesystem,
 //! Security.framework and dyld. The callback owns one prepared context.
+use crate::distribution::mac::{EFFECT_APP, EFFECT_ID, builtin_mix, role};
 use std::{
     ffi::{CStr, CString, c_char, c_void},
     fs::{self, OpenOptions},
@@ -18,7 +19,6 @@ type Destroy = unsafe extern "C" fn(*mut c_void);
 type Process = unsafe extern "C" fn(*mut c_void, *mut f32, u32, *const u8, u32);
 
 const ABI: u32 = 1;
-const LIBRARY: &str = "Contents/Frameworks/AudioMonitor.dylib";
 const MAX_BYTES: u64 = 32 * 1024 * 1024;
 const O_NOFOLLOW_ANY: i32 = 0x2000_0000;
 const O_NONBLOCK: i32 = 0x4;
@@ -114,24 +114,62 @@ fn root_owned(path: &Path) -> bool {
         .is_ok_and(|m| !m.is_symlink() && m.uid() == 0 && m.mode() & 0o022 == 0)
 }
 
-fn driver_team(id: &str, req: &CFType) -> Option<String> {
+// A live HAL owner must map to exactly one signed installation.
+fn signed_driver(id: &str, req: &CFType) -> Option<CFRetained<Dict>> {
+    let info = installed_driver(id, req)?;
+    (team(&info)? == TEAM).then_some(info)
+}
+
+// DM02 alone grants no code-loading or management authority.
+pub(crate) fn timing_driver(uid: &str, driver: &str) -> bool {
+    let Some(req) = developer_id() else {
+        return false;
+    };
+    if let Some(r) = role(uid) {
+        return r.driver == driver && signed_driver(driver, &req).is_some();
+    }
+    if driver.starts_with("dev.amas.") || uid.starts_with("dev.amas.") {
+        return builtin_mix(uid, driver) && signed_mix_driver();
+    }
+    installed_driver(driver, &req).is_some()
+}
+
+fn installed_driver(id: &str, req: &CFType) -> Option<CFRetained<Dict>> {
     let hal = Path::new("/Library/Audio/Plug-Ins/HAL");
     if !hal.ancestors().all(root_owned) {
         return None;
     }
-    fs::read_dir(hal).ok()?.flatten().find_map(|entry| {
+    let mut matches = fs::read_dir(hal).ok()?.flatten().filter_map(|entry| {
         let path = entry.path();
         if path.extension()? != "driver" || !root_owned(&path) {
             return None;
         }
         let info = signing_info(&path, req)?;
-        // SAFETY: process-lifetime Security.framework key.
-        let key = unsafe { &*kSecCodeInfoIdentifier };
-        if info.get(key)?.downcast::<CFString>().ok()?.to_string() != id {
-            return None;
-        }
-        team(&info)
-    })
+        (signed_id(&info)? == id).then_some(info)
+    });
+    let info = matches.next()?;
+    if matches.next().is_some() || team(&info)?.is_empty() {
+        return None;
+    }
+    let plist = dictionary(info.get(unsafe { &*kSecCodeInfoPList })?)?;
+    (string(&plist, "CFBundleIdentifier")? == id).then_some(info)
+}
+
+pub(crate) fn signed_mix_driver() -> bool {
+    developer_id()
+        .and_then(|req| signed_driver(crate::virtual_devices::BUNDLE_ID, &req))
+        .is_some()
+}
+
+fn native_host(req: &CFType) -> Option<()> {
+    let exe = std::env::current_exe().ok()?.canonicalize().ok()?;
+    let info = signing_info(&exe, req)?;
+    (team(&info)? == TEAM
+        && matches!(
+            signed_id(&info)?.as_str(),
+            "audiorouter" | "dev.amas.audiorouter.menu"
+        ))
+    .then_some(())
 }
 
 fn manifest(info: &Dict, uid: &str, driver_id: &str) -> Option<(u32, String)> {
@@ -229,10 +267,14 @@ impl Drop for Snapshot {
     }
 }
 
-struct Library(NonNull<c_void>);
+pub(crate) struct Library(NonNull<c_void>);
+// dyld handles can move between threads. All symbols remain pinned until
+// the last owner releases this handle after the final provider call.
+unsafe impl Send for Library {}
+unsafe impl Sync for Library {}
 
 impl Library {
-    fn symbol(&self, name: &CStr) -> Option<NonNull<c_void>> {
+    pub(crate) fn symbol(&self, name: &CStr) -> Option<NonNull<c_void>> {
         // SAFETY: handle remains live for the entire lifetime of the Processor.
         NonNull::new(unsafe { dlsym(self.0.as_ptr(), name.as_ptr()) })
     }
@@ -247,16 +289,82 @@ impl Drop for Library {
     }
 }
 
+const NODE_LIBRARY: &str = "Contents/Frameworks/AudioNode.dylib";
+const TEAM: &str = "P5X9736J6B";
+
+fn signed_id(info: &Dict) -> Option<String> {
+    let key = unsafe { &*kSecCodeInfoIdentifier };
+    Some(info.get(key)?.downcast::<CFString>().ok()?.to_string())
+}
+fn node_manifest(info: &Dict) -> Option<CFRetained<Dict>> {
+    let plist = dictionary(info.get(unsafe { &*kSecCodeInfoPList })?)?;
+    dictionary(plist.get(&CFString::from_str("AudioNodeProvider"))?)
+}
+fn node_library(
+    app: &Path,
+    info: &Dict,
+    req: &CFType,
+    bundle: &str,
+    kind: &str,
+    node: &str,
+) -> Option<Library> {
+    let manifest = node_manifest(info)?;
+    if team(info)? != TEAM
+        || signed_id(info)? != bundle
+        || manifest
+            .get(&CFString::from_str("ABIVersion"))?
+            .downcast::<CFNumber>()
+            .ok()?
+            .as_i32()?
+            != 1
+        || string(&manifest, "Kind")? != kind
+        || string(&manifest, "NodeID")? != node
+    {
+        return None;
+    }
+    signed_library(app, req, &manifest, bundle, "AudioNode")
+}
+fn signed_library(
+    app: &Path,
+    req: &CFType,
+    manifest: &Dict,
+    bundle: &str,
+    module: &str,
+) -> Option<Library> {
+    let snapshot = Snapshot::copy(
+        &app.join(format!("Contents/Frameworks/{module}.dylib")),
+        &string(manifest, "LibrarySHA256")?,
+    )?;
+    let image = signing_info(&snapshot.0, req)?;
+    if team(&image)? != TEAM || signed_id(&image)? != format!("{bundle}.{module}") {
+        return None;
+    }
+    let path = CString::new(snapshot.0.as_os_str().as_bytes()).ok()?;
+    // Only the verified, digest-bound private snapshot may reach dyld.
+    Some(Library(NonNull::new(unsafe {
+        dlopen(path.as_ptr(), RTLD_NOW_LOCAL_FIRST)
+    })?))
+}
 // A local loopback needs the existing channel mix only. It never loads a
 // library and still uses the same exclusive-writer gate and HAL fallback.
 pub(crate) enum Processor {
     Loopback,
     External(ExternalProcessor),
+    Node(crate::audio_node::Effect),
 }
 
 impl Processor {
+    pub fn reset(&mut self, samples: &mut [f32]) {
+        match self {
+            Self::Node(node) => node.reset(),
+            Self::External(provider) => provider.process(samples, &[]),
+            Self::Loopback => (),
+        }
+    }
+
     pub fn selector(&self) -> u32 {
         match self {
+            Self::Node(node) => node.selector,
             Self::Loopback => 0,
             Self::External(provider) => provider.selector,
         }
@@ -266,14 +374,21 @@ impl Processor {
         match self {
             Self::Loopback => 0,
             Self::External(provider) => provider.latency as usize,
+            Self::Node(node) => node.latency_frames(),
         }
     }
 
-    pub fn process(&mut self, samples: &mut [f32], params: &[u8]) {
+    pub fn process(&mut self, samples: &mut [f32], params: &[u8]) -> bool {
         match self {
-            Self::Loopback if params.is_empty() => samples.fill(0.),
             Self::Loopback => (),
             Self::External(provider) => provider.process(samples, params),
+            Self::Node(node) => return node.process(samples, params),
+        }
+        if samples.iter().all(|x| x.is_finite()) {
+            true
+        } else {
+            samples.fill(0.);
+            false
         }
     }
 }
@@ -328,6 +443,25 @@ impl Drop for ExternalProcessor {
     }
 }
 
+// Only a genuinely missing image AND absent declaration allow legacy.
+fn requires_node(plist: &Dict, app: &Path) -> bool {
+    plist
+        .get(&CFString::from_str("AudioNodeProvider"))
+        .is_some()
+        || !matches!(app.join(NODE_LIBRARY).symlink_metadata(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+}
+
+fn format_matches(m: &Dict, rate: u32, channels: u32) -> bool {
+    [("SampleRate", rate), ("Channels", channels)]
+        .into_iter()
+        .all(|(key, value)| {
+            m.get(&CFString::from_str(key)).is_none_or(|v| {
+                v.downcast::<CFNumber>().ok().and_then(|n| n.as_i64()) == Some(value.into())
+            })
+        })
+}
+
 pub(crate) fn load(
     uid: &str,
     driver_bundle_id: &str,
@@ -343,74 +477,124 @@ pub(crate) fn load(
     {
         return None;
     }
-    if driver_bundle_id == crate::virtual_devices::BUNDLE_ID
-        && uid.starts_with(crate::virtual_devices::UID_PREFIX)
+    if builtin_mix(uid, driver_bundle_id) {
+        return signed_mix_driver().then_some(Processor::Loopback);
+    }
+    let policy = role(uid)?;
+    if policy.driver != driver_bundle_id
+        || policy.rate != rate
+        || policy.channels != channels
+        || std::env::var_os("AUDIOROUTER_HOME").is_some()
     {
-        return Some(Processor::Loopback);
+        return None;
+    }
+    let req = developer_id()?;
+    native_host(&req)?;
+    signed_driver(driver_bundle_id, &req)?;
+    let app = &Path::new("/Applications").join(policy.app);
+    let info = signing_info(app, &req)?;
+    let plist = dictionary(info.get(unsafe { &*kSecCodeInfoPList })?)?;
+    if team(&info)? != TEAM
+        || signed_id(&info)? != policy.bundle
+        || string(&plist, "CFBundleIdentifier")? != policy.bundle
+    {
+        return None;
+    }
+    // Either sign of a newer node is authoritative, even if malformed.
+    if requires_node(&plist, app) {
+        let m = node_manifest(&info)?;
+        if string(&m, "DeviceUID")? != uid
+            || string(&m, "DriverBundleID")? != driver_bundle_id
+            || !format_matches(&m, rate, channels)
+        {
+            return None;
+        }
+        let selector = match policy.control {
+            Some("AC01") if string(&m, "ParameterSelector")? == "ac01" => {
+                u32::from_be_bytes(*b"ac01")
+            }
+            None if m.get(&CFString::from_str("ParameterSelector")).is_none() => 0,
+            _ => return None,
+        };
+        let lib = node_library(app, &info, &req, policy.bundle, "Effect", uid)?;
+        return crate::audio_node::Effect::new(lib, uid, selector, rate, channels, max_frames)
+            .map(Processor::Node);
+    }
+    if !policy.legacy {
+        return None;
     }
     let max_samples = (channels as usize).checked_mul(max_frames as usize)?;
-    // Probe just one fixed relative name per top-level application. No device,
-    // config or environment value is ever interpreted as a library path.
-    let driver = std::cell::OnceCell::new();
-    let req = developer_id()?;
-    fs::read_dir("/Applications")
-        .ok()?
-        .flatten()
-        .find_map(|entry| {
-            let app = entry.path();
-            if app.extension()? != "app" || !entry.file_type().ok()?.is_dir() {
-                return None;
-            }
-            let source = app.join(LIBRARY);
-            if !fs::symlink_metadata(&source).ok()?.is_file() {
-                return None;
-            }
-            let info = signing_info(&app, &req)?;
-            let (selector, digest) = manifest(&info, uid, driver_bundle_id)?;
-            let expected = driver
-                .get_or_init(|| driver_team(driver_bundle_id, &req))
-                .as_ref()?;
-            if team(&info)? != *expected {
-                return None;
-            }
-            let snapshot = Snapshot::copy(&source, &digest)?;
-            let image = signing_info(&snapshot.0, &req)?;
-            if team(&image)? != *expected {
-                return None;
-            }
-            let path = CString::new(snapshot.0.as_os_str().as_bytes()).ok()?;
-            // SAFETY: only load the verified snapshot. RTLD_FIRST excludes symbols
-            // in dependencies. The provider's ABI tag is checked before creation.
-            unsafe {
-                let lib = Library(NonNull::new(dlopen(path.as_ptr(), RTLD_NOW_LOCAL_FIRST))?);
-                let version: unsafe extern "C" fn() -> u32 =
-                    std::mem::transmute(lib.symbol(c"audio_monitor_abi")?);
-                if version() != ABI {
-                    return None;
-                }
-                let create: Create = std::mem::transmute(lib.symbol(c"audio_monitor_create")?);
-                let destroy: Destroy = std::mem::transmute(lib.symbol(c"audio_monitor_destroy")?);
-                let render: Process = std::mem::transmute(lib.symbol(c"audio_monitor_process")?);
-                let latency_frames: Latency =
-                    std::mem::transmute(lib.symbol(c"audio_monitor_latency_frames")?);
-                let context = NonNull::new(create(rate, channels, max_frames))?;
-                let latency = latency_frames(context.as_ptr());
-                if latency > rate {
-                    destroy(context.as_ptr());
-                    return None;
-                }
-                Some(Processor::External(ExternalProcessor {
-                    _library: lib,
-                    context,
-                    render,
-                    destroy,
-                    selector,
-                    latency,
-                    channels: channels as usize,
-                    max_samples,
-                }))
-            }
-        })
+    let (selector, _) = manifest(&info, uid, driver_bundle_id)?;
+    if selector != u32::from_be_bytes(*b"ac01") {
+        return None;
+    }
+    let legacy = dictionary(plist.get(&CFString::from_str("AudioMonitorProvider"))?)?;
+    let lib = signed_library(app, &req, &legacy, policy.bundle, "AudioMonitor")?;
+    // SAFETY: only the digest-bound legacy image may provide these symbols.
+    unsafe {
+        let version: unsafe extern "C" fn() -> u32 =
+            std::mem::transmute(lib.symbol(c"audio_monitor_abi")?);
+        if version() != ABI {
+            return None;
+        }
+        let create: Create = std::mem::transmute(lib.symbol(c"audio_monitor_create")?);
+        let destroy: Destroy = std::mem::transmute(lib.symbol(c"audio_monitor_destroy")?);
+        let render: Process = std::mem::transmute(lib.symbol(c"audio_monitor_process")?);
+        let latency_frames: Latency =
+            std::mem::transmute(lib.symbol(c"audio_monitor_latency_frames")?);
+        let context = NonNull::new(create(rate, channels, max_frames))?;
+        let latency = latency_frames(context.as_ptr());
+        if latency > rate {
+            destroy(context.as_ptr());
+            return None;
+        }
+        Some(Processor::External(ExternalProcessor {
+            _library: lib,
+            context,
+            render,
+            destroy,
+            selector,
+            latency,
+            channels: channels as usize,
+            max_samples,
+        }))
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn fixture(role: u32) -> Library {
+    fixture_with_selection(role, true)
+}
+
+#[cfg(test)]
+pub(crate) fn fixture_with_selection(role: u32, selection: bool) -> Library {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("fixture.dylib");
+    assert!(
+        std::process::Command::new("clang")
+            .args([
+                "-dynamiclib",
+                "-std=c11",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                "-Iprotocol/include",
+                "protocol/tests/fixture.c"
+            ])
+            .arg(format!("-DROLE={role}"))
+            .arg(if selection {
+                "-UNO_SELECTION"
+            } else {
+                "-DNO_SELECTION"
+            })
+            .arg("-o")
+            .arg(&path)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let name = CString::new(path.as_os_str().as_bytes()).unwrap();
+    Library(NonNull::new(unsafe { dlopen(name.as_ptr(), RTLD_NOW_LOCAL_FIRST) }).unwrap())
 }
 
 #[cfg(test)]
@@ -419,21 +603,47 @@ mod tests {
 
     #[test]
     fn built_in_monitor_needs_no_provider_or_warmup() {
-        let mut p = load(
-            "dev.amas.audiorouter.0123456789abcdef.Test",
-            crate::virtual_devices::BUNDLE_ID,
-            48000,
-            2,
-            15,
-        )
-        .unwrap();
+        let mut p = Processor::Loopback;
         assert_eq!(p.latency_frames(), 0);
         assert_eq!(p.selector(), 0);
         let mut block = [0.125, -0.75];
         p.process(&mut block, &[1]);
         assert_eq!(block, [0.125, -0.75]);
         p.process(&mut block, &[]);
-        assert_eq!(block, [0., 0.]);
+        assert_eq!(block, [0.125, -0.75]);
+    }
+
+    #[test]
+    fn malformed_new_role_never_uses_the_legacy_image() {
+        let dir = tempfile::tempdir().unwrap();
+        let legacy = Dict::from_slices(
+            &[&CFString::from_str("AudioMonitorProvider")],
+            &[&CFString::from_str("placeholder")],
+        );
+        let both = Dict::from_slices(
+            &[
+                &CFString::from_str("AudioMonitorProvider"),
+                &CFString::from_str("AudioNodeProvider"),
+            ],
+            &[&CFString::from_str("placeholder"), &CFNumber::new_i32(0)],
+        );
+        assert!(!requires_node(&legacy, dir.path()));
+        assert!(requires_node(&both, dir.path()));
+        let path = dir.path().join(NODE_LIBRARY);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink("missing", &path).unwrap();
+        assert!(requires_node(&legacy, dir.path()));
+        assert!(load("Koe_UID", "org.example.driver", 48000, 1, 128).is_none());
+        assert!(
+            load(
+                "dev.amas.audiorouter.tap.1",
+                crate::virtual_devices::BUNDLE_ID,
+                48000,
+                1,
+                128
+            )
+            .is_none()
+        );
     }
 
     #[test]
@@ -488,4 +698,31 @@ mod tests {
         drop(image);
         assert!(!path.parent().unwrap().exists());
     }
+}
+
+pub(crate) mod registration;
+
+#[cfg(test)]
+pub(crate) fn service_fixture() -> Library {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("service.dylib");
+    assert!(
+        std::process::Command::new("/usr/bin/clang")
+            .args([
+                "-dynamiclib",
+                "-std=c11",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                "-Iprotocol/include",
+                "protocol/tests/service.c",
+                "-o"
+            ])
+            .arg(&path)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let name = CString::new(path.as_os_str().as_bytes()).unwrap();
+    Library(NonNull::new(unsafe { dlopen(name.as_ptr(), RTLD_NOW_LOCAL_FIRST) }).unwrap())
 }

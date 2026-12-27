@@ -12,10 +12,20 @@ use std::sync::atomic::AtomicU64;
 use std::time::{Duration, Instant};
 
 fn words(id: u32, selector: u32, output: bool, buf: &mut [u32]) -> Option<usize> {
+    scoped_words(
+        id,
+        selector,
+        if output {
+            kAudioObjectPropertyScopeOutput
+        } else {
+            kAudioObjectPropertyScopeGlobal
+        },
+        buf,
+    )
+}
+fn scoped_words(id: u32, selector: u32, scope: u32, buf: &mut [u32]) -> Option<usize> {
     let mut addr = address(selector);
-    if output {
-        addr.mScope = kAudioObjectPropertyScopeOutput;
-    }
+    addr.mScope = scope;
     let mut size = size_of_val(buf) as u32;
     // SAFETY: callers use UInt32 scalars or arrays and the full writable capacity.
     let err = unsafe {
@@ -47,6 +57,7 @@ pub(crate) fn provider(device: u32) -> Option<String> {
         false,
         &mut plugins,
     )?;
+    let mut owner = None;
     for &plugin in &plugins[..n] {
         let mut devices = [0; 256];
         let Some(n) = words(plugin, kAudioPlugInPropertyDeviceList, false, &mut devices) else {
@@ -71,13 +82,92 @@ pub(crate) fn provider(device: u32) -> Option<String> {
         if err != 0 || bytes as usize != size_of_val(&ptr) {
             return None;
         }
-        return Some(unsafe { CFRetained::from_raw(NonNull::new(ptr)?) }.to_string());
+        let bundle = unsafe { CFRetained::from_raw(NonNull::new(ptr)?) }.to_string();
+        if owner.replace(bundle).is_some() {
+            return None;
+        }
     }
-    None
+    owner
 }
 
 fn transport(id: u32) -> Option<u32> {
     scalar(id, kAudioDevicePropertyTransportType)
+}
+
+pub(crate) fn virtual_transport(id: u32) -> bool {
+    transport(id) == Some(kAudioDeviceTransportTypeVirtual)
+}
+
+// DM02 shifts the device clock for *all* clients; unlike Inline, even
+// another reader makes a new request unsafe. Unknown topology fails closed.
+pub(crate) fn exclusive_device(id: u32) -> Option<bool> {
+    let mut processes = [0; 1024];
+    let n = words(
+        kAudioObjectSystemObject as u32,
+        kAudioHardwarePropertyProcessObjectList,
+        false,
+        &mut processes,
+    )?;
+    if n == 0 || n == processes.len() {
+        return None;
+    }
+    ownership(
+        id,
+        &processes[..n],
+        scalar,
+        |process, scope, list| scoped_words(process, kAudioProcessPropertyDevices, scope, list),
+        transport,
+    )
+}
+
+fn ownership(
+    id: u32,
+    processes: &[u32],
+    scalar: impl Fn(u32, u32) -> Option<u32>,
+    devices: impl Fn(u32, u32, &mut [u32]) -> Option<usize>,
+    transport: impl Fn(u32) -> Option<u32>,
+) -> Option<bool> {
+    let mut own = [false; 2];
+    for &pid_object in processes {
+        let pid = scalar(pid_object, kAudioProcessPropertyPID)?;
+        for (direction, flag) in [
+            kAudioProcessPropertyIsRunningInput,
+            kAudioProcessPropertyIsRunningOutput,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            if scalar(pid_object, flag)? == 0 {
+                continue;
+            }
+            let mut list = [0; 128];
+            let scope = if direction == 0 {
+                kAudioObjectPropertyScopeInput
+            } else {
+                kAudioObjectPropertyScopeOutput
+            };
+            let count = devices(pid_object, scope, &mut list)?;
+            if count == 0 || count == list.len() {
+                return None;
+            }
+            for &dev in &list[..count] {
+                if dev == id {
+                    if pid != std::process::id() {
+                        return Some(false);
+                    }
+                    own[direction] = true;
+                } else {
+                    let kind = transport(dev)?;
+                    if kind == kAudioDeviceTransportTypeAggregate
+                        || kind == kAudioDeviceTransportTypeUnknown
+                    {
+                        return None;
+                    }
+                }
+            }
+        }
+    }
+    (own == [true, true]).then_some(true)
 }
 
 fn physical(dev: &Device) -> bool {
@@ -97,9 +187,7 @@ fn terminal_mix<'a>(
     bundle: Option<&str>,
     mut inputs: impl Iterator<Item = Option<&'a str>>,
 ) -> bool {
-    bundle == Some(crate::virtual_devices::BUNDLE_ID)
-        && uid.strip_prefix(crate::virtual_devices::UID_PREFIX)
-            .is_some_and(|token| token.len() == 32 && token.bytes().all(|b| b.is_ascii_hexdigit()))
+    bundle.is_some_and(|driver| crate::distribution::mac::builtin_mix(uid, driver))
         // Check physical identities, including other aliases of this sink.
         // Fail closed if an input disappeared during discovery.
         && inputs.all(|id| id.is_some_and(|id| id != uid))
@@ -111,10 +199,11 @@ fn inline_returns(
     plan: &ValidatedConfig,
     devices: &ResolvedAudioDevices,
     alias: &str,
-    processor_uid: &str,
+    effect: bool,
 ) -> Vec<usize> {
     let mut physical_returns = Vec::new();
     let mut mixes = Vec::new();
+    let signed_mix = std::cell::OnceCell::new();
     for (i, r) in plan.routes.iter().enumerate() {
         if r.from != alias || !devices.route_enabled(i) {
             continue;
@@ -126,7 +215,7 @@ fn inline_returns(
             physical_returns.push(i);
             continue;
         }
-        if processor_uid != "Koe_UID" {
+        if !effect {
             continue;
         }
         let Ok(uid) = output.id() else {
@@ -148,7 +237,8 @@ fn inline_returns(
             uid.id(),
             provider(id).as_deref(),
             inputs.iter().map(|id| id.as_ref().map(|id| id.id())),
-        ) {
+        ) && *signed_mix.get_or_init(inline_loader::signed_mix_driver)
+        {
             mixes.push(i);
         }
     }
@@ -260,6 +350,8 @@ pub(super) struct Control {
     id: u32,
     alias: String,
     selector: u32,
+    effect: bool,
+    endpoint: crate::direct_monitor::Endpoint,
     params: HeapProd<Parameters>,
     gate: Arc<Gate>,
     last: bool,
@@ -273,21 +365,21 @@ impl Control {
         let exclusive = exclusive_writer(self.id).or_else(|| exclusive_writer(self.id));
         let data = if exclusive == Some(true) {
             if self.selector == 0 {
-                vec![1]
+                Some(Vec::new())
             } else {
-                data_property(self.id, self.selector, MAX_PARAMS).unwrap_or_default()
+                data_property(self.id, self.selector, MAX_PARAMS).filter(|p| p.len() == 8)
             }
         } else {
-            Vec::new()
+            None
         };
-        self.publish(&data);
+        self.publish_valid(data.as_deref());
         let live = self.gate.live() && self.gate.selected.load(Ordering::Acquire) == self.session;
         if live != self.last {
             tracing::info!(
                 alias = self.alias,
                 live,
                 ?exclusive,
-                params = data.len(),
+                params = data.as_ref().map_or(0, Vec::len),
                 "inline monitor"
             );
             self.last = live;
@@ -307,13 +399,21 @@ impl Control {
         }
     }
 
+    #[cfg(test)]
     fn publish(&mut self, data: &[u8]) {
+        self.publish_valid((!data.is_empty()).then_some(data));
+    }
+    fn publish_valid(&mut self, data: Option<&[u8]>) {
+        let Some(data) = data else {
+            self.gate.allowed.store(0, Ordering::Release);
+            return;
+        };
         if self.gate.allowed.load(Ordering::Acquire) == 0 {
             self.session = self.session.wrapping_add(1).max(1);
         }
         let mut p = Parameters::new(data);
         p.token = self.session;
-        let token = if !data.is_empty() && self.params.try_push(p).is_ok() {
+        let token = if self.params.try_push(p).is_ok() {
             self.session
         } else {
             0
@@ -323,12 +423,18 @@ impl Control {
 }
 
 pub(super) trait Render {
-    fn process(&mut self, samples: &mut [f32], params: &[u8]);
+    fn reset(&mut self, scratch: &mut [f32]) {
+        self.process(scratch, &[]);
+    }
+    fn process(&mut self, samples: &mut [f32], params: &[u8]) -> bool;
     fn latency_frames(&self) -> usize;
 }
 
 impl Render for Processor {
-    fn process(&mut self, samples: &mut [f32], params: &[u8]) {
+    fn reset(&mut self, scratch: &mut [f32]) {
+        Processor::reset(self, scratch)
+    }
+    fn process(&mut self, samples: &mut [f32], params: &[u8]) -> bool {
         Processor::process(self, samples, params)
     }
     fn latency_frames(&self) -> usize {
@@ -391,10 +497,14 @@ impl<P: Render> Tap<P> {
         }
         let p = &self.current;
         let token = self.gate.allowed.load(Ordering::Acquire);
-        if token == 0 || p.token != token || p.at.elapsed() > Duration::from_millis(400) {
+        if token == 0
+            || self.incoming.iter().any(|m| !m.valid())
+            || p.token != token
+            || p.at.elapsed() > Duration::from_millis(400)
+        {
             if self.session != 0 {
                 self.gate.rendered.store(0, Ordering::Release);
-                self.processor.process(&mut self.scratch, &[]);
+                self.processor.reset(&mut self.scratch);
                 self.session = 0;
             }
             return;
@@ -403,7 +513,7 @@ impl<P: Render> Tap<P> {
         if self.session != token || stalled {
             self.gate.rendered.store(0, Ordering::Release);
             if self.session != 0 {
-                self.processor.process(&mut self.scratch, &[]);
+                self.processor.reset(&mut self.scratch);
             }
             if let Some(limiter) = &mut self.limiter {
                 limiter.reset();
@@ -421,7 +531,11 @@ impl<P: Render> Tap<P> {
                 &self.incoming,
                 self.limiter.as_mut(),
             );
-            self.processor.process(dst, &p.bytes[..p.len]);
+            if !self.processor.process(dst, &p.bytes[..p.len]) {
+                self.gate.rendered.store(0, Ordering::Release);
+                self.session = 0;
+                return;
+            }
             if self.warmup > 0 {
                 self.warmup = self.warmup.saturating_sub(dst.len() / self.channels);
                 continue;
@@ -555,6 +669,7 @@ pub(super) struct Retained {
 
 impl Retained {
     pub(super) fn prepare(
+        monitors: &crate::direct_monitor::MonitorPlan,
         engine: &AudioEngine,
         plan: &ValidatedConfig,
         devices: &ResolvedAudioDevices,
@@ -570,7 +685,11 @@ impl Retained {
             let index = *pos;
             *pos += 1;
             keep.previous_returns.extend(&control.returns);
-            if crate::daemon::SHARED_ONLY.load(std::sync::atomic::Ordering::Acquire) {
+            if monitors.get(alias) != Some(&control.endpoint)
+                || plan.device_by_name(alias).is_none_or(|d| {
+                    engine.committed_lease.get(&d.device) != engine.lease_endpoint.get(&d.device)
+                })
+            {
                 continue;
             }
             let same_mix = |r: &crate::validate::ValidatedRoute| &r.to == alias;
@@ -604,7 +723,7 @@ impl Retained {
             if device_id(uid.id()) != Some(control.id) || !unique_alias(devices, alias, &uid) {
                 continue;
             }
-            let eligible = inline_returns(plan, devices, alias, uid.id());
+            let eligible = inline_returns(plan, devices, alias, control.effect);
             if eligible.len() != control.returns.len()
                 || !control
                     .returns
@@ -702,15 +821,14 @@ impl Retained {
 
 impl Plan {
     pub(super) fn discover(
+        monitors: &crate::direct_monitor::MonitorPlan,
+        controls: &crate::provider::RouteControls,
         plan: &ValidatedConfig,
         devices: &ResolvedAudioDevices,
         budget: &mut usize,
         keep: &Retained,
     ) -> Self {
         let mut result = Self::default();
-        if crate::daemon::SHARED_ONLY.load(std::sync::atomic::Ordering::Acquire) {
-            return result;
-        }
         for dev in devices.devices.values() {
             let (Some(input), Some(output), Some(rx), Some(tx)) = (
                 &dev.input,
@@ -760,17 +878,14 @@ impl Plan {
             if !unique_alias(devices, alias, &uid) {
                 continue;
             }
-            let outgoing = inline_returns(plan, devices, alias, uid.id());
-            if outgoing.is_empty() {
-                continue;
-            }
-            let Some(id) = device_id(uid.id()) else {
+            let Some(endpoint) = monitors
+                .get(alias)
+                .filter(|e| e.inline && e.uid == uid.id())
+            else {
                 continue;
             };
-            if transport(id) != Some(kAudioDeviceTransportTypeVirtual) {
-                continue;
-            }
-            let Some(bundle) = provider(id) else { continue };
+            let id = endpoint.id;
+            let bundle = &endpoint.driver;
             let channels = rx.config.channels() as usize;
             let frames = src.frames as usize;
             let Some(mut left) = budget.checked_sub(frames * channels) else {
@@ -778,13 +893,18 @@ impl Plan {
             };
             let Some(processor) = inline_loader::load(
                 uid.id(),
-                &bundle,
+                bundle,
                 rx.config.sample_rate(),
                 channels as u32,
                 src.frames,
             ) else {
                 continue;
             };
+            let effect = !matches!(&processor, Processor::Loopback);
+            let outgoing = inline_returns(plan, devices, alias, effect);
+            if outgoing.is_empty() {
+                continue;
+            }
             let selector = processor.selector();
             if selector != 0 && !advertises(id, selector) {
                 continue;
@@ -819,7 +939,6 @@ impl Plan {
                     Alternate {
                         index: 0,
                         other: ConsumerEntry {
-                            app_gate: None,
                             consumer,
                             channels,
                             input_frames,
@@ -848,6 +967,8 @@ impl Plan {
                 id,
                 alias: alias.clone(),
                 selector,
+                effect,
+                endpoint: endpoint.clone(),
                 params: tx,
                 gate: gate.clone(),
                 last: false,
@@ -860,7 +981,10 @@ impl Plan {
                 processor,
                 scratch: vec![0.; frames * channels],
                 channels,
-                incoming: incoming.into_iter().map(RouteMixMeta::from).collect(),
+                incoming: incoming
+                    .into_iter()
+                    .map(|r| RouteMixMeta::guarded(r, plan, controls))
+                    .collect(),
                 limiter: plan
                     .device_by_name(alias)
                     .is_some_and(|d| d.limiter)
@@ -888,7 +1012,7 @@ mod tests {
         fn latency_frames(&self) -> usize {
             2
         }
-        fn process(&mut self, samples: &mut [f32], params: &[u8]) {
+        fn process(&mut self, samples: &mut [f32], params: &[u8]) -> bool {
             if params.is_empty() {
                 self.resets += 1;
                 samples.fill(0.);
@@ -897,6 +1021,7 @@ mod tests {
                     *x *= params[0] as f32;
                 }
             }
+            true
         }
     }
     fn stream(capacity: usize) -> (RouteProducer, ConsumerEntry) {
@@ -908,7 +1033,6 @@ mod tests {
                 input_frames: input_frames.clone(),
             },
             ConsumerEntry {
-                app_gate: None,
                 consumer,
                 input_frames,
                 channels: 1,
@@ -930,6 +1054,8 @@ mod tests {
                 id: 0,
                 alias: "test".into(),
                 selector: 0,
+                effect: true,
+                endpoint: Default::default(),
                 params: tx,
                 gate: gate.clone(),
                 last: false,
@@ -943,11 +1069,13 @@ mod tests {
                 channels: 1,
                 incoming: vec![
                     RouteMixMeta {
+                        leased: Default::default(),
                         from_channels: vec![1, 2],
                         to_channels: vec![1, 1],
                         gain: 0.5,
                     },
                     RouteMixMeta {
+                        leased: Default::default(),
                         from_channels: vec![1],
                         to_channels: vec![1],
                         gain: 0.,
@@ -964,6 +1092,78 @@ mod tests {
     }
     fn meter() -> StreamMeters {
         StreamMeters::new(&MeterBank::empty(), "test", 2, 2, false)
+    }
+
+    #[test]
+    fn direct_requires_both_own_directions_and_no_external_clients() {
+        let check = |external, count, target| {
+            ownership(
+                7,
+                &[1, 2],
+                |obj, key| {
+                    if key == kAudioProcessPropertyPID {
+                        Some(if obj == 1 {
+                            std::process::id()
+                        } else {
+                            u32::MAX
+                        })
+                    } else {
+                        Some(u32::from(obj == 1 || key == external))
+                    }
+                },
+                |obj, scope, list| {
+                    assert!(
+                        scope == kAudioObjectPropertyScopeInput
+                            || scope == kAudioObjectPropertyScopeOutput
+                    );
+                    list[0] = if obj == 1 { 7 } else { target };
+                    Some(count)
+                },
+                |_| Some(kAudioDeviceTransportTypeAggregate),
+            )
+        };
+        assert_eq!(check(0, 1, 7), Some(true));
+        assert_eq!(
+            check(kAudioProcessPropertyIsRunningInput, 1, 7),
+            Some(false)
+        );
+        assert_eq!(
+            check(kAudioProcessPropertyIsRunningOutput, 1, 7),
+            Some(false)
+        );
+        assert_eq!(check(kAudioProcessPropertyIsRunningInput, 1, 8), None);
+        assert_eq!(check(0, 0, 7), None);
+        assert_eq!(check(0, 128, 7), None);
+        assert_eq!(
+            ownership(7, &[], |_, _| None, |_, _, _| None, |_| None),
+            None
+        );
+    }
+
+    #[test]
+    fn expired_tap_cannot_render_or_revoke_other_uid() {
+        let (mut first, mut a, _) = setup();
+        let (mut second, mut b, _) = setup();
+        a.incoming[0].leased[1] = Some(crate::provider::RouteControl {
+            clock: Default::default(),
+            shared: false,
+        });
+        first.publish(&[1]);
+        second.publish(&[1]);
+        a.push(&[1.; 30], 2, &meter());
+        b.push(&[1.; 30], 2, &meter());
+        assert_eq!(a.session, 0);
+        assert_ne!(b.session, 0);
+    }
+
+    #[test]
+    fn empty_parameter_session_and_revocation_are_distinct() {
+        let (mut control, mut tap, _) = setup();
+        control.publish_valid(Some(&[]));
+        assert_ne!(control.gate.allowed.load(Ordering::Acquire), 0);
+        assert_eq!(tap.params.try_pop().unwrap().len, 0);
+        control.publish_valid(None);
+        assert_eq!(control.gate.allowed.load(Ordering::Acquire), 0);
     }
 
     #[test]
@@ -1130,6 +1330,7 @@ mod tests {
         let (mut app, player) = stream(128);
         let (mut shared, standby) = stream(128);
         let route = || RouteMixMeta {
+            leased: Default::default(),
             from_channels: vec![1],
             to_channels: vec![1],
             gain: 1.,

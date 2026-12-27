@@ -346,6 +346,24 @@ fn format_device_event(plan: &ValidatedConfig, alias: &str, side: &str, state: &
 pub fn resolve_devices(
     plan: &ValidatedConfig,
 ) -> Result<ResolvedAudioDevices, crate::error::AppError> {
+    resolve_with_sources(plan, &[])
+}
+
+/// Resolve physical streams alongside host-pulled sources. No CPAL input is
+/// opened for an explicitly supplied source alias.
+///
+/// # Errors
+/// Rejects unsupported channel layouts or an unavailable device backend.
+pub fn resolve_with_sources(
+    plan: &ValidatedConfig,
+    sources: &[(&str, u16)],
+) -> Result<ResolvedAudioDevices, crate::error::AppError> {
+    let source = |alias: &str| {
+        sources
+            .iter()
+            .find(|(id, _)| *id == alias)
+            .map(|(_, ch)| *ch)
+    };
     let host = cpal::default_host();
 
     let input_devices = collect_devices(&host, true).map_err(|e| {
@@ -379,7 +397,10 @@ pub fn resolve_devices(
     for role in &plan.devices {
         let dev_name = &role.device;
 
-        if role.needs_input && !input_devices.iter().any(|d| matches(d, dev_name)) {
+        if role.needs_input
+            && source(&role.name).is_none()
+            && !input_devices.iter().any(|d| matches(d, dev_name))
+        {
             unavailable_inputs.insert(role.name.clone());
             connect_warnings.push(format!(
                 "device \"{}\" (\"{}\") is not currently connected as input; related routes disabled",
@@ -473,7 +494,27 @@ pub fn resolve_devices(
             Ok::<_, crate::error::AppError>(StreamSettings { config, frames })
         };
 
-        if needs_input {
+        if let Some(channels) = source(&role.name) {
+            if needs_output || channels == 0 || required_input_channels > usize::from(channels) {
+                return Err(crate::error::AppError::config("invalid source layout"));
+            }
+            if !needs_input {
+                continue;
+            }
+            max_in_ch = channels;
+            pref_in_ch = channels;
+            input_config = Some(StreamSettings {
+                config: SupportedStreamConfigRange::new(
+                    channels,
+                    sample_rate,
+                    sample_rate,
+                    SupportedBufferSize::Unknown,
+                    SampleFormat::F32,
+                )
+                .with_sample_rate(sample_rate),
+                frames: plan.config.engine.buffer_size,
+            });
+        } else if needs_input {
             let Some(d) = input_devices.iter().find(|d| matches(d, dev_name)) else {
                 continue;
             };
@@ -677,6 +718,17 @@ fn supported_configs(
     }
 }
 
+/// Recheck the input direction immediately before opening. On macOS CPAL
+/// otherwise treats a now output-only device as a request for system loopback.
+#[cfg(target_os = "macos")]
+pub fn require_input(device: &Device) -> Result<(), cpal::Error> {
+    if device.supports_input() {
+        Ok(())
+    } else {
+        Err(cpal::Error::new(cpal::ErrorKind::DeviceNotAvailable))
+    }
+}
+
 /// Play silence to a device briefly to verify it can be opened.
 ///
 /// Used by `--check` mode to confirm stream viability without keeping a
@@ -705,6 +757,8 @@ pub fn verify_device_openable(
     let err_fn = |err| tracing::error!("stream error: {err}");
 
     if is_input {
+        #[cfg(target_os = "macos")]
+        require_input(device)?;
         let stream = match config.sample_format() {
             cpal::SampleFormat::F32 => device.build_input_stream::<f32, _, _>(
                 stream_config,

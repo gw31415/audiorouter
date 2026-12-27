@@ -1,0 +1,24 @@
+{
+  "version": 1, "id": "example.sound", "name": "Sound",
+  "driver": "example.sound.driver", "transport": "helper",
+  "helperSHA256": "0000000000000000000000000000000000000000000000000000000000000000",
+  "list": "enumerate", "rows": "devices",
+  "kinds": [
+    {
+      "id": "line", "title": "Line input", "uidPrefix": "example.sound.line.",
+      "inputs": 2, "outputs": 0, "rate": 48000,
+      "create": "make", "update": "edit", "remove": "delete",
+      "createFields": [
+        {"key":"name","type":"text","title":"Name","required":true,"maxBytes":32},
+        {"key":"mode","type":"choice","title":"Mode","choices":["mono","stereo"],"default":"stereo"}
+      ],
+      "settings": [
+        {"key":"pad","type":"bool","title":"Pad","default":false}
+      ]
+    },
+    {
+      "id": "readonly", "title": "Monitor", "uidPrefix": "example.sound.monitor.",
+      "inputs": 0, "outputs": 2, "rate": 48000
+    }
+  ]
+}

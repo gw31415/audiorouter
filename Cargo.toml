@@ -1,6 +1,6 @@
 [package]
 name = "audiorouter"
-version = "0.6.0"
+version = "0.7.0"
 edition = "2024"
 description = "Cross-platform command-line audio router with a terminal UI"
 license = "Apache-2.0"
@@ -9,13 +9,10 @@ readme = "README.md"
 keywords = ["audio", "routing", "cpal", "tui", "mixer"]
 categories = ["command-line-utilities", "multimedia::audio"]
 
-[build-dependencies]
-cc = "1"
-
 [dependencies]
 unicode-width = "0.2"
 tempfile = "3"
-audiorouter-core = { path = "crates/audiorouter-core", version = "=0.6.0" }
+audiorouter-core = { path = "crates/audiorouter-core", version = "=0.7.0" }
 mlua = { version = "0.11", features = ["luau", "serialize", "error-send"] }
 sha2 = "0.10"
 serde_json = "1"
@@ -43,7 +40,7 @@ resolver = "3"
 dispatch2 = { version = "0.3", default-features = false, features = ["std"] }
 objc2 = "0.6"
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSObject", "NSString"] }
-objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSRunningApplication", "NSCell", "NSMenu", "NSMenuItem", "NSEvent", "NSWindow", "NSStatusBar", "NSStatusItem", "NSStatusBarButton", "NSControl", "NSButton", "NSImage", "NSResponder", "NSView", "objc2-core-foundation"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSRunningApplication", "NSCell", "NSMenu", "NSMenuItem", "NSEvent", "NSGraphicsContext", "NSWindow", "NSStatusBar", "NSStatusItem", "NSStatusBarButton", "NSControl", "NSButton", "NSImage", "NSResponder", "NSView", "objc2-core-foundation"] }
 objc2-core-audio = { version = "0.3", default-features = false, features = ["std", "AudioHardware"] }
 objc2-core-foundation = "0.3"
 

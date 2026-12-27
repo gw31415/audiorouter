@@ -1,7 +1,14 @@
 //! Single writer for routing, policy and device state. IPC workers own no audio
 //! handles. The emergency gate can close while the writer evaluates a policy.
-use crate::app_capture::{self, Capture, SOURCE};
-use crate::preset_virtuals::{Layout, Publication};
+mod builtin;
+#[cfg(target_os = "macos")]
+mod control;
+mod groups;
+pub(crate) mod providers;
+mod services;
+use crate::app_capture::{self, ServiceHost};
+use crate::virtual_devices::{self, Entry, File};
+pub(crate) type Publication = std::collections::BTreeMap<String, String>;
 use crate::validate::{system_endpoint, validate_pinned_config};
 use crate::{audio::AudioEngine, config::Config, provider::Provider, validate::validate_config};
 use anyhow::{Context, Result, ensure};
@@ -56,22 +63,15 @@ impl PanicLatch {
 }
 static PANIC: PanicLatch = PanicLatch::new();
 static SHUTDOWN: AtomicBool = AtomicBool::new(false);
-// The controller alone opens this gate. A provider can only inhibit audio
-// through its independent lease deadline, never clear panic or resume routing.
+// Only emergency and graph-wide stops inhibit all outputs. Lease checks
+// belong to the controlled send/return consumers, including inline returns.
 const OPEN: usize = 0;
 const CLOSED: usize = 1;
-const MANAGED: usize = 2;
 static GATE: AtomicUsize = AtomicUsize::new(OPEN);
-pub static SHARED_ONLY: AtomicBool = AtomicBool::new(false);
+
 #[inline]
 pub fn blocked() -> bool {
-    PANIC.blocked()
-        || match GATE.load(Ordering::Acquire) {
-            OPEN => false,
-            #[cfg(target_os = "macos")]
-            MANAGED => !crate::provider::lease_valid(),
-            _ => true,
-        }
+    PANIC.blocked() || GATE.load(Ordering::Acquire) != OPEN
 }
 const METHODS: &[&str] = &[
     "status",
@@ -80,6 +80,8 @@ const METHODS: &[&str] = &[
     "capabilities",
     "schema",
     "service.status",
+    "provider.ui_status",
+    "provider.open_ui",
     "service.stop",
     "engine.pause",
     "engine.resume",
@@ -89,9 +91,6 @@ const METHODS: &[&str] = &[
     "panic.clear",
     "mic.mute",
     "mic.unmute",
-    "policy.grant",
-    "policy.list",
-    "policy.revoke",
     "device.list",
     "device.show",
     "graph.get",
@@ -117,10 +116,26 @@ const METHODS: &[&str] = &[
     "processor.get",
     "processor.open_ui",
     "provider.status",
+    "provider.control_status",
+    "provider.control_set",
+    "provider.control_handoff",
+    "provider.control_reset",
+    "provider.control_save",
     "provider.list",
+    "provider.refresh",
+    "provider.inspect",
+    "provider.panel",
+    "provider.put",
+    "provider.create",
+    "provider.update",
+    "provider.remove",
+    "provider.rename",
+    "provider.stop",
     "driver.status",
     "virtual.show",
     "virtual.publish",
+    "virtual.plan",
+    "virtual.rate",
     "virtual.list",
     "virtual.create",
     "virtual.remove",
@@ -131,7 +146,6 @@ const METHODS: &[&str] = &[
     "operation.wait",
     "operation.get",
     "config.use",
-    "permission.list",
 ];
 pub fn operations() -> Vec<&'static str> {
     METHODS.iter().chain(policy::OPS).copied().collect()
@@ -144,25 +158,55 @@ fn describe(op: &str) -> Value {
         "config.test" => "inventory?:object set?:object expect?:object",
         "config.plan" | "config.diff" | "config.check" => "inventory?:object set?:object",
         "role.bind" => "id:role value:endpoint_id",
-        "policy.grant" | "policy.revoke" => "id?:route_id from?:endpoint_id to?:endpoint_id",
-        "processor.set" | "route.set" => "id:string set:object selection_generation?:integer",
+        "processor.set" => "id:string set:object selection_generation?:integer",
+        "route.set" => {
+            "id:string set:object selection_generation?:integer inventory_generation?:integer"
+        }
         "engine.set" | "param.set" => "set:object selection_generation?:integer",
         "param.reset" => "id?:string",
         "selection.auto" => "resume?:boolean",
         "preset.apply" | "scene.apply" => "id:string set?:object resume?:boolean",
         "preset.describe" | "preset.form" => "id:string set?:object",
+        "settings.delete" => "id:string",
+        "settings.form" => "mode:scene|preset id:string",
+        "settings.edit" => "mode:scene|preset id:string set:object",
         "scene.save" => "id:string overwrite?:boolean",
         "scene.rename" | "scene.duplicate" | "preset.duplicate" => "id:string name:string",
-        "graph.validate" | "graph.apply" => "graph:object",
-        "route.add" => "route:object",
-        "route.draft_add" => {
+        "graph.validate" => "graph:object",
+        "graph.apply" => "graph:object inventory_generation?:integer selection_generation?:integer",
+        "route.remove" => "id:string inventory_generation?:integer selection_generation?:integer",
+        "route.add" | "route.draft_add" => {
             "route:object inventory_generation?:integer selection_generation?:integer"
         }
         "draft.apply" | "draft.discard" => {
             "inventory_generation?:integer selection_generation?:integer"
         }
+        "provider.ui_status" | "provider.open_ui" => "provider:string uid:string",
+        "provider.refresh" => "provider:string",
+        "provider.control_status" => "uid:string",
+        "provider.control_set" => "uid:string owner_epoch:string set:object",
+        "provider.control_handoff" => "uid:string owner_epoch:string params:object",
+        "provider.control_reset" | "provider.control_save" => {
+            "uid:string owner_epoch:string revision:string"
+        }
+        "provider.inspect" => "provider:string",
+        "provider.panel" => {
+            "provider:string uid:string revision:integer owner_epoch:string declarationHash:string display_id:string"
+        }
+        "provider.put" => {
+            "provider:string uid:string revision:integer owner_epoch:string declarationHash:string payload:object"
+        }
+        "provider.create" => "provider:string kind:string values:object request_id:string",
+        "provider.update" | "provider.rename" => {
+            "provider:string uid:string revision:integer values:object owner_epoch?:string"
+        }
+        "provider.remove" => "provider:string uid:string revision:integer owner_epoch?:string",
+        "provider.stop" => "provider:string uid:string",
+        "virtual.rate" => "sample_rate:integer",
+        "virtual.publish" => "hash?:string",
+        "scene.param_clear" => "id:string scene:string selection_generation:integer",
         "virtual.create" | "virtual.update" => {
-            "id:string name?:string channels?:integer low_latency?:boolean"
+            "id:string name?:string channels?:integer low_latency?:boolean limiter?:boolean uid?:string"
         }
         "source.put" => "id:string source:string hash?:string",
         "source.delete" => "id:string hash:string",
@@ -173,17 +217,20 @@ fn describe(op: &str) -> Value {
         "meter.get" => "detail?:boolean",
         "operation.get" | "plan.show" | "plan.apply" | "source.read" | "role.unbind"
         | "role.explain" | "device.show" | "preset.delete" | "scene.show" | "scene.delete"
-        | "processor.get" | "processor.open_ui" | "processor.save" | "processor.reset"
-        | "processor.show" | "param.get" | "route.remove" | "route.show" | "route.explain"
-        | "virtual.remove" | "virtual.show" => "id:string",
+        | "processor.get" | "processor.open_ui" | "processor.reset" | "processor.show"
+        | "param.get" | "route.show" | "route.explain" | "virtual.show" => "id:string",
+        "virtual.remove" => "id:string uid?:string",
         _ => "",
     };
     let read = matches!(
         op.split('.').next_back().unwrap(),
         "status"
+            | "control_status"
             | "show"
             | "get"
             | "list"
+            | "panel"
+            | "inspect"
             | "describe"
             | "explain"
             | "read"
@@ -231,7 +278,7 @@ pub fn schema() -> Value {
         .iter()
         .map(|op| (op.to_string(), describe(op)))
         .collect::<serde_json::Map<_, _>>();
-    json!({"api_version":1,"methods":methods,"operations":operations(),"local":["service.start","service.stop","service.enable","service.disable","service.restart","dashboard","tui","completions","device.watch","meter.watch","preset.watch","view.watch"],"transport":"one newline-delimited JSON object per connection","max_bytes":audiorouter::LIMIT,"request":{"op":"string","args":"object","if_revision":"optional integer","request_id":"optional string"},"response":{"ok":"boolean","data":"operation result","error":"{code,message}","revision":"integer"},"args":{"id":"resource id","set":"object of parameter values","selection_generation":"optional integer","dry_run":"preview preset.apply or scene.apply","policy.grant":"id: route id or from/to: endpoint ids","graph.apply":"graph: config","route.add":"route: route config","role.bind":"id: role, value: endpoint id"},"audio_control":cfg!(target_os="macos"),"virtual_devices":cfg!(target_os="macos")})
+    json!({"api_version":1,"methods":methods,"operations":operations(),"local":["service.start","service.stop","service.enable","service.disable","service.restart","dashboard","tui","completions","device.watch","meter.watch","preset.watch","view.watch"],"transport":"one newline-delimited JSON object per connection","max_bytes":audiorouter::LIMIT,"request":{"op":"string","args":"object","if_revision":"optional integer","request_id":"optional string"},"response":{"ok":"boolean","data":"operation result","error":"{code,message}","revision":"integer"},"args":{"id":"resource id","set":"object of parameter values","selection_generation":"optional integer","dry_run":"preview preset.apply or scene.apply","graph.apply":"graph: config","route.add":"route: route config","role.bind":"id: role, value: endpoint id"},"audio_control":cfg!(target_os="macos"),"virtual_devices":cfg!(target_os="macos")})
 }
 pub(crate) fn atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     use std::io::Write;
@@ -253,47 +300,20 @@ fn counter() -> u64 {
 struct Safety {
     paused: bool,
     muted: bool,
-    grants: BTreeSet<(String, String)>,
-    // Legacy grants have no verified port. Never infer speaker consent.
-    #[serde(default)]
-    headphones: BTreeSet<(String, String)>,
-    #[serde(default)]
-    speakers: BTreeSet<(String, String)>,
 }
-impl Safety {
-    fn approve(&mut self, pair: (String, String), device: &Value) {
-        self.headphones.remove(&pair);
-        self.speakers.remove(&pair);
-        if device["monitorReason"] == "headphones" && device["safeMonitor"] == true {
-            self.headphones.insert(pair.clone());
-        } else if device["monitorReason"] == "built_in_speaker_or_unknown" {
-            self.speakers.insert(pair.clone());
-        }
-        self.grants.insert(pair);
-    }
-    fn permits(&self, pair: &(String, String), device: &Value) -> bool {
-        if !self.grants.contains(pair) {
-            return false;
-        }
-        if self.headphones.contains(pair) {
-            return device["monitorReason"] == "headphones" && device["safeMonitor"] == true;
-        }
-        device["monitorReason"] != "built_in_speaker_or_unknown" || self.speakers.contains(pair)
-    }
-    fn revoke(&mut self, pair: &(String, String)) -> bool {
-        self.headphones.remove(pair);
-        self.speakers.remove(pair);
-        self.grants.remove(pair)
-    }
-    fn clear_grants(&mut self) {
-        self.headphones.clear();
-        self.speakers.clear();
-        self.grants.clear();
+#[derive(Debug)]
+struct FailedControl(String, String);
+impl std::fmt::Display for FailedControl {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "processor_unavailable: {}: {}", self.0, self.1)
     }
 }
+impl std::error::Error for FailedControl {}
 struct Controller {
-    capture: Capture,
+    services: services::Hosts,
     publication: Publication,
+    virtual_devices: Vec<Value>,
+    virtual_sample_rate: u32,
     #[cfg(target_os = "macos")]
     jack: crate::headphones::Jack,
     reasons: Vec<Value>,
@@ -306,7 +326,9 @@ struct Controller {
     engine: Option<AudioEngine>,
     error: Option<String>,
     provider: Provider,
-    processor: Value,
+    #[cfg(target_os = "macos")]
+    control: std::collections::BTreeMap<String, control::Resident>,
+    processors: std::collections::BTreeMap<String, Value>,
     safety: Safety,
     active: Value,
     draft: Option<Value>,
@@ -315,6 +337,7 @@ struct Controller {
     events: VecDeque<Value>,
     cursor: u64,
     plans: VecDeque<(String, u64, Instant, Value)>,
+    provider_job: Option<providers::Job>,
     requests: VecDeque<(String, Value, Value)>,
     last_meter: Option<Instant>,
     stats: Value,
@@ -354,6 +377,89 @@ fn without_system_routes(
     (reduced, excluded)
 }
 
+// Prefer the exact failed stream when the backend identifies it. Unknown
+// errors use bounded retries, preserving the mix before sacrificing inputs.
+fn retry_exclusions(
+    config: &Config,
+    reasons: &[Value],
+    groups: &BTreeSet<usize>,
+    message: &str,
+) -> Vec<BTreeSet<usize>> {
+    let mut failed = BTreeSet::new();
+    for (i, r) in config
+        .routes
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| reasons[*i].is_null())
+    {
+        for (side, alias) in [("input", &r.from), ("output", &r.to)] {
+            if message.contains(&format!("failed to open {side} stream for {alias} with "))
+                || message.contains(&format!("failed to start {side} stream for {alias}: "))
+            {
+                failed.insert(i);
+            }
+        }
+    }
+    let system = |input, output| {
+        without_system_routes(config, reasons, input, output)
+            .1
+            .into_iter()
+            .collect::<BTreeSet<_>>()
+    };
+    let monitor = system(false, true);
+    let input = system(true, false);
+    let apps: BTreeSet<_> = groups
+        .iter()
+        .copied()
+        .filter(|&i| reasons[i].is_null())
+        .collect();
+    let mut choices = vec![];
+    if !failed.is_empty() {
+        choices.push(failed.clone());
+        choices.push(failed.union(&monitor).copied().collect());
+        choices.push(failed.union(&apps).copied().collect());
+        choices.push(failed.union(&input).copied().collect());
+        choices.push(failed.union(&monitor).chain(&apps).copied().collect());
+        return choices;
+    }
+    let both = system(true, true);
+    for branch in [&monitor, &apps, &input, &both] {
+        choices.push(branch.clone());
+    }
+    for branch in [&monitor, &input, &both] {
+        choices.push(branch.union(&apps).copied().collect());
+    }
+    choices
+}
+
+fn exclude_orphan_returns(
+    excluded: &mut BTreeSet<usize>,
+    indices: &[usize],
+    pairs: &[(String, String)],
+    controlled: &[&str],
+) {
+    loop {
+        let before = excluded.len();
+        for &id in controlled {
+            if !indices
+                .iter()
+                .zip(pairs)
+                .any(|(i, (_, to))| to == id && !excluded.contains(i))
+            {
+                excluded.extend(
+                    indices
+                        .iter()
+                        .zip(pairs)
+                        .filter_map(|(i, (from, _))| (from == id).then_some(*i)),
+                );
+            }
+        }
+        if excluded.len() == before {
+            break;
+        }
+    }
+}
+
 fn endpoint<'a>(inventory: &'a Value, name: &str, input: bool) -> Result<&'a Value> {
     let exact = name.starts_with("id:");
     let name = name.strip_prefix("id:").unwrap_or(name);
@@ -390,6 +496,10 @@ fn endpoint<'a>(inventory: &'a Value, name: &str, input: bool) -> Result<&'a Val
         .next()
         .with_context(|| format!("device_missing: {name}"))?;
     ensure!(matches.next().is_none(), "ambiguous_device: {name}");
+    ensure!(
+        !d["uid"].as_str().is_some_and(app_capture::valid_uid),
+        "protected inputs require a stable device id"
+    );
     Ok(d)
 }
 // Treat only known loopback endpoints as internal playback -> capture
@@ -399,10 +509,7 @@ fn check_feedback(inv: &Value, pairs: &[(String, String)]) -> Result<()> {
         .as_array()
         .into_iter()
         .flatten()
-        .filter(|d| {
-            let uid = d["uid"].as_str().unwrap_or("");
-            uid.starts_with("dev.amas.audiorouter.") || uid == "Koe_UID"
-        })
+        .filter(|d| crate::distribution::possible_loopback(d))
         .filter_map(|d| d["id"].as_str())
         .collect();
     let mut remaining = digital;
@@ -432,17 +539,11 @@ fn pinned(
     for route in &c.routes {
         let mut resolve = |alias: &str, input| -> Result<String> {
             let device = binding(&c, alias);
-            if alias.starts_with("app:") || device.starts_with("app:") {
-                ensure!(
-                    input && alias == SOURCE && device == SOURCE,
-                    "invalid application endpoint"
-                );
-                return Ok(SOURCE.to_owned());
-            }
-            ensure!(!publication.unavailable(device), "device_missing: {device}");
-            let matched = if system_endpoint(device) {
-                endpoint(inv, device, input)?
-            } else if let Some(uid) = publication.ids.get(device) {
+            let declared = c.virtual_devices.iter().any(|v| v.name == device);
+            let matched = if declared {
+                let uid = publication
+                    .get(device)
+                    .with_context(|| format!("device_missing: unpublished virtual {device}"))?;
                 inv[if input { "inputs" } else { "outputs" }]
                     .as_array()
                     .and_then(|items| items.iter().find(|d| d["uid"] == *uid))
@@ -462,7 +563,7 @@ fn pinned(
                 );
             }
             let id = matched["id"].as_str().context("missing id")?.to_owned();
-            if c.virtual_devices.iter().any(|v| v.name == device) {
+            if declared {
                 ensure!(
                     matched["uid"]
                         .as_str()
@@ -527,8 +628,10 @@ impl Controller {
         atomic(&marker, b"running")?;
         let policy = Policy::new(root.clone(), dir.clone());
         let c = Self {
-            capture: Capture::new(),
-            publication: Publication::startup(&dir),
+            services: services::Hosts::default(),
+            publication: Publication::default(),
+            virtual_devices: Vec::new(),
+            virtual_sample_rate: crate::config::DEFAULT_SAMPLE_RATE,
             #[cfg(target_os = "macos")]
             jack: Default::default(),
             reasons: vec![],
@@ -542,7 +645,9 @@ impl Controller {
             engine: None,
             error: None,
             provider: Provider::default(),
-            processor: Value::Null,
+            #[cfg(target_os = "macos")]
+            control: Default::default(),
+            processors: Default::default(),
             active: Value::Null,
             draft: None,
             manual: None,
@@ -550,6 +655,7 @@ impl Controller {
             events: VecDeque::new(),
             cursor: counter(),
             plans: VecDeque::new(),
+            provider_job: None,
             requests: VecDeque::new(),
             last_meter: None,
             stats: json!({}),
@@ -567,17 +673,24 @@ impl Controller {
             json!({"op":op,"cursor":self.cursor,"revision":self.revision,"error":self.error}),
         );
     }
-    fn deactivate(&mut self) {
-        self.stop_audio();
-        if !self.publication.matches(&Layout::default())
-            && let Err(e) = self.publication.publish(&self.dir, Layout::default())
-        {
-            self.error = Some(format!("unpublish preset devices: {e:#}"));
-        }
-    }
     fn stop_audio(&mut self) {
+        for host in self.services.selections() {
+            host.await_publication(false);
+            host.target(app_capture::Downstream::new());
+        }
         self.stop_engine();
-        self.capture.stop();
+    }
+    fn retain_control(&mut self) {
+        #[cfg(target_os = "macos")]
+        let idle = if service_inhibited() {
+            Default::default()
+        } else {
+            providers::standalone_all()
+        };
+        #[cfg(not(target_os = "macos"))]
+        let idle = std::collections::BTreeMap::<String, Value>::new();
+        self.provider
+            .retain(|uid| self.processors.contains_key(uid) || idle.contains_key(uid));
     }
     fn stop_engine(&mut self) {
         GATE.store(CLOSED, Ordering::Release);
@@ -585,20 +698,21 @@ impl Controller {
             e.stop();
             drop(e)
         }
-        self.provider.release();
+        self.processors.clear();
+        self.retain_control();
         #[cfg(target_os = "macos")]
         {
             let _ = self.jack.watch(None);
         }
         self.active = Value::Null;
-        self.processor = Value::Null;
     }
     fn update_inventory(&mut self, inventory: Value, invalid: bool) {
         // A device change may also select a different scene. Even a failed
         // evaluation invalidates routes based on the previous endpoints.
         let apps_only = !invalid
             && self.devices["all"] == inventory["all"]
-            && self.devices["applications"] != inventory["applications"]
+            && (self.devices["applications"] != inventory["applications"]
+                || self.devices["service_states"] != inventory["service_states"])
             && self.devices["inputs"] == inventory["inputs"]
             && self.devices["outputs"] == inventory["outputs"];
         let before = apps_only.then(|| self.topology());
@@ -609,7 +723,7 @@ impl Controller {
         self.devices = inventory;
         if let Err(e) = self.policy.inventory(&self.devices) {
             self.devices = Value::Null;
-            self.deactivate();
+            self.stop_audio();
             self.error = Some(e);
             self.change("inventory.error");
             return;
@@ -625,27 +739,7 @@ impl Controller {
         self.reconcile();
         self.change("device.change");
     }
-    fn mix_uid(&self) -> Option<&str> {
-        let config = self.config().ok()?;
-        if config.routes.iter().any(|r| r.from == SOURCE) {
-            return app_capture::mix_uid(&config, &self.publication).ok();
-        }
-        // The preset may publish a single mic even while its source and
-        // processor are disconnected. Keep readers hidden during that gap.
-        if self.publication.ids.len() == 1 {
-            let (name, uid) = self.publication.ids.first_key_value()?;
-            return (!self.publication.unavailable(name)
-                && config.virtual_devices.iter().any(|v| &v.name == name))
-            .then_some(uid);
-        }
-        // Hide readers before the first app is selected, too.
-        let mut sinks = self.publication.ids.iter().filter(|(name, _)| {
-            !self.publication.unavailable(name) && config.routes.iter().any(|r| &r.to == *name)
-        });
-        let (_, uid) = sinks.next()?;
-        sinks.next().is_none().then_some(uid)
-    }
-    fn inventory(&self) -> Result<Value> {
+    fn inventory(&mut self) -> Result<Value> {
         let devices = audiorouter_core::list_audio_devices()?;
         #[cfg(target_os = "macos")]
         let devices = {
@@ -654,22 +748,11 @@ impl Controller {
             devices
         };
         let mut inventory = serde_json::to_value(devices)?;
-        for key in ["all", "inputs", "outputs"] {
-            if let Some(rows) = inventory[key].as_array_mut() {
-                rows.retain(|d| {
-                    !d["uid"]
-                        .as_str()
-                        .is_some_and(|uid| uid.starts_with(app_capture::PRIVATE_PREFIX))
-                });
-            }
-        }
-        inventory["applications"] = crate::app_tap::applications();
-        if let Some(uid) = self.mix_uid() {
-            app_capture::filter_options(
-                &mut inventory["applications"],
-                &crate::app_tap::readers(uid),
-            );
-        }
+
+        self.services
+            .heartbeat(self.engine.as_ref().is_none_or(AudioEngine::edits_applied));
+        inventory["applications"] = json!([]);
+        inventory["service_states"] = self.services.states();
         Ok(policy::with_system_devices(&inventory))
     }
     fn refresh(&mut self) {
@@ -698,21 +781,14 @@ impl Controller {
         let source_changed = crate::headphones::pending();
         #[cfg(not(target_os = "macos"))]
         let source_changed = false;
-        let tap_changed = !missing
-            && !self.safety.paused
-            && !self.safety.muted
-            && !blocked_panic()
-            && !SHUTDOWN.load(Ordering::Acquire)
-            && self.capture.poll();
         if self.devices != inventory || invalid || source_changed {
             self.update_inventory(inventory, invalid);
-        } else if missing && (self.engine.is_some() || !self.publication.ids.is_empty()) {
-            self.deactivate();
+        } else if missing && self.error.as_deref() != Some("config_missing") {
+            self.stop_audio();
             self.error = Some("config_missing".into());
             self.change("config.missing")
         } else if !missing
             && (self.error.is_some()
-                || tap_changed
                 || self
                     .reasons
                     .iter()
@@ -724,7 +800,7 @@ impl Controller {
             let old = self.error.clone();
             let reasons = self.reasons.clone();
             self.reconcile();
-            if old != self.error || reasons != self.reasons || tap_changed {
+            if old != self.error || reasons != self.reasons {
                 self.change("engine.retry")
             }
         }
@@ -738,6 +814,11 @@ impl Controller {
         Ok(serde_json::from_value(self.graph().clone())?)
     }
     fn reconcile(&mut self) {
+        self.reconcile_routes();
+        #[cfg(target_os = "macos")]
+        self.sync_control(false);
+    }
+    fn reconcile_routes(&mut self) {
         self.reasons.clear();
         self.error = None;
         if self.devices.is_null() {
@@ -745,41 +826,10 @@ impl Controller {
             self.error = Some("inventory_unavailable".into());
             return;
         }
-        if let Err(e) = self.apply_guarded() {
+        if let Err(e) = self.apply() {
             self.stop_audio();
             self.error = Some(format!("{e:#}"))
         }
-    }
-    fn apply_guarded(&mut self) -> Result<()> {
-        self.apply()?;
-        // A reader can start after inventory discovery, including immediately
-        // after publication. The native tap already excludes such readers.
-        // Re-evaluate once to remove their checkmarks and retire an empty mix.
-        let blocked = self.capture.blocked();
-        if blocked.is_empty() || !self.uses_policy() {
-            return Ok(());
-        }
-        let key = self.policy.snapshot()["key"].clone();
-        let capture = self.policy.snapshot()["app_capture"].clone();
-        app_capture::filter_options(&mut self.devices["applications"], blocked);
-        self.policy
-            .inventory(&self.devices)
-            .map_err(anyhow::Error::msg)?;
-        // The policy may select a different scene based on running apps.
-        // Never forward an edit to a different binding or selection.
-        let snapshot = self.policy.snapshot();
-        if snapshot["key"] == key
-            && snapshot["app_capture"] == capture
-            && let Some(edit) = app_capture::removal(snapshot, blocked)
-            && let Err(e) = self.policy.call("param.set", &edit)
-        {
-            // Custom locked fields may refuse an edit. Keep the HAL exclusion
-            // and leave their unavailable option removable when unlocked.
-            tracing::warn!("cannot remove mix reader from application selection: {e}");
-        }
-        self.draft = None;
-        self.refresh_overlay();
-        self.apply()
     }
     fn apply(&mut self) -> Result<()> {
         if blocked_panic() || self.safety.paused || self.safety.muted {
@@ -791,140 +841,92 @@ impl Controller {
         }
         self.reasons.clear();
         let config = self.config()?;
-        let layout = if self.uses_policy() {
-            Layout::selected(self.policy.snapshot(), &config)?
-        } else {
-            Layout::default()
-        };
-        if layout == Layout::default() && !self.publication.matches(&layout) {
-            // Switch directly to the approved native endpoints while the old
-            // loopbacks still exist, then retire them even if routing failed.
-            let result = self.apply_routes(&config);
-            if let Err(e) = self.publication.publish(&self.dir, layout) {
-                self.error = Some(format!("unpublish preset devices: {e:#}"));
-            }
-            return result;
-        }
-        if !self.publication.matches(&layout) {
-            // HAL defers retirement of running devices. Let apply_plan keep
-            // unaffected streams and the processor lease through a toggle.
-            if let Err(e) = self.publication.publish(&self.dir, layout) {
-                self.error = Some(format!("preset publication failed: {e:#}"));
-            } else {
-                self.devices = self.inventory()?;
-                self.inventory_generation += 1;
-                self.draft = None;
-                self.policy
-                    .inventory(&self.devices)
-                    .map_err(anyhow::Error::msg)?;
-                self.refresh_overlay();
-            }
-        }
-        let config = self.config()?;
-        if self.uses_policy() && self.error.is_none() {
-            ensure!(
-                self.publication
-                    .matches(&Layout::selected(self.policy.snapshot(), &config)?),
-                "preset devices changed during publication"
-            );
-        }
-        self.apply_routes(&config)
-    }
-    fn apply_routes(&mut self, config: &Config) -> Result<()> {
-        // The logical grant applies only to this owned virtual destination.
-        // A private aggregate is created only for a live, validated selection.
-        let requested = self.error.is_none()
-            && self.uses_policy()
-            && !self.policy.snapshot()["app_capture"].is_null()
-            && !blocked_panic()
-            && !SHUTDOWN.load(Ordering::Acquire);
-        if requested {
-            let selection =
-                app_capture::selection(self.policy.snapshot(), config, &self.publication);
-            let approved = selection.and_then(|ids| {
-                let mut source = config.clone();
-                source.routes.retain(|r| r.from == SOURCE);
-                let pair = pinned(&source, &self.devices, &self.publication)?
-                    .1
-                    .remove(0);
-                let sink = endpoint(&self.devices, &format!("id:{}", pair.1), false)?;
-                ensure!(
-                    sink["uid"] == app_capture::mix_uid(config, &self.publication)?,
-                    "application endpoint mismatch"
-                );
-                ensure!(self.safety.permits(&pair, sink), "approval_required");
-                Ok(ids)
-            });
-            match approved {
-                Ok(ids) => {
-                    let mix_uid = app_capture::mix_uid(config, &self.publication)?.to_owned();
-                    self.capture.select(ids, &mix_uid);
-                }
-                Err(e) => {
-                    self.capture.stop();
-                    self.capture.status = json!({"code":"app_disabled","message":e.to_string()});
-                }
-            }
-        } else {
-            self.capture.stop();
-        }
-        let result = self.apply_available(config);
-        if let Err(e) = &result
-            && !self.capture.inputs.is_empty()
-        {
-            // A new HAL aggregate can be absent or not yet negotiable. Keep
-            // the independently approved voice and monitor routes running.
-            self.capture.failed(e);
-            self.reasons.clear();
-            return self.apply_available(config);
-        }
-        result
-    }
-    fn apply_available(&mut self, config: &Config) -> Result<()> {
-        if config.routes.is_empty() {
-            self.stop_audio();
-            return Ok(());
-        }
-        let (available, app_pending) = self.available_routes(config)?;
-        if available.routes.is_empty() {
-            // A selected player may be the only approved source. Retire its
-            // streams while it is closed, but keep polling its allowlist.
-            if app_pending {
+        let (mut available, groups) = self.available_routes(&config)?;
+        let error = loop {
+            if available.routes.is_empty() {
                 self.stop_engine();
-            } else {
-                self.stop_audio();
-            }
-            return Ok(());
-        }
-        let Err(error) = self.start_routes(&available) else {
-            return Ok(());
-        };
-        // Some Bluetooth profiles report enough channels but cannot open at
-        // this rate. Try dropping the monitor first, before dropping any
-        // capture. Retry on the next inventory poll even if IDs are unchanged.
-        let mut attempted = vec![];
-        for (input, output) in [(false, true), (true, false), (true, true)] {
-            let (reduced, excluded) = without_system_routes(config, &self.reasons, input, output);
-            if reduced.routes.is_empty() || excluded.is_empty() || attempted.contains(&excluded) {
-                continue;
-            }
-            if self.start_routes(&reduced).is_ok() {
-                for i in excluded {
-                    self.reasons[i] =
-                        json!({"code":"stream_unavailable","message":error.to_string()});
-                }
                 return Ok(());
             }
-            attempted.push(excluded);
+            let Err(error) = self.start_routes(&available) else {
+                return Ok(());
+            };
+            let Some(failure) = error.downcast_ref::<FailedControl>() else {
+                break error;
+            };
+            available = self.without_processor(&config, &failure.0, &error.to_string())?;
+        };
+        // Every attempt starts with the same protected graph. Never change
+        // demand, public reasons or endpoint bindings on a failed attempt.
+        let (_, pairs) = pinned(&available, &self.devices, &self.publication)?;
+        let indices: Vec<_> = self
+            .reasons
+            .iter()
+            .enumerate()
+            .filter_map(|(i, r)| r.is_null().then_some(i))
+            .collect();
+        let managed = if self.uses_policy() {
+            self.policy.processors()
+        } else {
+            json!([])
+        };
+        let controlled: Vec<_> = managed
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|p| {
+                endpoint(&self.devices, p["device"].as_str()?, false).ok()?["id"]
+                    .as_str()
+                    .map(str::to_owned)
+            })
+            .collect();
+        let controlled: Vec<_> = controlled.iter().map(String::as_str).collect();
+        let message = error.to_string();
+        let mut attempted = BTreeSet::new();
+        for mut excluded in retry_exclusions(&config, &self.reasons, &groups, &message) {
+            exclude_orphan_returns(&mut excluded, &indices, &pairs, &controlled);
+            if excluded.is_empty()
+                || excluded.len() == indices.len()
+                || !attempted.insert(excluded.clone())
+            {
+                continue;
+            }
+            let mut reduced = available.clone();
+            reduced.routes = indices
+                .iter()
+                .filter(|i| !excluded.contains(i))
+                .map(|&i| config.routes[i].clone())
+                .collect();
+            if self.start_routes(&reduced).is_err() {
+                continue;
+            }
+            if !groups.is_disjoint(&excluded) {
+                // Keep the acknowledged downstream union through retirement.
+                let retained: BTreeSet<_> = indices
+                    .iter()
+                    .zip(&pairs)
+                    .filter(|(i, _)| groups.contains(i) && !excluded.contains(i))
+                    .filter_map(|(_, (from, _))| {
+                        endpoint(&self.devices, &format!("id:{from}"), true).ok()?["uid"].as_str()
+                    })
+                    .collect();
+                for host in self.services.selections() {
+                    let mut next = host.active.clone();
+                    next.retain(|uid, _| retained.contains(uid.as_str()));
+                    host.target(next);
+                }
+            }
+            for i in excluded {
+                self.reasons[i] = json!({"code":"stream_unavailable","message":message});
+            }
+            return Ok(());
         }
         Err(error)
     }
-    fn available_routes(&mut self, config: &Config) -> Result<(Config, bool)> {
+    fn available_routes(&mut self, config: &Config) -> Result<(Config, BTreeSet<usize>)> {
         let mut available = config.clone();
         self.reasons.clear();
-        let mut app_pending = false;
         available.routes.clear();
-        let mut approved = Vec::new();
+        let mut candidates = Vec::new();
         for (index, r) in config.routes.iter().enumerate() {
             let single = Config {
                 engine: config.engine.clone(),
@@ -932,27 +934,13 @@ impl Controller {
                 virtual_devices: config.virtual_devices.clone(),
                 routes: vec![r.clone()],
             };
-            let reason = match pinned(&single, &self.devices, &self.publication) {
-                Ok((_, pairs))
-                    if self.safety.permits(
-                        &pairs[0],
-                        endpoint(&self.devices, &format!("id:{}", pairs[0].1), false)?,
-                    ) =>
-                {
-                    if r.from == SOURCE && self.capture.inputs.is_empty() {
-                        app_pending = self.capture.waiting();
-                        if self.capture.status.is_null() {
-                            json!({"code":"app_disabled"})
-                        } else {
-                            self.capture.status.clone()
-                        }
-                    } else {
-                        approved.push((index, pairs[0].clone()));
-                        Value::Null
-                    }
-                }
+            let reason = match self
+                .check_virtual_rate(&single)
+                .and_then(|_| pinned(&single, &self.devices, &self.publication))
+            {
                 Ok((_, pairs)) => {
-                    json!({"code":"approval_required","from":pairs[0].0,"to":pairs[0].1})
+                    candidates.push((index, pairs[0].clone()));
+                    Value::Null
                 }
                 Err(e) => json!({"code":"device_unavailable","message":e.to_string()}),
             };
@@ -960,25 +948,68 @@ impl Controller {
         }
         // Give fixed routes priority if a new default closes a digital loop.
         // Preserve route order and reason indices for the public graph.
-        let pairs = approved
+        let pairs = candidates
             .iter()
             .map(|(_, pair)| pair.clone())
             .collect::<Vec<_>>();
         if check_feedback(&self.devices, &pairs).is_err() {
-            approved.sort_by_key(|(i, _)| {
+            candidates.sort_by_key(|(i, _)| {
                 let r = &config.routes[*i];
                 [r.from.as_str(), r.to.as_str()]
                     .into_iter()
                     .any(|name| system_endpoint(binding(config, name)))
             });
             let mut accepted = vec![];
-            for (i, pair) in approved {
+            for (i, pair) in candidates.iter().cloned() {
                 accepted.push(pair);
                 if let Err(e) = check_feedback(&self.devices, &accepted) {
                     accepted.pop();
                     self.reasons[i] = json!({"code":"digital_feedback","message":e.to_string()});
                 }
             }
+        }
+        candidates.retain(|(i, _)| self.reasons[*i].is_null());
+        // If the sending device disappears, never open a policy processor
+        // return as an independent, uncontrolled reader.
+        if self.uses_policy() {
+            let processors = self.policy.processors();
+            loop {
+                let before = candidates.len();
+                let sinks: BTreeSet<_> = candidates.iter().map(|(_, (_, to))| to.clone()).collect();
+                candidates.retain(|(i, (from, _))| {
+                    if !sinks.contains(from)
+                        && endpoint(&self.devices, &format!("id:{from}"), true).is_ok_and(|d| {
+                            processors
+                                .as_array()
+                                .is_some_and(|ps| ps.iter().any(|p| p["uid"] == d["uid"]))
+                        })
+                    {
+                        self.reasons[*i] =
+                            json!({"code":"device_unavailable","message":"処理元の入力待ち"});
+                        return false;
+                    }
+                    true
+                });
+                if candidates.len() == before {
+                    break;
+                }
+            }
+        }
+        let groups = self.protect_routes(&candidates, config);
+        // A preset can reference a stable input ID before its owner has
+        // restored the HAL registration. Prepare only on a live application,
+        // with no demand until the input and downstream have been pinned.
+        for host in self.services.selections() {
+            let waiting = config.routes.iter().enumerate().any(|(i, r)| {
+                !r.mute
+                    && self.reasons[i]["code"] == "device_unavailable"
+                    && binding(config, &r.from)
+                        .strip_prefix("id:coreaudio:")
+                        .and_then(crate::distribution::selection_owner)
+                        == Some(host.id())
+                    && endpoint(&self.devices, binding(config, &r.from), true).is_err()
+            });
+            host.await_publication(waiting);
         }
         available.routes.extend(
             config
@@ -988,13 +1019,81 @@ impl Controller {
                 .filter(|(_, reason)| reason.is_null())
                 .map(|(route, _)| route.clone()),
         );
-        Ok((available, app_pending))
+        Ok((available, groups))
     }
-    fn start_routes(&mut self, available: &Config) -> Result<()> {
-        let (mut c, pairs) = pinned(available, &self.devices, &self.publication)?;
-        if pairs.iter().any(|(from, _)| from == SOURCE) {
-            app_capture::expand(&mut c, &self.capture.inputs)?;
+    fn check_virtual_rate(&self, config: &Config) -> Result<()> {
+        if config.engine.sample_rate == self.virtual_sample_rate {
+            return Ok(());
         }
+        for r in &config.routes {
+            for (alias, input) in [(&r.from, true), (&r.to, false)] {
+                let name = binding(config, alias);
+                let registered = if config.virtual_devices.iter().any(|d| d.name == name) {
+                    self.publication.contains_key(name)
+                } else {
+                    endpoint(&self.devices, name, input)
+                        .is_ok_and(|e| self.publication.values().any(|u| e["uid"] == *u))
+                };
+                ensure!(
+                    !registered,
+                    "conflict: 仮想デバイス {alias} のサンプルレートは {} Hz です。音声設定を同じ値にしてください。",
+                    self.virtual_sample_rate
+                );
+            }
+        }
+        Ok(())
+    }
+
+    fn virtual_outputs(&self, config: &Config) -> std::collections::BTreeMap<String, String> {
+        config
+            .routes
+            .iter()
+            .filter_map(|r| {
+                let name = binding(config, &r.to);
+                if config.virtual_devices.iter().any(|v| v.name == name) {
+                    // Keep unresolved references visible but non-editable.
+                    // pinned() separately requires their published UID.
+                    return Some((r.to.clone(), name.to_owned()));
+                }
+                let uid = endpoint(&self.devices, name, false).ok()?["uid"].as_str()?;
+                let id = self.publication.iter().find(|(_, u)| *u == uid)?.0;
+                Some((r.to.clone(), id.clone()))
+            })
+            .collect()
+    }
+
+    // AudioEngine creates one mixer per output alias. Collapse aliases of a
+    // registered UID only in the engine copy, leaving UI, meters and route
+    // indices in graph order and physical output settings untouched.
+    fn engine_config(&self, available: &Config) -> Result<(Config, Vec<(String, String)>)> {
+        let (mut c, pairs) = pinned(available, &self.devices, &self.publication)?;
+        let ids = self.virtual_outputs(available);
+        let mut destinations = std::collections::BTreeMap::new();
+        for route in &mut c.routes {
+            let Some(id) = ids.get(&route.to) else {
+                continue;
+            };
+            let output = destinations.entry(id).or_insert_with(|| route.to.clone());
+            route.to.clone_from(output);
+        }
+        for (id, alias) in destinations {
+            let entry = self
+                .virtual_devices
+                .iter()
+                .find(|v| v["id"] == *id)
+                .context("missing registered virtual output")?;
+            let d = c
+                .devices
+                .iter_mut()
+                .find(|d| d.name == alias)
+                .context("missing output alias")?;
+            d.limiter = entry["limiter"] == true;
+        }
+        Ok((c, pairs))
+    }
+
+    fn start_routes(&mut self, available: &Config) -> Result<()> {
+        let (c, pairs) = self.engine_config(available)?;
         check_feedback(&self.devices, &pairs)?;
         let ps = if self.uses_policy() {
             self.policy.processors()
@@ -1002,7 +1101,7 @@ impl Controller {
             json!([])
         };
         let processors = ps.as_array().context("invalid processors")?;
-        // A processor can lose its only input to a hotplug or pending grant.
+        // A processor can lose its only input to a device change.
         // Release its lease without taking down independent playback routes.
         let processors: Vec<_> = processors
             .iter()
@@ -1013,11 +1112,8 @@ impl Controller {
                     .is_some_and(|d| pairs.iter().any(|(_, to)| d["id"] == *to))
             })
             .collect();
-        ensure!(
-            processors.len() <= 1,
-            "only one controlled processor supported"
-        );
-        let shared = processors.iter().any(|p| p["monitor"] == "shared");
+        let mut controls = crate::provider::RouteControls::new();
+        let mut next = std::collections::BTreeMap::new();
         #[cfg(target_os = "macos")]
         let watch = {
             let mut outputs = BTreeSet::new();
@@ -1041,7 +1137,13 @@ impl Controller {
             }
             uid
         };
-        let key = json!([c, shared, processors.first().map(|p| &p["uid"])]);
+        let key = json!([
+            c,
+            processors
+                .iter()
+                .map(|p| json!([p["uid"], p["monitor"]]))
+                .collect::<Vec<_>>()
+        ]);
         let changed = self.active != key;
         #[cfg(target_os = "macos")]
         if changed || self.stats["inventory"].as_u64() != Some(self.inventory_generation) {
@@ -1050,50 +1152,67 @@ impl Controller {
                 let uid = endpoint(&self.devices, to, false)?["uid"]
                     .as_str()
                     .context("endpoint missing uid")?;
-                let id = crate::headphones::output_id(uid)?;
-                if advertises(id, u32::from_be_bytes(*b"ac01")) {
-                    ensure!(
-                        processors.iter().any(|p| p["uid"] == uid),
-                        "processor_required: use a preset that acquires this endpoint"
-                    );
+                let id = crate::headphones::output_id(uid).map_err(|e| {
+                    if processors.iter().any(|p| p["uid"] == uid) {
+                        anyhow::Error::new(FailedControl(uid.into(), e.to_string()))
+                    } else {
+                        anyhow::anyhow!("{e}")
+                    }
+                })?;
+                if crate::distribution::requires_control(uid)
+                    || advertises(id, u32::from_be_bytes(*b"ac01"))
+                {
+                    if !processors.iter().any(|p| p["uid"] == uid)
+                        || crate::provider::control_device(uid) != Some(id)
+                    {
+                        return Err(FailedControl(
+                            uid.into(),
+                            "processor_required: missing assignment or unexpected HAL owner".into(),
+                        )
+                        .into());
+                    }
                 }
             }
         }
         let plan = validate_pinned_config(c).map_err(|e| anyhow::anyhow!(e.join("; ")))?;
-        if let Some(&p) = processors.first() {
-            let uid = p["uid"].as_str().context("processor missing uid")?;
-            let device = p["device"].as_str().context("processor missing endpoint")?;
+        for p in processors {
+            let uid = p["uid"].as_str().context("missing processor UID")?;
+            let device = p["device"].as_str().context("missing processor endpoint")?;
             let actual = endpoint(&self.devices, device, false)?;
-            ensure!(
-                actual["uid"] == uid && pairs.iter().any(|(_, to)| actual["id"] == *to),
-                "processor endpoint mismatch"
-            );
-            if self.processor["uid"] != p["uid"] || !self.provider.healthy() {
-                self.stop_engine()
+            let id = actual["id"].as_str().context("missing device ID")?;
+            let failure =
+                |msg: &str| FailedControl(actual["uid"].as_str().unwrap_or(uid).into(), msg.into());
+            if actual["uid"] != uid || next.contains_key(uid) {
+                return Err(failure("processor endpoint mismatch").into());
             }
-            if &self.processor != p || !self.provider.healthy() {
-                self.provider
-                    .apply(uid, &p["params"])
-                    .map_err(anyhow::Error::msg)?;
+            #[cfg(target_os = "macos")]
+            if self.control.get(uid).is_some_and(|c| c.occupied(uid)) && !self.provider.owns(uid) {
+                return Err(failure("controller_busy").into());
             }
-            self.processor = p.clone();
-        } else if !self.processor.is_null() {
-            self.stop_engine()
+            self.provider
+                .apply(uid, &p["params"])
+                .map_err(|e| failure(&e))?;
+            let binding = self
+                .provider
+                .route(uid, p["monitor"] == "shared")
+                .ok_or_else(|| failure("lease_lost"))?;
+            controls.insert(format!("id:{id}"), binding);
+            next.insert(uid.to_owned(), p.clone());
         }
         #[cfg(target_os = "macos")]
         if watch.is_some() {
             self.jack.watch(watch.as_deref())?;
         }
-        SHARED_ONLY.store(shared, Ordering::Release);
+
         if let Some(engine) = self.engine.as_mut() {
-            if changed {
-                engine.apply_plan(plan)?
+            if changed || engine.lease_endpoint != controls {
+                engine.apply_plan(plan, controls)?
             } else if self.inventory_generation != self.stats["inventory"].as_u64().unwrap_or(0) {
                 engine.refresh_devices(false)?;
             }
         } else {
-            let resolved = crate::devices::resolve_devices(&plan)?;
-            self.engine = Some(AudioEngine::new(plan, resolved)?);
+            let resolved = crate::audio::resolve_plan(&plan)?;
+            self.engine = Some(AudioEngine::new(plan, resolved, controls)?);
         }
         #[cfg(target_os = "macos")]
         if watch.is_none() {
@@ -1101,16 +1220,64 @@ impl Controller {
         }
         self.stats["inventory"] = json!(self.inventory_generation);
         self.active = key;
-        let gate = if self.processor.is_null() {
-            OPEN
-        } else {
-            ensure!(self.provider.healthy(), "lease_lost");
-            MANAGED
-        };
-        GATE.store(gate, Ordering::Release);
+        self.processors = next;
+        self.retain_control();
+        if let Some(uid) = self.processors.keys().find(|uid| !self.provider.owns(uid)) {
+            return Err(FailedControl(uid.clone(), "lease_lost".into()).into());
+        }
+        GATE.store(OPEN, Ordering::Release);
         Ok(())
     }
+    // Drop both directions of a failed processor. Never patch its source
+    // straight into a destination, or remove an unrelated route to that mix.
+    fn without_processor(&mut self, config: &Config, failed: &str, reason: &str) -> Result<Config> {
+        let mut reduced = config.clone();
+        reduced.routes.clear();
+        let mut excluded = BTreeSet::new();
+        let mut pairs = Vec::new();
+        let mut indices = Vec::new();
+        let mut controls = BTreeSet::new();
+        let processors = self.policy.processors();
+        for (i, r) in config.routes.iter().enumerate() {
+            if !self.reasons[i].is_null() {
+                continue;
+            }
+            let mut single = config.clone();
+            single.routes = vec![r.clone()];
+            let (_, mut one) = pinned(&single, &self.devices, &self.publication)?;
+            let pair = one.pop().context("missing processor endpoints")?;
+            for (id, input) in [(&pair.0, true), (&pair.1, false)] {
+                let uid = &endpoint(&self.devices, &format!("id:{id}"), input)?["uid"];
+                if uid == failed {
+                    excluded.insert(i);
+                }
+                if self.uses_policy()
+                    && processors
+                        .as_array()
+                        .is_some_and(|ps| ps.iter().any(|p| p["uid"] == *uid))
+                {
+                    controls.insert(id.clone());
+                }
+            }
+            indices.push(i);
+            pairs.push(pair);
+        }
+        ensure!(!excluded.is_empty(), "{reason}");
+        let controls = controls.iter().map(String::as_str).collect::<Vec<_>>();
+        exclude_orphan_returns(&mut excluded, &indices, &pairs, &controls);
+        for i in indices {
+            if excluded.contains(&i) {
+                self.reasons[i] = json!({"code":"stream_unavailable","message":reason});
+            } else {
+                reduced.routes.push(config.routes[i].clone());
+            }
+        }
+        Ok(reduced)
+    }
     fn tick(&mut self, slow: bool) {
+        for host in self.services.selections() {
+            host.renew_due();
+        }
         if self
             .engine
             .as_ref()
@@ -1120,9 +1287,8 @@ impl Controller {
             self.error = Some("audio engine failed".into());
             self.change("engine.failed");
         }
-        if !self.processor.is_null() && !self.provider.healthy() {
-            self.stop_audio();
-            self.error = Some("lease_lost".into());
+        if self.processors.keys().any(|uid| !self.provider.owns(uid)) {
+            self.reconcile();
             self.change("provider.lost");
         }
         if let Some(engine) = &mut self.engine {
@@ -1162,24 +1328,15 @@ impl Controller {
         #[cfg(target_os = "macos")]
         let slow = slow || crate::headphones::pending();
         if slow {
+            services::reconcile(self);
             self.refresh();
-            if let Some(engine) = &mut self.engine {
-                engine.retry_app_inputs();
-            }
-        } else if crate::app_tap::dirty()
-            && !self.missing
-            && !self.safety.paused
-            && !self.safety.muted
-            && !blocked_panic()
-            && !SHUTDOWN.load(Ordering::Acquire)
-            && self.capture.poll()
-        {
-            self.reconcile();
-            self.change("application.change");
+            #[cfg(target_os = "macos")]
+            self.sync_control(true);
         }
     }
     fn effective_snapshot(&self) -> Value {
         let mut snap = self.policy.snapshot().clone();
+        snap["static_graph"] = json!(self.policy.static_graph());
         if self.manual.is_some() {
             snap["routes"] = json!(self.routes());
             snap["graph"] = self.graph().clone();
@@ -1194,14 +1351,52 @@ impl Controller {
                 snap["reason"] = json!("manual_graph");
                 snap["processors"] = json!([]);
                 snap["inactive"] = json!([]);
-                snap["preset_virtuals"] = json!([]);
-                snap["app_capture"] = Value::Null;
             }
         }
+        let refs = snap["graph"]["virtual_devices"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|v| v["name"].as_str())
+            .map(|id| {
+                let mut entry = self
+                    .virtual_devices
+                    .iter()
+                    .find(|d| d["id"] == id)
+                    .cloned()
+                    .unwrap_or_else(|| json!({"id":id, "missing":true}));
+                entry["uid"] = json!(self.publication.get(id));
+                entry
+            })
+            .collect::<Vec<_>>();
+        snap["virtual_refs"] = json!(refs);
         snap
     }
+    // Runtime indices omit unresolved graph routes. Project once for all clients.
+    fn displayed_reasons(&self, disabled: &[usize]) -> Vec<Value> {
+        let mut reasons = self.reasons.clone();
+        for (index, reason) in reasons.iter_mut().filter(|r| r.is_null()).enumerate() {
+            if disabled.contains(&index) {
+                *reason = json!({"code":"stream_unavailable"});
+            }
+        }
+        reasons
+    }
     fn status(&self) -> Value {
-        json!({"running":true,"app_capture":self.capture.status,"snapshot":self.effective_snapshot(),"has_draft":self.draft.is_some(),"graph":self.graph(),"error":self.error,"runtime":self.engine.as_ref().map(|e|e.runtime_snapshot()).unwrap_or_else(||crate::RuntimeSnapshot{state:crate::RuntimeState::Stopped,..Default::default()}),"monitor":self.engine.as_ref().map(|e|e.meter_bank().monitor_label().trim()),"panic":blocked_panic(),"paused":self.safety.paused,"muted":self.safety.muted,"grants":self.safety.grants,"route_reasons":self.reasons,"cursor":self.cursor,"inventory_generation":self.inventory_generation,"provider_healthy":self.provider.healthy()})
+        let runtime = self
+            .engine
+            .as_ref()
+            .map(|e| e.runtime_snapshot())
+            .unwrap_or_else(|| crate::RuntimeSnapshot {
+                state: crate::RuntimeState::Stopped,
+                ..Default::default()
+            });
+        let reasons = self.displayed_reasons(&runtime.disabled_route_indices);
+        let outputs = self
+            .config()
+            .map(|c| self.virtual_outputs(&c))
+            .unwrap_or_default();
+        json!({"running":true,"virtual_outputs":outputs,"virtual_sample_rate":self.virtual_sample_rate,"virtual_devices":self.virtual_devices,"virtual_restore_error":self.stats["virtual_restore_error"],"snapshot":self.effective_snapshot(),"has_draft":self.draft.is_some(),"graph":self.graph(),"error":self.error,"runtime":runtime,"monitor":self.engine.as_ref().map(|e|e.meter_bank().monitor_label().trim()),"panic":blocked_panic(),"paused":self.safety.paused,"muted":self.safety.muted,"route_reasons":reasons,"cursor":self.cursor,"inventory_generation":self.inventory_generation,"provider_healthy":self.provider.healthy()})
     }
     fn routes(&self) -> Vec<Value> {
         let routes = if self.manual.is_none() {
@@ -1239,25 +1434,6 @@ impl Controller {
         ensure!(found.next().is_none(), "ambiguous route id");
         Ok(result)
     }
-    fn grant(&self, a: &Value) -> Result<(String, String)> {
-        if let (Some(f), Some(t)) = (a["from"].as_str(), a["to"].as_str()) {
-            let resolve = |name: &str, input| -> Result<String> {
-                if system_endpoint(name) {
-                    Ok(endpoint(&self.devices, name, input)?["id"]
-                        .as_str()
-                        .context("missing id")?
-                        .to_owned())
-                } else {
-                    Ok(name.strip_prefix("id:").unwrap_or(name).to_owned())
-                }
-            };
-            return Ok((resolve(f, true)?, resolve(t, false)?));
-        }
-        let (i, _) = self.route(a)?;
-        let mut c = self.config()?;
-        c.routes = vec![c.routes[i].clone()];
-        Ok(pinned(&c, &self.devices, &self.publication)?.1.remove(0))
-    }
     fn processor(&self, a: &Value) -> Result<Value> {
         let mut p = self
             .policy
@@ -1271,8 +1447,11 @@ impl Controller {
         }
         p["healthy"] = json!(
             !blocked()
-                && self.provider.healthy()
-                && self.processor["id"] == p["id"]
+                && p["uid"].as_str().is_some_and(|uid| self.provider.owns(uid)
+                    && self
+                        .processors
+                        .get(uid)
+                        .is_some_and(|row| row["id"] == p["id"]))
                 && self.engine.as_ref().is_some_and(|e| e.sending_to(
                     p["device"]
                         .as_str()
@@ -1296,18 +1475,37 @@ impl Controller {
         };
         Ok(p)
     }
+    fn check_registry_root(&self, saved: &Value) -> Result<()> {
+        if saved["entries"]
+            .as_object()
+            .is_some_and(|entries| !entries.is_empty())
+        {
+            let owner = saved["published"]["root"]
+                .as_str()
+                .context("missing virtual registry root")?;
+            ensure!(
+                Path::new(owner) == self.root.canonicalize()?,
+                "conflict: 仮想デバイスは別の設定フォルダ（{owner}）に登録されています。編集するにはそのフォルダに切り替えてください。"
+            );
+        }
+        Ok(())
+    }
     fn restore_virtuals(
-        &self,
+        &mut self,
         publish: impl FnOnce(
             &crate::virtual_devices::Registry,
             &crate::validate::ValidatedConfig,
         ) -> Result<()>,
     ) -> Result<()> {
+        self.publication.clear();
+        self.virtual_devices.clear();
+        self.virtual_sample_rate = crate::config::DEFAULT_SAMPLE_RATE;
         let path = self.dir.join("virtual-registry.json");
         if !path.try_exists()? {
             return Ok(());
         }
         let saved: Value = serde_json::from_slice(&fs::read(path)?)?;
+        self.check_registry_root(&saved)?;
         let Some(published) = saved.get("published") else {
             return Ok(());
         };
@@ -1315,15 +1513,43 @@ impl Controller {
             return Ok(());
         }
         let config: Config = serde_json::from_value(published["config"].clone())?;
-        let registry = serde_json::from_value(saved)?;
+        let registry: virtual_devices::Registry = serde_json::from_value(saved)?;
         let plan = validate_config(config).map_err(|e| anyhow::anyhow!(e.join("; ")))?;
-        publish(&registry, &plan)
+        self.virtual_devices = registry.published_entries(&plan.config)?;
+        self.virtual_sample_rate = plan.config.engine.sample_rate;
+        let ids = virtual_devices::published_ids(&self.dir, &self.root)?;
+        // Restore only accepted channel counts and IDs. The on-disk source
+        // may contain drafts that have never been published.
+        let file = File {
+            engine: plan.config.engine.clone(),
+            virtual_devices: serde_json::from_value(json!(self.virtual_devices))?,
+        };
+        self.policy
+            .accept_virtuals(&toml::to_string(&file)?)
+            .map_err(anyhow::Error::msg)?;
+        publish(&registry, &plan)?;
+        self.publication = ids;
+        Ok(())
+    }
+    fn restore_registered_devices(&mut self) {
+        self.stats["virtual_restore_error"] = Value::Null;
+        if let Err(e) = self.restore_virtuals(|registry, plan| {
+            virtual_devices::begin(registry, plan)?.commit();
+            Ok(())
+        }) {
+            tracing::warn!("virtual device restore failed: {e:#}");
+            self.stats["virtual_restore_error"] = json!(e.to_string());
+        }
     }
     fn virtuals(&mut self, op: &str, a: &Value) -> Result<Value> {
-        self.edit_virtuals(op, a, |registry, plan| {
-            let change = crate::virtual_devices::begin(registry, plan)?;
+        let result = self.edit_virtuals(op, a, |registry, plan| {
+            let change = virtual_devices::begin(registry, plan)?;
             Ok(move || change.commit())
-        })
+        })?;
+        if !matches!(op, "virtual.list" | "virtual.show" | "virtual.plan") {
+            self.refresh();
+        }
+        Ok(result)
     }
     fn edit_virtuals<F: FnOnce()>(
         &mut self,
@@ -1334,19 +1560,17 @@ impl Controller {
             &crate::validate::ValidatedConfig,
         ) -> Result<F>,
     ) -> Result<Value> {
-        #[derive(Serialize, Deserialize, Default)]
-        #[serde(deny_unknown_fields)]
-        struct File {
-            #[serde(default)]
-            engine: crate::config::EngineConfig,
-            #[serde(default)]
-            virtual_devices: Vec<Entry>,
+        let id = a["id"].as_str().unwrap_or("");
+        if op == "virtual.list" {
+            return Ok(json!(self.virtual_devices));
         }
-        #[derive(Serialize, Deserialize)]
-        struct Entry {
-            id: String,
-            #[serde(flatten)]
-            device: crate::config::VirtualDeviceConfig,
+        if op == "virtual.show" {
+            return self
+                .virtual_devices
+                .iter()
+                .find(|d| d["id"] == id)
+                .cloned()
+                .context("device missing");
         }
         let path = self.root.join("virtual.toml");
         let regpath = self.dir.join("virtual-registry.json");
@@ -1356,35 +1580,75 @@ impl Controller {
             None
         };
         let mut file: File = toml::from_str(original.as_deref().unwrap_or(""))?;
-        let mut registry: crate::virtual_devices::Registry = if regpath.try_exists()? {
-            serde_json::from_slice(&fs::read(&regpath)?)?
+        let old_registry = match fs::read(&regpath) {
+            Ok(bytes) => Some(bytes),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e.into()),
+        };
+        let mut published_engine = crate::config::EngineConfig::default();
+        let mut registry: virtual_devices::Registry = if let Some(bytes) = &old_registry {
+            let saved: Value = serde_json::from_slice(bytes)?;
+            self.check_registry_root(&saved)?;
+            if saved["published"]["root"] == json!(self.root.canonicalize()?) {
+                published_engine =
+                    serde_json::from_value(saved["published"]["config"]["engine"].clone())?;
+            }
+            serde_json::from_value(saved)?
         } else {
+            ensure!(
+                self.virtual_devices.is_empty(),
+                "conflict: virtual registry missing"
+            );
             Default::default()
         };
-        let id = a["id"].as_str().unwrap_or("");
         let devices = &mut file.virtual_devices;
         let index = devices.iter().position(|d| d.id == id);
-        let describe = |reg: &crate::virtual_devices::Registry, entries: &[Entry]| {
-            json!(
-                entries
-                    .iter()
-                    .map(|d| reg.describe(&d.id, &d.device))
-                    .collect::<Vec<_>>()
+        if !matches!(op, "virtual.publish" | "virtual.plan") {
+            let current: Vec<_> = devices
+                .iter()
+                .map(|d| {
+                    let mut row = registry.describe(&d.id, &d.device);
+                    row["limiter"] = json!(d.limiter);
+                    row
+                })
+                .collect();
+            ensure!(
+                file.engine == published_engine && current == self.virtual_devices,
+                "conflict: unpublished virtual.toml edits. Review and run virtual publish first"
+            );
+        }
+        let hash = {
+            use sha2::{Digest, Sha256};
+            format!(
+                "sha256:{:x}",
+                Sha256::digest(original.as_deref().unwrap_or_default().as_bytes())
             )
         };
-        if op == "virtual.list" {
-            return Ok(describe(&registry, devices));
+        if op == "virtual.publish"
+            && let Some(expected) = a.get("hash")
+        {
+            ensure!(
+                *expected == hash,
+                "conflict: virtual.toml changed since preview"
+            );
         }
-        if op == "virtual.show" {
-            let d = &devices[index.context("device missing")?];
-            return Ok(registry.describe(&d.id, &d.device));
+        if op == "virtual.rate" {
+            file.engine.sample_rate = a["sample_rate"]
+                .as_u64()
+                .context("expected sample_rate")?
+                .try_into()?;
         }
-        if op != "virtual.publish" {
+        ensure!(
+            matches!(file.engine.sample_rate, 44100 | 48000),
+            "expected virtual sample rate 44100 or 48000"
+        );
+        if matches!(op, "virtual.create" | "virtual.update" | "virtual.remove") {
             ensure!(!id.is_empty(), "expected logical id");
             if op == "virtual.create" {
                 ensure!(index.is_none(), "already exists");
                 devices.push(Entry {
                     id: id.into(),
+                    limiter: false,
                     device: crate::config::VirtualDeviceConfig {
                         name: id.into(),
                         channels: 2,
@@ -1397,9 +1661,22 @@ impl Controller {
             } else {
                 index.context("device missing")?
             };
+            if let Some(expected) = a.get("uid") {
+                ensure!(
+                    expected.is_string()
+                        && self
+                            .virtual_devices
+                            .iter()
+                            .any(|d| d["id"] == id && d["uid"] == *expected),
+                    "conflict: virtual device was replaced"
+                );
+            }
             if op == "virtual.remove" {
                 devices.remove(i);
             } else {
+                if let Some(v) = a.get("limiter") {
+                    devices[i].limiter = v.as_bool().context("expected limiter")?;
+                }
                 let d = &mut devices[i].device;
                 if let Some(v) = a.get("channels") {
                     d.channels = v.as_u64().context("expected channels")?.try_into()?
@@ -1413,30 +1690,18 @@ impl Controller {
             }
         }
         let previous_registry = registry.clone();
-        registry.reconcile(
-            &devices
-                .iter()
-                .map(|d| (d.id.clone(), d.device.name.clone()))
-                .collect::<Vec<_>>(),
-        )?;
-        if self.engine.is_some() {
-            let removed = previous_registry.removed_uids(&registry);
-            if !removed.is_empty() {
-                let active: Config = serde_json::from_value(self.active[0].clone())?;
-                let (_, pairs) = pinned(&active, &self.devices, &self.publication)?;
-                for (from, to) in pairs {
-                    for endpoint in [
-                        endpoint(&self.devices, &from, true)?,
-                        endpoint(&self.devices, &to, false)?,
-                    ] {
-                        ensure!(
-                            !removed.iter().any(|uid| endpoint["uid"] == *uid),
-                            "conflict: virtual device is in use; disconnect its routes before removing it"
-                        );
-                    }
-                }
+        registry.reconcile_file(devices)?;
+        let mut affected = previous_registry.removed_uids(&registry);
+        for old in &self.virtual_devices {
+            if file.engine.sample_rate != published_engine.sample_rate
+                || devices
+                    .iter()
+                    .any(|d| old["id"] == d.id && old["channels"] != d.device.channels)
+            {
+                affected.push(old["uid"].as_str().context("missing UID")?.to_owned());
             }
         }
+        let allowed = providers::check_removal(self, affected.iter().map(String::as_str));
         let plan = validate_config(Config {
             engine: file.engine.clone(),
             devices: vec![],
@@ -1444,14 +1709,61 @@ impl Controller {
             virtual_devices: devices.iter().map(|d| d.device.clone()).collect(),
         })
         .map_err(|e| anyhow::anyhow!(e.join("; ")))?;
-        let next = toml::to_string(&file)?;
+        let entries = registry.published_entries(&plan.config)?;
+        // A limiter is host DSP. Keep running HAL devices and live drafts
+        // intact when the accepted hardware configuration did not change.
+        let dsp_only = self.stats["virtual_restore_error"].is_null()
+            && (op == "virtual.update" || entries != self.virtual_devices)
+            && file.engine == published_engine
+            && entries.len() == self.virtual_devices.len()
+            && entries
+                .iter()
+                .zip(&self.virtual_devices)
+                .all(|(next, old)| {
+                    ["id", "uid", "name", "channels", "low_latency"]
+                        .iter()
+                        .all(|&k| next[k] == old[k])
+                });
+        // Republishing HAL can invalidate endpoint identities through an inventory
+        // change. Refuse before writing files, including when previewing a plan.
+        let allowed = allowed.and_then(|_| {
+            ensure!(
+                dsp_only || self.draft.is_none(),
+                "conflict: apply or discard the pending routing draft first"
+            );
+            Ok(())
+        });
+        if op == "virtual.plan" {
+            // A preview does not reserve UUIDs for newly added entries.
+            let mut preview = entries.clone();
+            for entry in &mut preview {
+                if !self.virtual_devices.iter().any(|v| v["id"] == entry["id"]) {
+                    entry["uid"] = Value::Null;
+                }
+            }
+            return Ok(
+                json!({"sample_rate":file.engine.sample_rate,"virtual_devices":preview,
+                "hash":hash,"changed":entries!=self.virtual_devices || file.engine!=published_engine,
+                "blocked_reason":allowed.err().map(|e|e.to_string())}),
+            );
+        }
+        allowed?;
+        let next = if op == "virtual.publish" {
+            original.clone().context("virtual.toml is missing")?
+        } else {
+            toml::to_string(&file)?
+        };
         // Commit the exact accepted publication together with the UUIDs.
         // Pending edits to virtual.toml are never auto-published on restart.
         let mut saved = json!(registry);
         saved["published"] = json!({"root": self.root.canonicalize()?, "config":plan.config});
         let persisted = serde_json::to_vec(&saved)?;
         // The driver's change guard restores the previous table on any error.
-        let commit = publish(&registry, &plan)?;
+        let commit = if dsp_only {
+            None
+        } else {
+            Some(publish(&registry, &plan)?)
+        };
         ensure!(
             if path.try_exists()? {
                 Some(fs::read_to_string(&path)?)
@@ -1463,20 +1775,45 @@ impl Controller {
         if op != "virtual.publish" {
             atomic(&path, next.as_bytes())?;
         }
-        if let Err(e) = atomic(&regpath, &persisted) {
-            if op != "virtual.publish" {
-                if let Some(s) = original {
-                    atomic(&path, s.as_bytes())?
-                } else {
-                    fs::remove_file(&path)?
+        let mut save = || -> Result<Publication> {
+            atomic(&regpath, &persisted)?;
+            let ids = virtual_devices::published_ids(&self.dir, &self.root)?;
+            self.policy
+                .accept_virtuals(&next)
+                .map_err(anyhow::Error::msg)?;
+            Ok(ids)
+        };
+        let ids = match save() {
+            Ok(ids) => ids,
+            Err(e) => {
+                if let Some(bytes) = old_registry {
+                    atomic(&regpath, &bytes)?;
+                } else if regpath.try_exists()? {
+                    fs::remove_file(&regpath)?;
                 }
+                if op != "virtual.publish" {
+                    if let Some(s) = original {
+                        atomic(&path, s.as_bytes())?
+                    } else {
+                        fs::remove_file(&path)?
+                    }
+                }
+                return Err(e);
             }
-            return Err(e);
+        };
+        if let Some(commit) = commit {
+            commit();
         }
-        commit();
-        self.refresh();
+        self.publication = ids;
+        self.virtual_devices = entries;
+        self.virtual_sample_rate = file.engine.sample_rate;
+        self.stats["virtual_restore_error"] = Value::Null;
+        if !dsp_only {
+            self.refresh_overlay();
+        }
+        self.reconcile();
         self.change(op);
-        Ok(describe(&registry, &file.virtual_devices))
+        Ok(json!(self.virtual_devices))
     }
     fn observe(&mut self, id: &str, a: &Value) -> Result<Value> {
         let stored = &self
@@ -1554,7 +1891,9 @@ impl Controller {
     // Only retain structural edits while every endpoint and policy binding
     // still has the same identity. Parameter-only edits can then be rebased.
     fn topology(&self) -> Value {
-        let s = self.policy.snapshot();
+        Self::snapshot_topology(self.policy.snapshot())
+    }
+    fn snapshot_topology(s: &Value) -> Value {
         let routes: Vec<_> = s["routes"]
             .as_array()
             .into_iter()
@@ -1578,10 +1917,8 @@ impl Controller {
             .collect();
         json!([
             s["key"],
-            s["roles"],
             s["graph"]["devices"],
-            s["preset_virtuals"],
-            s["app_capture"],
+            s["graph"]["virtual_devices"],
             routes,
             processors
         ])
@@ -1635,9 +1972,19 @@ impl Controller {
     }
     fn prepare_edit(&self, graph: &mut Value) -> Result<Option<Value>> {
         let snap = self.policy.snapshot();
-        let managed =
-            self.uses_policy() && snap["processors"].as_array().is_some_and(|p| !p.is_empty());
+        // A declared processor can own the menu with no live send.
+        // Only a send present in the preset graph constrains cable edits.
+        let has_send = |p: &Value| {
+            snap["routes"]
+                .as_array()
+                .is_some_and(|rows| rows.iter().any(|r| r["to"] == p["device"]))
+        };
+        let managed = self.uses_policy()
+            && snap["processors"]
+                .as_array()
+                .is_some_and(|p| p.iter().any(has_send));
         let g: Config = serde_json::from_value(graph.clone())?;
+        self.check_virtual_rate(&g)?;
         let mut pairs = Vec::new();
         for r in &g.routes {
             let mut single = g.clone();
@@ -1664,21 +2011,26 @@ impl Controller {
                 "processor_required: use a preset that acquires this endpoint"
             );
         }
-        // A preset can own its mic while waiting for the processor to
-        // reconnect. Cable edits, including removing the last cable, must
-        // keep that publication and the policy which will restore the send.
-        let owns_virtual = self.uses_policy()
-            && snap["preset_virtuals"]
+        // Keep the policy binding through cable edits, including when a
+        // referenced mix is waiting for its processor to reconnect.
+        let references_virtual = self.uses_policy()
+            && snap["graph"]["virtual_devices"]
                 .as_array()
                 .is_some_and(|v| !v.is_empty());
-        if (!managed && !owns_virtual)
+        if (!managed && !references_virtual)
             || (g.routes.is_empty() && (managed || g.virtual_devices.is_empty()))
         {
             return Ok(None);
         }
-        if owns_virtual {
-            Layout::selected(snap, &g)
-                .context("conflict: retain preset virtual devices or explicitly clear the graph")?;
+        if references_virtual {
+            let original: Config = serde_json::from_value(snap["graph"].clone())?;
+            ensure!(
+                original
+                    .virtual_devices
+                    .iter()
+                    .all(|v| g.virtual_devices.contains(v)),
+                "conflict: retain virtual references or explicitly clear the graph"
+            );
         }
         let base = snap["routes"].as_array().context("missing base routes")?;
         let mut matched = BTreeSet::new();
@@ -1708,7 +2060,12 @@ impl Controller {
                 r["id"] = json!(id);
             }
         }
-        for p in snap["processors"].as_array().unwrap() {
+        for p in snap["processors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|p| has_send(p))
+        {
             let alias = &p["device"];
             ensure!(
                 matched.iter().any(|n| base[*n]["to"] == *alias),
@@ -1744,13 +2101,37 @@ impl Controller {
                 }
                 "param.list" => return Ok(json!([])),
                 "live.diff" => return Ok(json!({})),
-                "param.get" | "param.set" | "param.reset" | "live.reset" | "scene.save" => {
+                "param.get" | "param.set" | "param.reset" | "live.reset" | "scene.save"
+                | "scene.param_clear" => {
                     anyhow::bail!("conflict: manual graph active; select a preset or scene first")
                 }
                 _ => (),
             }
         }
         let id = a["id"].as_str().unwrap_or("");
+        // Check again when executing a plan. Device hotplug need not change revision.
+        if matches!(op, "route.add" | "route.remove" | "graph.apply") {
+            ensure!(
+                self.draft.is_none(),
+                "conflict: apply or discard the pending routing draft first"
+            );
+        }
+        if matches!(
+            op,
+            "graph.apply" | "route.add" | "route.remove" | "route.set" | "route.draft_add"
+        ) {
+            ensure!(
+                a.get("inventory_generation")
+                    .is_none_or(|g| g.as_u64() == Some(self.inventory_generation)),
+                "conflict: stale inventory"
+            );
+            ensure!(
+                a.get("selection_generation").is_none_or(
+                    |g| g.is_u64() && g == &self.policy.snapshot()["selection_generation"]
+                ),
+                "conflict: stale selection"
+            );
+        }
         if a["dry_run"] == true {
             ensure!(
                 matches!(
@@ -1788,8 +2169,8 @@ impl Controller {
         match op {
             "service.status" => return Ok(json!({"running":true})),
             "service.stop" => {
+                shutdown();
                 self.stop_audio();
-                SHUTDOWN.store(true, Ordering::Release);
                 return Ok(json!({"running":false}));
             }
             "status" | "doctor" => return Ok(self.status()),
@@ -1881,27 +2262,14 @@ impl Controller {
                 }
                 Ok(())
             })?,
-            "policy.list" | "permission.list" => return Ok(json!(self.safety)),
-            "engine.pause" | "engine.resume" | "mic.mute" | "mic.unmute" | "policy.grant"
-            | "policy.revoke" => {
+            "engine.pause" | "engine.resume" | "mic.mute" | "mic.unmute" => {
                 let mut next = self.safety.clone();
                 match op {
                     "engine.pause" => next.paused = true,
                     "engine.resume" => next.paused = false,
                     "mic.mute" => next.muted = true,
                     "mic.unmute" => next.muted = false,
-                    "policy.grant" => {
-                        let pair = self.grant(a)?;
-                        let output = endpoint(&self.devices, &format!("id:{}", pair.1), false).ok();
-                        next.approve(pair, output.unwrap_or(&Value::Null));
-                    }
-                    _ => {
-                        if a["all"] == true {
-                            next.clear_grants()
-                        } else {
-                            ensure!(next.revoke(&self.grant(a)?), "grant not found")
-                        }
-                    }
+                    _ => unreachable!(),
                 }
                 atomic(&self.dir.join("safety.json"), &serde_json::to_vec(&next)?)?;
                 self.safety = next;
@@ -1916,12 +2284,11 @@ impl Controller {
                 if self.root.canonicalize().ok().as_ref() == Some(&dir) {
                     return Ok(json!({"root":dir}));
                 }
-                self.deactivate();
+                self.stop_audio();
                 self.manual = None;
                 self.overlay = None;
                 self.draft = None;
                 self.safety.paused = true;
-                self.safety.clear_grants();
                 atomic(
                     &self.dir.join("safety.json"),
                     &serde_json::to_vec(&self.safety)?,
@@ -1941,6 +2308,7 @@ impl Controller {
                 )?;
                 self.root = dir;
                 self.policy = Policy::new(self.root.clone(), self.dir.clone());
+                self.restore_registered_devices();
                 self.policy
                     .inventory(&self.devices)
                     .map_err(anyhow::Error::msg)?;
@@ -1955,10 +2323,26 @@ impl Controller {
                     .context("unknown device")?
                     .clone());
             }
+            "provider.ui_status" | "provider.open_ui" => return providers::ui(self, op, a),
+            #[cfg(target_os = "macos")]
+            "provider.control_status"
+            | "provider.control_set"
+            | "provider.control_save"
+            | "provider.control_reset"
+            | "provider.control_handoff" => return self.control_command(op, a),
             "provider.list" | "provider.status" => {
-                return Ok(
-                    json!({"healthy":self.provider.healthy(),"processor":self.processor,"supported":cfg!(target_os="macos")}),
-                );
+                let mut status = json!({"healthy":self.provider.healthy(),"processors":self.processors,"processor":if self.processors.len()==1{self.processors.values().next()}else{None},"supported":cfg!(target_os="macos")});
+                if op == "provider.list" {
+                    let (providers, discovering) = providers::list(self);
+                    status["providers"] = Value::Array(providers);
+                    status["discovering"] = json!(discovering);
+                }
+                return Ok(status);
+            }
+            "provider.panel" | "provider.inspect" | "provider.put" | "provider.refresh"
+            | "provider.create" | "provider.update" | "provider.remove" | "provider.rename"
+            | "provider.stop" => {
+                return providers::command(self, op, a);
             }
             "processor.list" if !self.uses_policy() => return Ok(json!([])),
             "driver.status" => {
@@ -1973,8 +2357,8 @@ impl Controller {
             "processor.get" => return self.processor(a),
             "processor.open_ui" => {
                 let processor = self.processor(a)?;
-                ensure!(processor["uid"] == "Koe_UID", "unsupported processor UI");
-                crate::provider::open_ui(id).map_err(anyhow::Error::msg)?;
+                let uid = processor["uid"].as_str().context("processor missing uid")?;
+                crate::provider::open_ui(id, uid).map_err(anyhow::Error::msg)?;
                 return Ok(json!({"opened":id}));
             }
             "metrics" => return Ok(self.stats.clone()),
@@ -2008,8 +2392,8 @@ impl Controller {
                 }
                 return Ok(json!({"meters":meters}));
             }
-            "virtual.show" | "virtual.publish" | "virtual.list" | "virtual.create"
-            | "virtual.update" | "virtual.remove" => {
+            "virtual.plan" | "virtual.rate" | "virtual.show" | "virtual.publish"
+            | "virtual.list" | "virtual.create" | "virtual.update" | "virtual.remove" => {
                 return self.virtuals(op, a);
             }
             "config.show" => return Ok(self.effective_snapshot()),
@@ -2025,9 +2409,15 @@ impl Controller {
                     return Ok(json!({"id":id,"reason":inactive["reason"],"active":false}));
                 }
                 let (i, mut r) = self.route(a)?;
-                r["reason"] = self.reasons.get(i).cloned().unwrap_or(Value::Null);
+                let status = self.status();
+                r["reason"] = status["route_reasons"][i].clone();
                 r["runtime_error"] = json!(self.error);
-                r["active"] = json!(self.engine.is_some() && r["reason"].is_null() && !blocked());
+                r["active"] = json!(
+                    status["runtime"]["state"] == "running"
+                        && r["reason"].is_null()
+                        && !blocked()
+                        && r["mute"] != true
+                );
                 return Ok(r);
             }
             "draft.show" => return Ok(self.draft.clone().unwrap_or_else(|| self.graph().clone())),
@@ -2107,7 +2497,45 @@ impl Controller {
                     _ => (),
                 }
                 let mut graph = graph_checked(&g)?;
-                let overlay = self.prepare_edit(&mut graph)?;
+                if op == "engine.set" && graph["engine"] == self.graph()["engine"] {
+                    return Ok(self.status());
+                }
+                let mut overlay = self.prepare_edit(&mut graph)?;
+                // Engine-only changes must not detach form bindings or
+                // write a stale copy of a dynamic preset's routing.
+                if op == "engine.set"
+                    && overlay.is_none()
+                    && self.uses_policy()
+                    && self.policy.snapshot()["preset"].is_string()
+                {
+                    let snap = self.policy.snapshot();
+                    let mut expected = snap["graph"].clone();
+                    expected["engine"] = graph["engine"].clone();
+                    if graph_checked(&expected)? == graph {
+                        for (route, metadata) in graph["routes"]
+                            .as_array_mut()
+                            .unwrap()
+                            .iter_mut()
+                            .zip(snap["routes"].as_array().into_iter().flatten())
+                        {
+                            for field in ["id", "bindings"] {
+                                if let Some(v) = metadata.get(field) {
+                                    route[field] = v.clone();
+                                }
+                            }
+                        }
+                        overlay = Some(self.topology());
+                    }
+                }
+                if op == "engine.set"
+                    && let Some(draft) = &self.draft
+                {
+                    let mut pending: Config = serde_json::from_value(draft.clone())?;
+                    pending.engine = serde_json::from_value(graph["engine"].clone())?;
+                    self.check_virtual_rate(&pending)?;
+                    validate_config(pending)
+                        .map_err(|e| anyhow::anyhow!("conflict: draft: {}", e.join("; ")))?;
+                }
                 if op == "graph.validate" {
                     return Ok(graph);
                 }
@@ -2130,22 +2558,16 @@ impl Controller {
                 // These commands edit the catalog, view, or future selection. A
                 // policy can nevertheless select dynamically from the catalog.
                 // Compare the evaluated audio state, not its storage revision.
-                let audio_state = |s: &Value| {
-                    json!([
-                        s["key"],
-                        s["roles"],
-                        s["graph"],
-                        s["preset_virtuals"],
-                        s["app_capture"],
-                        s["routes"],
-                        s["processors"]
-                    ])
-                };
+                let audio_state =
+                    |s: &Value| json!([s["key"], s["graph"], s["routes"], s["processors"]]);
                 let before = matches!(
                     op,
                     "startup.set"
+                        | "settings.edit"
+                        | "settings.delete"
+                        | "role.bind"
+                        | "role.unbind"
                         | "scene.save"
-                        | "processor.save"
                         | "scene.duplicate"
                         | "scene.rename"
                         | "scene.delete"
@@ -2157,7 +2579,11 @@ impl Controller {
                     && matches!(
                         op,
                         "param.set"
+                            | "settings.edit"
                             | "param.reset"
+                            | "scene.param_clear"
+                            | "role.bind"
+                            | "role.unbind"
                             | "live.reset"
                             | "processor.set"
                             | "processor.reset"
@@ -2177,6 +2603,22 @@ impl Controller {
                 } else {
                     a
                 };
+                if matches!(op, "role.bind" | "role.unbind" | "settings.edit") && self.uses_policy()
+                {
+                    let mut preview = args.clone();
+                    preview["dry_run"] = json!(true);
+                    let next = self.policy.call(op, &preview).map_err(anyhow::Error::msg)?;
+                    ensure!(
+                        next["reason"] != "scene_topology_unavailable"
+                            || self.policy.snapshot()["reason"] == "scene_topology_unavailable",
+                        "conflict: この変更で保存済みの配線が使えなくなります。別のプリセットに切り替えてから変更し、元の割り当てに戻すと配線を復元できます。"
+                    );
+                    ensure!(
+                        (self.overlay.is_none() && self.draft.is_none())
+                            || Self::snapshot_topology(&next) == self.topology(),
+                        "conflict: この変更で配線が変わります。下書きを適用または破棄し、配線を保存してプリセットを選び直してください。"
+                    );
+                }
                 let response = if let Some(preview) = expected {
                     self.policy.reload_checked(args, preview)
                 } else {
@@ -2255,10 +2697,7 @@ impl Controller {
                 ) {
                     self.change(op)
                 }
-                if matches!(
-                    op,
-                    "processor.show" | "processor.set" | "processor.save" | "processor.reset"
-                ) {
+                if matches!(op, "processor.show" | "processor.set" | "processor.reset") {
                     return self.processor(a);
                 }
                 return Ok(self.policy_reply(old, response));
@@ -2282,7 +2721,14 @@ impl Controller {
     }
     fn respond(&mut self, request: Value) -> Value {
         let op = request["op"].as_str().unwrap_or("");
-        let key = request["request_id"].as_str();
+        let key = request["request_id"]
+            .as_str()
+            .filter(|_| op != "provider.panel")
+            .or_else(|| {
+                matches!(op, "provider.create")
+                    .then(|| request["args"]["request_id"].as_str())
+                    .flatten()
+            });
         let result = (|| -> Result<Value> {
             ensure!(
                 request.get("api_version").is_none() || request["api_version"] == 1,
@@ -2354,23 +2800,50 @@ impl Controller {
                     "conflict: stale selection"
                 );
             }
-            let result = self.command(op, args)?;
+            if matches!(op, "provider.create")
+                && let Some(k) = args.get("request_id")
+            {
+                ensure!(
+                    k.as_str() == key && key.is_some(),
+                    "invalid_request: inconsistent request_id"
+                );
+            }
+            self.services.request_id(key);
+            let result = self.command(op, args);
+            self.services.request_id(None);
+            let result = result?;
             Ok(
                 json!({"api_version":1,"ok":true,"revision":self.revision,"inventory_generation":self.inventory_generation,"request_id":key,"data":result,"runtime_error":self.error}),
             )
         })();
         let response=result.unwrap_or_else(|e|{
- let message=format!("{e:#}");let code=["conflict","approval_required","stale_form","resync_required","unsupported","invalid_request","outcome_unknown","unverified"].into_iter().find(|s|message.contains(s)).unwrap_or("operation_failed");
+ let message=format!("{e:#}");let code=["conflict","stale_form","resync_required","unsupported","invalid_request","outcome_unknown","unverified","busy","unavailable","denied"].into_iter().find(|s|message.contains(s)).unwrap_or("operation_failed");
  json!({"ok":false,"api_version":1,"revision":self.revision,"error":{"code":code,"message":message}})
  });
         if let Some(k) = key
+            && self.provider_job.is_none()
             && !self.requests.iter().any(|(id, ..)| id == k)
         {
             if self.requests.len() >= 64 {
                 self.requests.pop_front();
             }
-            self.requests
-                .push_back((k.into(), request.clone(), response.clone()))
+            let saving = {
+                #[cfg(target_os = "macos")]
+                {
+                    op == "provider.control_save"
+                        && self.control.values().any(control::Resident::needs_reply)
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    false
+                }
+            };
+            let cached = if self.services.has_job() || saving {
+                json!({"ok":false,"api_version":1,"error":{"code":"busy","message":"service operation pending"}})
+            } else {
+                response.clone()
+            };
+            self.requests.push_back((k.into(), request.clone(), cached))
         }
         response
     }
@@ -2381,17 +2854,31 @@ fn graph_checked(g: &Value) -> Result<Value> {
     let p = validate_config(c).map_err(|e| anyhow::anyhow!(e.join("; ")))?;
     Ok(json!(p.config))
 }
+#[cfg(target_os = "macos")]
+pub(crate) fn service_inhibited() -> bool {
+    blocked_panic()
+        || SHUTDOWN.load(Ordering::Acquire)
+        || !crate::status_item::MENU_RUNNING.load(Ordering::Acquire)
+        || std::env::var_os("AUDIOROUTER_HOME").is_some()
+}
 fn blocked_panic() -> bool {
     PANIC.blocked()
 }
 // Keep one listener available for the panic gate even when HAL blocks the writer.
-const LISTENERS: usize = 4;
+const LISTENERS: usize = 5;
 static WAITING: AtomicUsize = AtomicUsize::new(0);
 struct ReplySlot<'a>(&'a AtomicUsize);
 impl<'a> ReplySlot<'a> {
-    fn reserve(count: &'a AtomicUsize) -> Option<Self> {
+    fn reserve(count: &'a AtomicUsize, stopping: bool) -> Option<Self> {
         // then_some eagerly creates the guard, returning the slot on rejection.
-        (count.fetch_add(1, Ordering::Relaxed) < LISTENERS - 1).then_some(Self(count))
+        // Leave a second slot for service cancellation when normal
+        // requests are waiting on a provider, in addition to panic.
+        let limit = if stopping {
+            LISTENERS - 1
+        } else {
+            LISTENERS - 2
+        };
+        (count.fetch_add(1, Ordering::Relaxed) < limit).then_some(Self(count))
     }
 }
 impl Drop for ReplySlot<'_> {
@@ -2433,7 +2920,7 @@ fn handle(
     }
     let _slot = if urgent {
         None
-    } else if let Some(slot) = ReplySlot::reserve(&WAITING) {
+    } else if let Some(slot) = ReplySlot::reserve(&WAITING, req["op"] == "provider.stop") {
         Some(slot)
     } else {
         audiorouter::write_frame(
@@ -2545,7 +3032,9 @@ pub fn shutdown() {
     GATE.store(CLOSED, Ordering::Release);
     SHUTDOWN.store(true, Ordering::Release);
 }
-pub fn serve() -> Result<()> {
+pub fn start() -> Result<()> {
+    #[cfg(target_os = "macos")]
+    let menu = crate::status_item::enter_resident()?;
     let dir = audiorouter::state_dir()?;
     fs::create_dir_all(&dir)?;
     #[cfg(unix)]
@@ -2564,35 +3053,75 @@ pub fn serve() -> Result<()> {
         .truncate(false)
         .open(dir.join("service.lock"))?;
     lock.try_lock().context("service already running")?;
-    let (tx, rx) = mpsc::sync_channel(32);
     ctrlc::set_handler(shutdown)?;
-    listen(tx)?;
-    let mut c = Controller::new(dir.clone())?;
-    if let Err(e) = c.restore_virtuals(|registry, plan| {
-        crate::virtual_devices::begin(registry, plan)?.commit();
-        Ok(())
-    }) {
-        tracing::warn!("virtual device restore failed: {e:#}");
-        c.stats["virtual_restore_error"] = json!(e.to_string());
+    // Hold ownership on the main thread through audio drain and UI teardown.
+    #[cfg(target_os = "macos")]
+    if menu {
+        return crate::status_item::run_menu(move || serve(dir));
     }
-    c.refresh();
+    serve(dir)
+}
+
+fn serve(dir: PathBuf) -> Result<()> {
+    let (tx, rx) = mpsc::sync_channel(32);
+    listen(tx)?;
+    providers::discover();
+    let mut c = Controller::new(dir.clone())?;
+    services::reconcile(&mut c);
+    if !SHUTDOWN.load(Ordering::Acquire) {
+        c.restore_registered_devices();
+    }
+    if !SHUTDOWN.load(Ordering::Acquire) {
+        c.refresh();
+    }
     let mut tick = Instant::now();
     let mut slow = tick;
+    let mut pending = Vec::<groups::Pending>::new();
     while !SHUTDOWN.load(Ordering::Acquire) {
-        let interval = if c.engine.is_some() {
+        c.provider.begin_cycle();
+        #[cfg(target_os = "macos")]
+        c.pump_control();
+        let changed = c.services.pump();
+        if changed {
+            if !c.devices.is_null() {
+                c.reconcile();
+            }
+            c.change("provider.status");
+        }
+        pending.retain_mut(|job| !job.finish(&mut c));
+        let interval = if c.engine.is_some() || !pending.is_empty() {
             Duration::from_millis(40)
         } else {
             Duration::from_millis(500)
         };
         if let Ok((req, reply, ack)) = rx.recv_timeout(interval.saturating_sub(tick.elapsed())) {
+            if SHUTDOWN.load(Ordering::Acquire) {
+                break;
+            }
+            let panel = req["op"] == "provider.panel";
             let r = c.respond(req);
+            #[cfg(target_os = "macos")]
+            if let Some(control) = c.control.values_mut().find(|c| c.needs_reply()) {
+                control.reply = Some((reply, r));
+                continue;
+            }
+            if let Some((id, work)) = c.services.take_job() {
+                pending.push(groups::Pending::new(id, work, reply, r, panel));
+                continue;
+            }
+            if let Some(work) = c.provider_job.take() {
+                thread::spawn(move || {
+                    let _ = reply.send(work.finish(r));
+                });
+                continue;
+            }
             let _ = reply.send(r);
             if SHUTDOWN.load(Ordering::Acquire) {
                 let _ = ack.recv_timeout(Duration::from_millis(500));
                 break;
             }
         }
-        if tick.elapsed() >= interval {
+        if !SHUTDOWN.load(Ordering::Acquire) && tick.elapsed() >= interval {
             let due = slow.elapsed() >= Duration::from_secs(1);
             c.tick(due);
             tick = Instant::now();
@@ -2603,6 +3132,8 @@ pub fn serve() -> Result<()> {
         }
     }
     c.stop_audio();
+    c.provider.release();
+    c.services.close();
     #[cfg(unix)]
     let _ = fs::remove_file(audiorouter::socket_path()?);
     fs::remove_file(dir.join("unclean"))?;
@@ -2612,7 +3143,98 @@ pub fn serve() -> Result<()> {
 mod safety_tests {
     use super::*;
     #[test]
-    fn system_routes_pin_current_ids_and_require_new_grants() {
+    fn unpublished_fixed_route_prepares_without_demand_and_keeps_voice() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut c = Controller::new(dir.path().into()).unwrap();
+        c.devices = policy::with_system_devices(&json!({"all":[
+            {"id":"mic","uid":"mic","maxInputChannels":1},
+            {"id":"out","uid":"out","maxOutputChannels":2}
+        ]}));
+        let mut config:Config=serde_json::from_value(json!({"routes":[
+            {"from":"id:mic","to":"id:out","from_channels":[1],"to_channels":[1]},
+            {"from":"id:coreaudio:dev.amas.appcapture.00000000000000000000000000000001","to":"id:out","from_channels":[1],"to_channels":[1]}
+        ]})).unwrap();
+        c.services
+            .get_mut(crate::distribution::SELECTION_ID)
+            .unwrap()
+            .mock = Some(|_, args| {
+            assert_eq!(args["demand"], json!([]));
+            anyhow::bail!("missing")
+        });
+        config.routes[1].mute = true;
+        assert_eq!(c.available_routes(&config).unwrap().0.routes.len(), 1);
+        assert!(
+            !c.services
+                .get_mut(crate::distribution::SELECTION_ID)
+                .unwrap()
+                .failed
+        );
+        config.routes[1].mute = false;
+        let available = c.available_routes(&config).unwrap().0;
+        assert!(
+            c.services
+                .get_mut(crate::distribution::SELECTION_ID)
+                .unwrap()
+                .failed
+        );
+        assert_eq!(available.routes.len(), 1);
+        assert_eq!(available.routes[0].from, "id:mic");
+    }
+    #[test]
+    fn processor_failure_never_substitutes_raw_mic_or_drops_the_independent_mix() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut c = Controller::new(dir.path().into()).unwrap();
+        c.devices = policy::with_system_devices(&json!({"all":[
+            {"id":"mic","uid":"mic","maxInputChannels":1},
+            {"id":"koe","uid":"Koe_UID","maxInputChannels":2,"maxOutputChannels":2},
+            {"id":"music","uid":"dev.amas.appcapture.00000000000000000000000000000001","maxInputChannels":2},
+            {"id":"mix","uid":"mix","maxOutputChannels":2}
+        ]}));
+        let route = |from: &str, to: &str| json!({"from":from,"to":to,"from_channels":[1],"to_channels":[1]});
+        let config:Config=serde_json::from_value(json!({"routes":[route("id:mic","id:koe"),route("id:koe","id:mix"),route("id:music","id:mix")]})).unwrap();
+        c.reasons = vec![Value::Null; 3];
+        let reduced = c
+            .without_processor(&config, "Koe_UID", "lease_lost")
+            .unwrap();
+        assert_eq!(reduced.routes.len(), 1);
+        assert_eq!(reduced.routes[0].from, "id:music");
+        assert_eq!(reduced.routes[0].to, "id:mix");
+        assert!(c.reasons[2].is_null());
+        assert_eq!(c.reasons[0]["code"], "stream_unavailable");
+        assert_eq!(c.reasons[1]["code"], "stream_unavailable");
+    }
+    #[test]
+    fn legacy_empty_grants_do_not_block_mic_to_koe() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("safety.json"),
+            r#"{"paused":false,"muted":false,"grants":[],"headphones":[],"speakers":[]}"#,
+        )
+        .unwrap();
+        let mut c = Controller::new(dir.path().to_owned()).unwrap();
+        c.devices = policy::with_system_devices(&json!({"all":[
+            {"id":"mic","name":"MacBook Airのマイク","uid":"BuiltInMic","maxInputChannels":1},
+            {"id":"fx","name":"Koe","uid":"Koe_UID","maxInputChannels":1,"maxOutputChannels":1},
+            {"id":"mix","uid":"dev.amas.audiorouter.mix","maxOutputChannels":2}
+        ]}));
+        c.manual = Some(json!({"routes":[
+            {"from":"mic","to":"fx","from_channels":[1],"to_channels":[1],"gain_db":-3.0},
+            {"from":"fx","to":"mix","from_channels":[1],"to_channels":[2],"mute":true}
+        ]}));
+        let config = c.config().unwrap();
+        let (available, _) = c.available_routes(&config).unwrap();
+        assert_eq!(available.routes.len(), 2);
+        assert_eq!(available.routes[0].gain_db, -3.);
+        assert!(!available.routes[0].mute);
+        assert!(available.routes[1].mute);
+        assert_eq!(available.routes[1].to_channels, [2]);
+        assert_eq!(c.reasons, [Value::Null, Value::Null]);
+        c.reasons[0] = json!({"code":"device_unavailable"});
+        assert_eq!(c.displayed_reasons(&[0])[1]["code"], "stream_unavailable");
+    }
+
+    #[test]
+    fn system_routes_follow_the_current_device_without_extra_steps() {
         let dir = tempfile::tempdir().unwrap();
         let mut c = Controller::new(dir.path().to_owned()).unwrap();
         let graph = json!({
@@ -2628,15 +3250,6 @@ mod safety_tests {
             ]}))
         };
         c.devices = inv("a");
-        let pair = c.grant(&json!({"id":"0"})).unwrap();
-        assert_eq!(pair, ("a".to_owned(), "phones".to_owned()));
-        assert_eq!(
-            c.grant(&json!({"from":"system:input","to":"id:system:output"}))
-                .unwrap(),
-            pair
-        );
-        c.safety
-            .approve(pair, endpoint(&c.devices, "system:output", false).unwrap());
         let (engine, _) = pinned(&config, &c.devices, &c.publication).unwrap();
         assert_eq!(engine.devices[0].device, "id:a");
         assert_eq!(engine.routes[0].to, "system:output");
@@ -2644,21 +3257,18 @@ mod safety_tests {
         assert_eq!(c.graph(), &graph);
         assert_eq!(c.available_routes(&config).unwrap().0.routes.len(), 1);
         c.devices = inv("b");
-        assert!(c.available_routes(&config).unwrap().0.routes.is_empty());
-        assert_eq!(
-            c.reasons[0],
-            json!({"code":"approval_required","from":"b","to":"phones"})
-        );
+        assert_eq!(c.available_routes(&config).unwrap().0.routes.len(), 1);
+        let (next, _) = pinned(&config, &c.devices, &c.publication).unwrap();
+        assert_eq!(next.devices[0].device, "id:b");
         assert!(endpoint(&c.devices, "id:system:output", true).is_err());
         c.devices = policy::with_system_devices(&json!({"all":[]}));
-        assert!(c.grant(&json!({"id":"0"})).is_err());
-        assert!(endpoint(&c.devices, "system:input", true).is_err());
-        // Physical pairs remain revocable after both devices disconnect.
-        c.safety.paused = true;
-        c.command("policy.revoke", &json!({"from":"a","to":"phones"}))
-            .unwrap();
-        assert!(c.safety.grants.is_empty());
-        assert!(c.safety.headphones.is_empty());
+        assert!(c.available_routes(&config).unwrap().0.routes.is_empty());
+        assert_eq!(c.reasons[0]["code"], "device_unavailable");
+    }
+    #[test]
+    fn inspect_is_read_only() {
+        assert_eq!(describe("provider.inspect")["read_only"], true);
+        assert_eq!(describe("provider.put")["read_only"], false);
     }
     #[test]
     fn failed_monitor_retry_preserves_capture_mix_and_reason_indices() {
@@ -2666,20 +3276,52 @@ mod safety_tests {
             "devices":[{"name":"listen","device":"id:system:output"}],
             "routes":[
                 {"from":"system:input","to":"koe","from_channels":[1],"to_channels":[1]},
-                {"from":"unapproved","to":"mix","from_channels":[1],"to_channels":[1]},
+                {"from":"absent","to":"mix","from_channels":[1],"to_channels":[1]},
                 {"from":"koe","to":"listen","from_channels":[1],"to_channels":[1]},
                 {"from":"koe","to":"mix","from_channels":[1],"to_channels":[1]},
-                {"from":"app:selected","to":"mix","from_channels":[1],"to_channels":[1]}
+                {"from":"id:app-input","to":"mix","from_channels":[1],"to_channels":[1]}
             ]
         }))
         .unwrap();
         let reasons = [
             Value::Null,
-            json!({"code":"approval_required"}),
+            json!({"code":"device_unavailable"}),
             Value::Null,
             Value::Null,
             Value::Null,
         ];
+        let apps = BTreeSet::from([4]);
+        let choices = retry_exclusions(&config, &reasons, &apps, "unsupported format");
+        assert_eq!(choices[0], BTreeSet::from([2]));
+        assert_eq!(choices[1], apps);
+        assert!(choices.contains(&BTreeSet::from([2, 4])));
+        let app_error = retry_exclusions(
+            &config,
+            &reasons,
+            &apps,
+            "failed to open input stream for id:app-input with 32 frames: unavailable",
+        );
+        assert_eq!(app_error[0], apps);
+        let mut send = retry_exclusions(
+            &config,
+            &reasons,
+            &apps,
+            "failed to start input stream for system:input: missing",
+        )
+        .remove(0);
+        exclude_orphan_returns(
+            &mut send,
+            &[0, 2, 3, 4],
+            &[
+                ("mic".into(), "koe".into()),
+                ("koe".into(), "phones".into()),
+                ("koe".into(), "mix".into()),
+                ("app".into(), "mix".into()),
+            ],
+            &["koe"],
+        );
+        assert_eq!(send, BTreeSet::from([0, 2, 3]));
+        assert!(reasons[2].is_null() && reasons[4].is_null());
         let (reduced, excluded) = without_system_routes(&config, &reasons, false, true);
         assert_eq!(excluded, vec![2]);
         assert_eq!(
@@ -2688,7 +3330,7 @@ mod safety_tests {
                 .iter()
                 .map(|r| r.from.as_str())
                 .collect::<Vec<_>>(),
-            ["system:input", "koe", "app:selected"]
+            ["system:input", "koe", "id:app-input"]
         );
         let (reduced, excluded) = without_system_routes(&config, &reasons, true, false);
         assert_eq!(excluded, vec![0]);
@@ -2714,9 +3356,6 @@ mod safety_tests {
             {"from":"b","to":"a","from_channels":[1],"to_channels":[1]},
             {"from":"system:input","to":"b","from_channels":[2],"to_channels":[1]}
         ]});
-        for (from, to) in [("a", "b"), ("b", "a")] {
-            c.safety.approve((from.into(), to.into()), &Value::Null);
-        }
         let config = serde_json::from_value(graph).unwrap();
         let (available, _) = c.available_routes(&config).unwrap();
         assert_eq!(available.routes.len(), 1);
@@ -2733,50 +3372,35 @@ mod safety_tests {
         })).unwrap();
         let config = validate_config(config).unwrap().config;
         let mut published = Publication::default();
-        published
-            .ids
-            .insert("player".into(), "dev.amas.audiorouter.read".into());
-        published
-            .ids
-            .insert("mix".into(), "dev.amas.audiorouter.write".into());
+        published.insert("player".into(), "dev.amas.audiorouter.read".into());
+        published.insert("mix".into(), "dev.amas.audiorouter.write".into());
         let mut inv = json!({
             "inputs":[{"id":"other","name":"player","uid":"unowned"},{"id":"a","name":"player","uid":"dev.amas.audiorouter.read"}],
             "outputs":[{"id":"b","name":"mix","uid":"dev.amas.audiorouter.write"}]
         });
+        let mut physical = config.clone();
+        physical.virtual_devices.retain(|v| v.name != "player");
+        inv["inputs"][1]["name"] = json!("Renamed");
+        assert_eq!(pinned(&physical, &inv, &published).unwrap().1[0].0, "other");
         let (engine, pairs) = pinned(&config, &inv, &published).unwrap();
         assert_eq!(pairs, vec![("a".to_string(), "b".to_string())]);
         assert_eq!(engine.virtual_devices[0].name, "id:a");
         validate_config(engine).unwrap();
+        // An unregistered logical ID cannot select even a unique same-name
+        // loopback from another owner.
+        let mut missing = published.clone();
+        missing.remove("mix");
+        assert!(pinned(&config, &inv, &missing).is_err());
         inv["inputs"].as_array_mut().unwrap().pop();
         assert!(pinned(&config, &inv, &published).is_err());
     }
     #[test]
-    fn preset_registry_remembers_inactive_names_across_restart() {
-        use crate::virtual_devices::Registry;
-        let mut registry = Registry::default();
-        registry.reserve(["a".to_owned()].into_iter()).unwrap();
-        let first = registry.device_uid("a").unwrap();
-        registry.reserve(["b".to_owned()].into_iter()).unwrap();
-        let mut restored: Registry = serde_json::from_value(json!(registry)).unwrap();
-        restored.reserve(["a".to_owned()].into_iter()).unwrap();
-        assert_eq!(first, restored.device_uid("a").unwrap());
-        assert_ne!(first, restored.device_uid("b").unwrap());
-    }
-    #[test]
-    fn jack_permissions_survive_restart_without_authorizing_speakers() {
-        let pair = ("mic".into(), "built-in".into());
-        let phones = json!({"monitorReason":"headphones","safeMonitor":true});
-        let speaker = json!({"monitorReason":"built_in_speaker_or_unknown","safeMonitor":false});
-        let mut safety = Safety::default();
-        safety.approve(pair.clone(), &phones);
-        let mut restored: Safety = serde_json::from_value(json!(safety)).unwrap();
-        assert!(!restored.permits(&pair, &speaker));
-        assert!(!restored.permits(&pair, &Value::Null));
-        assert!(restored.permits(&pair, &phones));
-        restored.approve(pair.clone(), &speaker);
-        assert!(restored.permits(&pair, &speaker));
-        restored.revoke(&pair);
-        assert!(!restored.permits(&pair, &speaker));
+    fn older_state_keeps_pause_and_mute_without_endpoint_rules() {
+        let state: Safety = serde_json::from_value(
+            json!({"paused":true,"muted":false,"headphones":[["old","old"]]}),
+        )
+        .unwrap();
+        assert_eq!(json!(state), json!({"paused":true,"muted":false}));
     }
     #[test]
     fn emergency_during_marker_removal_cannot_be_cleared() {
@@ -2803,13 +3427,224 @@ mod safety_tests {
     #[test]
     fn stalled_replies_leave_a_listener_for_panic() {
         let count = AtomicUsize::new(0);
-        let mut held = (1..LISTENERS)
-            .map(|_| ReplySlot::reserve(&count).unwrap())
+        let mut held = (2..LISTENERS)
+            .map(|_| ReplySlot::reserve(&count, false).unwrap())
             .collect::<Vec<_>>();
-        assert!(ReplySlot::reserve(&count).is_none());
+        assert!(ReplySlot::reserve(&count, false).is_none());
+        let cancellation = ReplySlot::reserve(&count, true).unwrap();
+        assert!(ReplySlot::reserve(&count, true).is_none());
         assert_eq!(count.load(Ordering::Relaxed), LISTENERS - 1);
+        drop(cancellation);
         held.pop();
-        assert!(ReplySlot::reserve(&count).is_some());
+        assert!(ReplySlot::reserve(&count, false).is_some());
+    }
+    #[test]
+    fn virtual_output_limiter_follows_uid_without_touching_hardware_or_graph() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("A");
+        fs::create_dir(&root).unwrap();
+        fs::write(dir.path().join("root"), root.to_str().unwrap()).unwrap();
+        let mut c = Controller::new(dir.path().to_owned()).unwrap();
+        c.safety.paused = true;
+        let entries = c
+            .edit_virtuals(
+                "virtual.create",
+                &json!({"id":"mix","limiter":true}),
+                |_, _| Ok(|| {}),
+            )
+            .unwrap();
+        let uid = &entries[0]["uid"];
+        c.restore_virtuals(|_, _| Ok(())).unwrap();
+        assert_eq!(
+            c.command("virtual.show", &json!({"id":"mix"})).unwrap()["limiter"],
+            true
+        );
+        let inventory = |selected: bool| {
+            policy::with_system_devices(&json!({"all":[
+                {"id":"mic","uid":"mic","maxInputChannels":2},
+                {"id":"sink","uid":uid,"maxOutputChannels":2,"isDefaultOutput":selected},
+                {"id":"speakers","uid":"physical","maxOutputChannels":2,"isDefaultOutput":!selected}
+            ]}))
+        };
+        let route = |to| json!({"from":"mic","to":to,"from_channels":[1],"to_channels":[1]});
+        let graph = json!({"virtual_devices":[{"name":"mix","channels":2}],
+            "devices":[{"name":"system:output","device":"system:output","limiter":true},
+                       {"name":"mix","device":"mix","limiter":true}],
+            "routes":[route("mix"),route("id:sink"),route("system:output")]});
+        c.manual = Some(graph.clone());
+        c.draft = Some(graph.clone());
+        c.devices = inventory(true);
+        assert_eq!(
+            c.status()["virtual_outputs"],
+            json!({"mix":"mix","id:sink":"mix","system:output":"mix"})
+        );
+        let check = |c: &Controller, enabled| {
+            let (engine, _) = c.engine_config(&c.config().unwrap()).unwrap();
+            let p = validate_pinned_config(engine).unwrap();
+            assert!(p.routes.iter().all(|r| r.to == "mix"));
+            assert_eq!(p.devices.iter().filter(|d| d.needs_output).count(), 1);
+            assert_eq!(p.device_by_name("mix").unwrap().limiter, enabled);
+        };
+        check(&c, true);
+        let edit = |c: &mut Controller, uid: &Value| {
+            c.edit_virtuals(
+                "virtual.update",
+                &json!({"id":"mix","uid":uid,"limiter":false}),
+                |_, _| -> Result<fn()> { panic!("limiter must not republish") },
+            )
+        };
+        let rename = c.edit_virtuals(
+            "virtual.update",
+            &json!({"id":"mix","uid":uid,"name":"Renamed"}),
+            |_, _| -> Result<fn()> { panic!("must not republish during a draft") },
+        );
+        assert!(rename.unwrap_err().to_string().contains("draft"));
+        assert_eq!(c.draft.as_ref(), Some(&graph));
+        assert!(edit(&mut c, &json!("stale")).is_err());
+        assert_eq!(edit(&mut c, uid).unwrap()[0]["limiter"], false);
+        check(&c, false);
+        assert_eq!(c.draft.as_ref(), Some(&graph));
+        assert_eq!(c.manual.as_ref(), Some(&graph));
+        c.devices = inventory(false);
+        let (engine, _) = c.engine_config(&c.config().unwrap()).unwrap();
+        let p = validate_pinned_config(engine).unwrap();
+        assert!(p.device_by_name("system:output").unwrap().limiter);
+        assert!(!p.device_by_name("mix").unwrap().limiter);
+        assert!(c.status()["virtual_outputs"]["system:output"].is_null());
+        c.devices = inventory(true);
+        check(&c, false);
+        c.restore_virtuals(|_, _| Ok(())).unwrap();
+        check(&c, false);
+    }
+
+    #[test]
+    fn ordinary_engine_edit_keeps_preset_and_roundtrips_without_wiring() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("A");
+        fs::create_dir(&root).unwrap();
+        fs::write(dir.path().join("root"), root.to_str().unwrap()).unwrap();
+        let mut c = Controller::new(dir.path().to_owned()).unwrap();
+        c.safety.paused = true;
+        c.update_inventory(json!({"all":[],"inputs":[],"outputs":[]}), false);
+        c.command("config.init", &json!({})).unwrap();
+        c.command("config.reload", &json!({})).unwrap();
+        c.command("preset.apply", &json!({"id":"record"})).unwrap();
+        c.command("engine.set", &json!({"set":{"buffer_size":173}}))
+            .unwrap();
+        assert!(c.uses_policy());
+        c.command("scene.save", &json!({"id":"adjusted"})).unwrap();
+        c.command("scene.apply", &json!({"id":"adjusted"})).unwrap();
+        assert_eq!(c.graph()["engine"]["buffer_size"], 173);
+        assert_eq!(c.effective_snapshot()["preset"], "record");
+    }
+
+    #[test]
+    fn virtual_plan_is_read_only_and_rate_changes_are_guarded() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("config");
+        fs::create_dir(&root).unwrap();
+        fs::write(dir.path().join("root"), root.to_str().unwrap()).unwrap();
+        let mut c = Controller::new(dir.path().to_owned()).unwrap();
+        c.safety.paused = true;
+        let edit = |c: &mut Controller, op, args| c.edit_virtuals(op, &args, |_, _| Ok(|| {}));
+        for id in [" mix", "mix ", "id:key", "system:output", &"x".repeat(128)] {
+            assert!(edit(&mut c, "virtual.create", json!({"id":id,"name":"Good"})).is_err());
+        }
+        let source = root.join("virtual.toml");
+        assert!(!source.exists());
+        fs::write(
+            &source,
+            "[[virtual_devices]]
+id='mix'
+name='A'
+channels=2
+",
+        )
+        .unwrap();
+        let preview = c.command("virtual.plan", &json!({})).unwrap();
+        assert_eq!(preview["changed"], true);
+        assert!(preview["virtual_devices"][0]["uid"].is_null());
+        assert!(!dir.path().join("virtual-registry.json").exists());
+        fs::write(
+            &source,
+            "[[virtual_devices]]
+id='mix'
+name='B'
+channels=2
+",
+        )
+        .unwrap();
+        assert!(edit(&mut c, "virtual.publish", json!({"hash":preview["hash"]})).is_err());
+        assert!(edit(&mut c, "virtual.rate", json!({"sample_rate":44100})).is_err());
+        let preview = c.command("virtual.plan", &json!({})).unwrap();
+        let registered = edit(&mut c, "virtual.publish", json!({"hash":preview["hash"]})).unwrap();
+        assert_eq!(
+            c.command("virtual.plan", &json!({})).unwrap()["changed"],
+            false
+        );
+        assert!(edit(&mut c, "virtual.rate", json!({"sample_rate":96000})).is_err());
+        c.manual = Some(
+            json!({"virtual_devices":[{"name":"mix","channels":2}],"routes":[{"from":"mic","to":"mix","from_channels":[1],"to_channels":[1]}]}),
+        );
+        assert!(edit(&mut c, "virtual.rate", json!({"sample_rate":44100})).is_err());
+        assert!(
+            c.command("engine.set", &json!({"set":{"sample_rate":44100}}))
+                .is_err()
+        );
+        c.manual = None;
+        let before = fs::read(&source).unwrap();
+        assert!(
+            c.edit_virtuals(
+                "virtual.rate",
+                &json!({"sample_rate":44100}),
+                |_, _| -> Result<fn()> { anyhow::bail!("busy") }
+            )
+            .is_err()
+        );
+        assert_eq!(fs::read(&source).unwrap(), before);
+        assert_eq!(
+            edit(&mut c, "virtual.rate", json!({"sample_rate":44100})).unwrap(),
+            registered
+        );
+        assert_eq!(c.status()["virtual_sample_rate"], 44100);
+    }
+
+    #[test]
+    fn virtual_registry_rejects_other_roots_before_publication() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("A");
+        let other = dir.path().join("B");
+        fs::create_dir(&root).unwrap();
+        fs::create_dir(&other).unwrap();
+        fs::write(dir.path().join("root"), root.to_str().unwrap()).unwrap();
+        let mut c = Controller::new(dir.path().to_owned()).unwrap();
+        c.safety.paused = true;
+        c.update_inventory(json!({"all":[],"inputs":[],"outputs":[]}), false);
+        let before = c
+            .edit_virtuals("virtual.create", &json!({"id":"AU WET"}), |_, _| Ok(|| {}))
+            .unwrap();
+        let registry = dir.path().join("virtual-registry.json");
+        let bytes = fs::read(&registry).unwrap();
+        c.command("config.use", &json!({"id":other})).unwrap();
+        assert!(
+            c.status()["virtual_restore_error"]
+                .as_str()
+                .unwrap()
+                .contains(root.to_str().unwrap())
+        );
+        for op in ["virtual.create", "virtual.publish"] {
+            let e = c
+                .edit_virtuals(op, &json!({"id":"X"}), |_, _| -> Result<fn()> {
+                    panic!("must not call HAL")
+                })
+                .unwrap_err();
+            assert!(e.to_string().starts_with("conflict:"));
+        }
+        assert!(!other.join("virtual.toml").exists());
+        assert_eq!(fs::read(&registry).unwrap(), bytes);
+        c.root = root;
+        c.restore_virtuals(|_, _| Ok(())).unwrap();
+        assert_eq!(c.status()["virtual_devices"], before);
     }
     #[test]
     fn virtual_identity_survives_rename_and_restart_without_publishing() {
@@ -2856,9 +3691,74 @@ mod safety_tests {
         .unwrap();
         let current = edit(&mut c, "virtual.show", json!({"id":"bus"})).unwrap();
         assert_eq!(current["uid"], uid);
+        assert_eq!(
+            c.status()["virtual_devices"],
+            edit(&mut c, "virtual.list", json!({})).unwrap()
+        );
+        assert_eq!(c.publication.get("bus").unwrap(), uid.as_str().unwrap());
+        c.safety.paused = true;
+        c.manual = Some(json!({"virtual_devices":[{"name":"bus","channels":1}]}));
+        assert_eq!(c.status()["snapshot"]["virtual_refs"][0]["uid"], uid);
+        assert_eq!(c.status()["snapshot"]["virtual_refs"][0]["name"], "New");
+        assert!(
+            edit(&mut c, "virtual.remove", json!({"id":"bus"}))
+                .unwrap_err()
+                .to_string()
+                .contains("referenced")
+        );
+        c.manual = Some(
+            json!({"routes":[{"from":"id:offline","to":"id:sink","from_channels":[1],"to_channels":[1]}]}),
+        );
+        c.devices = json!({"outputs":[{"id":"sink","uid":uid}]});
+        assert!(
+            edit(&mut c, "virtual.remove", json!({"id":"bus"}))
+                .unwrap_err()
+                .to_string()
+                .contains("in use")
+        );
+        c.manual = None;
         assert_eq!(current["name"], "New");
         assert_eq!(current["channels"], 1);
         assert_eq!(current["low_latency"], false);
+        assert!(
+            edit(&mut c, "virtual.create", json!({"id":"clone","name":"New"}))
+                .unwrap_err()
+                .to_string()
+                .contains("duplicate")
+        );
+        c.devices = policy::with_system_devices(&json!({"all":[
+            {"id":"sink","uid":uid,"maxInputChannels":1,"isDefaultInput":true}
+        ]}));
+        assert!(
+            edit(&mut c, "virtual.remove", json!({"id":"bus"}))
+                .unwrap_err()
+                .to_string()
+                .contains("system:input")
+        );
+        c.devices = Value::Null;
+        let source = root.join("virtual.toml");
+        let accepted = fs::read(&source).unwrap();
+        let mut draft: File = toml::from_str(std::str::from_utf8(&accepted).unwrap()).unwrap();
+        draft.engine.sample_rate = 44100;
+        fs::write(&source, toml::to_string(&draft).unwrap()).unwrap();
+        assert!(
+            edit(&mut c, "virtual.update", json!({"id":"bus","name":"Other"}))
+                .unwrap_err()
+                .to_string()
+                .contains("unpublished")
+        );
+        fs::write(&source, "virtual_devices = []").unwrap();
+        assert_eq!(
+            edit(&mut c, "virtual.show", json!({"id":"bus"})).unwrap(),
+            current
+        );
+        assert!(
+            edit(&mut c, "virtual.create", json!({"id":"clone"}))
+                .unwrap_err()
+                .to_string()
+                .contains("unpublished")
+        );
+        fs::write(&source, accepted).unwrap();
         edit(&mut c, "virtual.remove", json!({"id":"bus"})).unwrap();
         let replacement = edit(&mut c, "virtual.create", json!({"id":"bus","name":"New"})).unwrap();
         assert_ne!(replacement[0]["uid"], uid);
@@ -2916,7 +3816,7 @@ mod safety_tests {
         }
     }
     #[test]
-    fn disconnected_preset_keeps_virtual_and_reader_filter_across_cable_edits() {
+    fn disconnected_preset_keeps_virtual_without_capture_across_cable_edits() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("config");
         fs::create_dir(&root).unwrap();
@@ -2930,7 +3830,7 @@ mod safety_tests {
             r#"
             return {build=function(ctx,p)
                 local g=ctx:graph()
-                g:virtual("AU WET",2)
+                g:virtual("AU WET")
                 return g
             end}
         "#,
@@ -2938,11 +3838,36 @@ mod safety_tests {
         .unwrap();
         c.command("config.reload", &json!({})).unwrap();
         c.command("preset.apply", &json!({"id":"voice"})).unwrap();
-        c.publication
-            .ids
-            .insert("AU WET".into(), "owned-uid".into());
+        assert_eq!(
+            c.services.states()[crate::distribution::SELECTION_ID],
+            Value::Null
+        );
+        assert_eq!(c.status()["virtual_devices"], json!([]));
+        assert!(!root.join("virtual.toml").exists());
+        let edit =
+            |c: &mut Controller, op, args: Value| c.edit_virtuals(op, &args, |_, _| Ok(|| {}));
+        edit(&mut c, "virtual.create", json!({"id":"AU WET"})).unwrap();
+        let uid = c.publication["AU WET"].clone();
+        edit(&mut c, "virtual.create", json!({"id":"unrelated"})).unwrap();
+        let devices = edit(
+            &mut c,
+            "virtual.update",
+            json!({"id":"AU WET","name":"Renamed"}),
+        )
+        .unwrap();
+        assert_eq!(c.status()["snapshot"]["virtual_refs"][0]["name"], "Renamed");
+        assert!(c.services.states().get("destination").is_none());
+        assert_eq!(c.status()["snapshot"]["virtual_refs"][0]["uid"], uid);
+        let registry = dir.path().join("virtual-registry.json");
+        let source = root.join("virtual.toml");
+        let expected = (fs::read(&registry).unwrap(), fs::read(&source).unwrap());
+        c.command("scene.save", &json!({"id":"wet"})).unwrap();
+        assert!(edit(&mut c, "virtual.remove", json!({"id":"AU WET"})).is_err());
         assert!(c.routes().is_empty());
-        assert_eq!(c.mix_uid(), Some("owned-uid"));
+        assert_eq!(
+            c.services.states()[crate::distribution::SELECTION_ID],
+            Value::Null
+        );
         c.command(
             "route.add",
             &json!({"route":{"from":"id:mic","to":"AU WET","from_channels":[1],"to_channels":[1]}}),
@@ -2953,13 +3878,50 @@ mod safety_tests {
         let id = c.routes()[0]["id"].clone();
         c.command("route.remove", &json!({"id":id})).unwrap();
         assert!(c.uses_policy());
-        assert_eq!(c.mix_uid(), Some("owned-uid"));
         assert_eq!(
-            c.effective_snapshot()["preset_virtuals"][0]["name"],
+            c.services.states()[crate::distribution::SELECTION_ID],
+            Value::Null
+        );
+        assert_eq!(
+            c.effective_snapshot()["graph"]["virtual_devices"][0]["name"],
             "AU WET"
         );
         c.command("graph.apply", &json!({"graph":{}})).unwrap();
         assert!(!c.uses_policy());
+        assert_eq!(
+            c.services.states()[crate::distribution::SELECTION_ID],
+            Value::Null
+        );
+        c.command("preset.apply", &json!({"id":"record"})).unwrap();
+        assert_eq!(
+            c.services.states()[crate::distribution::SELECTION_ID],
+            Value::Null
+        );
+        assert_eq!(c.status()["virtual_devices"], devices);
+        c.command("scene.apply", &json!({"id":"wet"})).unwrap();
+        assert_eq!(
+            c.services.states()[crate::distribution::SELECTION_ID],
+            Value::Null
+        );
+        c.command("preset.apply", &json!({"id":"voice"})).unwrap();
+        assert_eq!(
+            (fs::read(&registry).unwrap(), fs::read(&source).unwrap()),
+            expected
+        );
+        assert_eq!(
+            c.services.states()[crate::distribution::SELECTION_ID],
+            Value::Null
+        );
+        assert!(
+            c.restore_virtuals(|_, _| anyhow::bail!("driver unavailable"))
+                .is_err()
+        );
+        assert_eq!(
+            c.services.states()[crate::distribution::SELECTION_ID],
+            Value::Null
+        );
+        assert_eq!(c.status()["virtual_devices"], devices);
+        assert!(c.status()["snapshot"]["virtual_refs"][0]["uid"].is_null());
     }
     #[test]
     fn managed_scene_saves_only_applied_routes_and_preserves_bindings() {
@@ -2991,6 +3953,11 @@ mod safety_tests {
         assert!(c.draft.is_none());
         assert_eq!(c.routes().len(), 1);
         c.command("scene.apply", &json!({"id":"test"})).unwrap();
+        c.command("role.bind", &json!({"id":"unrelated","value":"other"}))
+            .unwrap();
+        assert_eq!(c.routes().len(), 2);
+        c.command("role.unbind", &json!({"id":"unrelated"}))
+            .unwrap();
         assert_eq!(c.routes().len(), 2);
         assert_eq!(c.routes()[1]["to"], "id:extra");
         assert_eq!(c.routes()[0]["mute"], true);
@@ -3005,7 +3972,7 @@ mod safety_tests {
         assert!(c.devices.is_null() || c.routes().is_empty());
     }
     #[test]
-    fn draft_tracks_live_settings_until_structure_changes() {
+    fn draft_tracks_live_settings_and_blocks_destructive_route_edits() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("config");
         fs::create_dir(&root).unwrap();
@@ -3037,6 +4004,31 @@ mod safety_tests {
         assert_eq!(c.routes()[1]["to"], "second");
         assert_eq!(c.graph()["engine"]["buffer_size"], 256);
         c.command("route.draft_add", &route("third")).unwrap();
+        let draft = c.draft.clone();
+        let graph = c.graph().clone();
+        for (op, args) in [
+            ("route.add", route("fourth")),
+            ("route.remove", json!({"id":"0"})),
+            ("graph.apply", json!({"graph":{}})),
+            ("graph.apply", json!({"graph":{},"dry_run":true})),
+        ] {
+            assert!(
+                c.command(op, &args)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("draft")
+            );
+            assert_eq!(c.draft, draft);
+            assert_eq!(*c.graph(), graph);
+        }
+        c.command("draft.discard", &json!({})).unwrap();
+        for stale in [
+            json!({"id":"0","inventory_generation":c.inventory_generation + 1}),
+            json!({"id":"0","selection_generation":null}),
+        ] {
+            assert!(c.command("route.remove", &stale).is_err());
+            assert_eq!(*c.graph(), graph);
+        }
         c.command("route.remove", &json!({"id":"0"})).unwrap();
         assert!(c.draft.is_none());
     }
@@ -3142,9 +4134,18 @@ mod safety_tests {
     }
     #[test]
     fn reject_virtual_cycles_without_rejecting_duplex_headsets() {
-        let inventory = json!({"all":[{"id":"a","uid":"Koe_UID"},{"id":"b","uid":"dev.amas.audiorouter.123"},{"id":"h","uid":"headset"}]});
+        let inventory = json!({"all":[
+            {"id":"a","uid":"Koe_UID"},
+            {"id":"b","uid":"dev.amas.audiorouter.123"},
+            {"id":"h","uid":"headset","name":"Koe","physical":true,"maxInputChannels":1,"maxOutputChannels":2},
+            {"id":"v","uid":"org.example.duplex","physical":false,"maxInputChannels":2,"maxOutputChannels":2}
+        ]});
         let edge = |a: &str, b: &str| (a.to_string(), b.to_string());
         assert!(check_feedback(&inventory, &[edge("a", "a")]).is_err());
+        assert!(check_feedback(&inventory, &[edge("h", "h")]).is_ok());
+        assert!(check_feedback(&inventory, &[edge("v", "v")]).is_err());
+        assert!(check_feedback(&inventory, &[edge("v", "a"), edge("a", "v")]).is_err());
+        assert!(check_feedback(&inventory, &[edge("v", "h"), edge("h", "v")]).is_ok());
         assert!(check_feedback(&inventory, &[edge("a", "b"), edge("b", "a")]).is_err());
         assert!(check_feedback(&inventory, &[edge("a", "h"), edge("h", "a")]).is_ok());
     }

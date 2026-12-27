@@ -3,6 +3,16 @@
 use super::*;
 use std::collections::BTreeSet;
 
+// A logical virtual endpoint has one shared limiter. Keep physical settings
+// (including system:output) intact even while they resolve to virtual hardware.
+pub(super) fn clear_virtual_limiters(cfg: &mut Config) {
+    for dev in &mut cfg.devices {
+        if cfg.virtual_devices.iter().any(|v| v.name == dev.device) {
+            dev.limiter = false;
+        }
+    }
+}
+
 fn signature(s: &Value) -> String {
     let routes: Vec<_> = s["routes"]
         .as_array()
@@ -27,7 +37,7 @@ fn signature(s: &Value) -> String {
         .collect();
     let mut structure = json!([
         s["preset"],
-        s["roles"],
+        // Role changes only matter through the evaluated endpoints and bindings.
         s["graph"]["devices"],
         routes,
         processors
@@ -53,6 +63,17 @@ pub(super) fn save(
 ) -> Result<()> {
     let previous = current(model, s)?;
     if let Some(graph) = edit {
+        if previous.as_ref().is_none_or(|v| v.get("routes").is_none())
+            && (previous.is_some() || s["graph"]["engine"] != graph["engine"])
+        {
+            let mut expected: Config = serde_json::from_value(s["graph"].clone())?;
+            let cfg: Config = serde_json::from_value(graph.clone())?;
+            expected.engine = cfg.engine.clone();
+            if json!(expected) == json!(cfg) {
+                scene["overlay"] = json!({"engine":cfg.engine});
+                return Ok(());
+            }
+        }
         ensure!(
             s["processors"].as_array().is_some_and(|p| !p.is_empty()),
             "processor required for scene wiring"
@@ -64,6 +85,7 @@ pub(super) fn save(
         let limiters: BTreeMap<_, _> = cfg
             .devices
             .iter()
+            .filter(|dev| !cfg.virtual_devices.iter().any(|v| v.name == dev.device))
             .filter(|dev| {
                 cfg.routes
                     .iter()
@@ -73,7 +95,15 @@ pub(super) fn save(
             .collect();
         scene["overlay"] =
             json!({"base":base,"engine":cfg.engine,"routes":cfg.routes,"limiters":limiters});
-    } else if let Some(saved) = previous {
+    } else if let Some(mut saved) = previous {
+        if let Some(limiters) = saved["limiters"].as_object_mut() {
+            let cfg: Config = serde_json::from_value(s["graph"].clone())?;
+            for dev in cfg.devices {
+                if cfg.virtual_devices.iter().any(|v| v.name == dev.device) {
+                    limiters.remove(&dev.name);
+                }
+            }
+        }
         scene["overlay"] = saved;
     }
     Ok(())
@@ -81,16 +111,27 @@ pub(super) fn save(
 
 fn wait(s: &mut Value, reason: &str) {
     s["reason"] = json!(reason);
-    s.as_object_mut().unwrap().remove("app_capture");
     s["routes"] = json!([]);
     s["graph"]["routes"] = json!([]);
-    s["processors"] = json!([]);
+    // Keep only the current preset's management intent. Without a send,
+    // no lease is acquired and no stale overlay route can run.
 }
 
 pub(super) fn restore(model: &Model, inventory: &Value, s: &mut Value) -> Result<()> {
     let Some(edit) = current(model, s)? else {
         return Ok(());
     };
+    if edit
+        .as_object()
+        .is_some_and(|o| o.len() == 1 && o.contains_key("engine"))
+    {
+        let mut cfg: Config = serde_json::from_value(s["graph"].clone())?;
+        cfg.engine = serde_json::from_value(edit["engine"].clone())?;
+        let plan =
+            audiorouter_core::validate_config(cfg).map_err(|e| anyhow!("{}", e.join("; ")))?;
+        s["graph"]["engine"] = json!(plan.config.engine);
+        return Ok(());
+    }
     ensure!(
         edit.as_object().is_some_and(|v| v
             .keys()
@@ -171,6 +212,9 @@ pub(super) fn restore(model: &Model, inventory: &Value, s: &mut Value) -> Result
         }
     }
     for p in processors {
+        if !base.iter().any(|r| r["to"] == p["device"]) {
+            continue;
+        }
         ensure!(
             matched.iter().any(|n| base[*n]["to"] == p["device"]),
             "scene must retain the managed send"
@@ -192,6 +236,7 @@ pub(super) fn restore(model: &Model, inventory: &Value, s: &mut Value) -> Result
             device.limiter = enabled;
         }
     }
+    clear_virtual_limiters(&mut validated.config);
     if unsafe_output {
         wait(s, "scene_output_unconfirmed");
     } else {
@@ -243,17 +288,20 @@ mod tests {
             .unwrap();
         p.call("processor.set", &json!({"id":"voice_fx","set":{"pitch":3}}))
             .unwrap();
-        p.call("processor.save", &json!({"id":"voice_fx"})).unwrap();
+        p.call("scene.save", &json!({"id":"copy","overwrite":true}))
+            .unwrap();
         p.call("startup.set", &json!({"mode":"scene","id":"copy"}))
             .unwrap();
         drop(p);
         let mut p = open();
         p.inventory(&json!({"all":[]})).unwrap();
         assert_eq!(p.snapshot()["reason"], "scene_topology_unavailable");
+        assert_eq!(p.snapshot()["processors"][0]["uid"], "Koe_UID");
         assert_eq!(p.snapshot()["routes"], json!([]));
         p.inventory(&inventory(false)).unwrap();
         assert_eq!(p.snapshot()["reason"], "scene_output_unconfirmed");
-        assert_eq!(p.snapshot()["processors"], json!([]));
+        assert_eq!(p.snapshot()["processors"][0]["uid"], "Koe_UID");
+        assert_eq!(p.snapshot()["graph"]["routes"], json!([]));
         p.inventory(&inventory(true)).unwrap();
         assert_eq!(p.snapshot()["processors"][0]["pitch"].as_f64(), Some(3.));
         assert_eq!(p.snapshot()["routes"][0]["mute"], true);

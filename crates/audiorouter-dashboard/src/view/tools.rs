@@ -5,6 +5,7 @@ use super::*;
 fn root(page: &str) -> Option<&'static str> {
     match page {
         "settings" | "sample_rate" | "buffer_size" => Some("settings"),
+        "roles" => Some("roles"),
         "virtuals" => Some("virtuals"),
         "bottom" => Some("bottom"),
         _ => None,
@@ -12,6 +13,7 @@ fn root(page: &str) -> Option<&'static str> {
 }
 fn title(page: &str) -> &'static str {
     match page {
+        "roles" => "機器の役割",
         "virtuals" => "デバイスを追加",
         "sample_rate" => "サンプルレート",
         "buffer_size" => "バッファサイズ",
@@ -76,21 +78,22 @@ impl Render for Utility {
                         .child(Dashboard::pointer_capture(cx))
                         .child(label("オーディオ"))
                         .child(model.engine_settings(page, cx))
+                        .child(model.entry(
+                            "機器の役割",
+                            "割り当て",
+                            ActionSpec::Panel("roles"),
+                            cx,
+                        ))
                         .child(div().h_px().bg(rgb(LINE)))
                         .child(label("配線図"))
                         .child(model.layout_tools(cx)),
                     "sample_rate" | "buffer_size" => body.child(model.engine_settings(page, cx)),
+                    "roles" => body.child(model.role_settings(cx)),
                     "virtuals" => body.child(model.virtual_list(cx)),
                     _ => body.child(model.tool_component(page, cx)),
                 };
             }
             model.serial = old;
-            if !model.message.is_empty()
-                && !model.message.starts_with("完了")
-                && model.edit.is_none()
-            {
-                body = body.child(label(model.message.clone()).text_color(rgb(0xff9eab)));
-            }
             (
                 body,
                 model.edit.as_ref().map(|_| Dashboard::modal_shield(cx)),
@@ -175,6 +178,7 @@ impl Dashboard {
                 }
             }
             let dimensions = match home {
+                "roles" => size(px(530.), px(550.)),
                 "virtuals" => size(px(500.), px(560.)),
                 "bottom" => size(px(680.), px(470.)),
                 _ => size(px(420.), px(430.)),
@@ -221,8 +225,8 @@ impl Dashboard {
                     }
                 })
             }) {
-                model.update(cx, |m, cx| {
-                    m.message = format!("ウインドウを開けません。 {error}");
+                model.update(cx, |_, cx| {
+                    crate::failure::report(None, &format!("ウインドウを開けません。 {error}"));
                     cx.notify();
                 });
             }
@@ -278,14 +282,9 @@ pub(crate) struct Inspector {
     keyboard: FocusHandle,
 }
 impl Render for Inspector {
-    fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let Ok((contents, shield)) = self.model.update(cx, |m, cx| {
             let old = std::mem::take(&mut m.serial);
-            #[cfg(target_os = "macos")]
-            if self.page == "processor" && !cfg!(test) {
-                m.host
-                    .sync((m.edit.is_none()).then_some(m.processor.as_str()), w, cx);
-            }
             let contents = m.inspector_panel(&m.snapshot().clone(), cx);
             m.serial = old;
             (
@@ -323,7 +322,7 @@ impl Dashboard {
         let page = if cfg!(target_os = "macos")
             && matches!(
                 self.panel,
-                "selected" | "channels" | "new" | "device" | "preset"
+                "selected" | "channels" | "new" | "device" | "preset" | "manage-presets"
             )
             && !cfg!(test)
         {
@@ -335,15 +334,16 @@ impl Dashboard {
             return;
         }
         self.inspector_page = page;
+        self.inspector_generation = self.inspector_generation.wrapping_add(1);
+        let generation = self.inspector_generation;
         let weak = cx.weak_entity();
         let parent = w.bounds();
         let display = w.display(cx);
         let display_id = display.as_ref().map(|d| d.id());
         let screen = display.map(|d| d.bounds());
         let (title, width, height) = match page {
-            "processor" => ("Koe", 358., 298.),
             "device" => (
-                "機器",
+                "接続一覧",
                 374.,
                 (70. + self.data()["graph"]["routes"]
                     .as_array()
@@ -354,12 +354,8 @@ impl Dashboard {
             "preset" => (
                 "現在のプリセット",
                 380.,
-                (58. + list(&self.snapshot()["form"])
-                    .iter()
-                    .filter(|f| f["visible"] != false)
-                    .count() as f32
-                    * 65.)
-                    .clamp(136., 540.),
+                (140. + super::compact::preset_fields(self.snapshot()).count() as f32 * 94.)
+                    .clamp(240., 540.),
             ),
             "channels" => ("チャンネル", 432., 372.),
             "new" => ("新しい接続", 432., 348.),
@@ -371,7 +367,7 @@ impl Dashboard {
         let origin: Option<Point<Pixels>> = None;
         cx.defer(move |cx| {
             let Some(model) = weak.upgrade() else { return };
-            if model.read(cx).inspector_page != page {
+            if model.read(cx).inspector_generation != generation {
                 return;
             }
             for h in cx
@@ -416,10 +412,10 @@ impl Dashboard {
                     keyboard.focus(w);
                     cx.observe(&model, |_: &mut Inspector, _, cx| cx.notify())
                         .detach();
-                    cx.on_release(|this: &mut Inspector, cx| {
+                    cx.on_release(move |this: &mut Inspector, cx| {
                         let page = this.page;
                         let _ = this.model.update(cx, |m, cx| {
-                            if m.inspector_page == page {
+                            if m.inspector_page == page && m.inspector_generation == generation {
                                 m.panel = "";
                                 m.inspector_page = "";
                                 m.matrix = None;
@@ -437,7 +433,7 @@ impl Dashboard {
             }) {
                 model.update(cx, |m, cx| {
                     m.panel = "";
-                    m.message = err.to_string();
+                    crate::failure::report(None, &err.to_string());
                     cx.notify();
                 });
             }

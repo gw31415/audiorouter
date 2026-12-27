@@ -19,16 +19,16 @@ fn bound_to(proc: &Value, f: &Value) -> bool {
         .is_some_and(|bindings| bindings.values().any(|id| *id == f["id"]))
 }
 pub(super) fn preset_field(s: &Value, f: &Value) -> bool {
-    if s["override"] == true && list(&s["processors"]).is_empty() {
+    if s["selection"]["manual"] == true {
         return false;
     }
     f["visible"] != false && !list(&s["processors"]).iter().any(|proc| bound_to(proc, f))
 }
 pub(super) fn has_preset_fields(s: &Value) -> bool {
-    if s["override"] == true && list(&s["processors"]).is_empty() {
-        return false;
-    }
-    list(&s["form"]).iter().any(|f| preset_field(s, f))
+    preset_fields(s).next().is_some()
+}
+pub(super) fn preset_fields(s: &Value) -> impl Iterator<Item = &Value> {
+    list(&s["form"]).iter().filter(move |f| preset_field(s, f))
 }
 impl Dashboard {
     pub(super) fn compact_bar(&mut self, s: &Value, cx: &Context<Self>) -> Div {
@@ -114,25 +114,6 @@ impl Dashboard {
             body = body.child(self.btn("‹  接続", PANEL, ActionSpec::Panel("selected"), cx));
         }
         match self.panel {
-            "processor" => {
-                #[cfg(target_os = "macos")]
-                {
-                    if self.edit.is_none() {
-                        body = body.child(
-                            row().justify_center().child(
-                                div()
-                                    .max_w(px(328.))
-                                    .w_full()
-                                    .child(self.host.element(270.)),
-                            ),
-                        );
-                    }
-                }
-                #[cfg(not(target_os = "macos"))]
-                {
-                    body = body.child(label("Koe の操作画面は macOS で利用できます。"));
-                }
-            }
             "device" => body = body.child(self.device_details(cx)),
             "selected" | "channels" => {
                 let fallback = if self.panel == "channels" {
@@ -145,11 +126,9 @@ impl Dashboard {
             }
             "new" => body = body.child(self.channel_editor(cx)),
             "preset" => {
-                let mut group = "";
-                for f in list(&s["form"]).iter().filter(|f| preset_field(s, f)) {
-                    let next = strval(&f["group"]);
-                    if group != next {
-                        group = next;
+                for f in preset_fields(s) {
+                    let group = strval(&f["group"]);
+                    if !group.is_empty() {
                         body = body.child(label(group.to_owned()));
                     }
                     body = body.child(self.field(f, cx));
@@ -182,25 +161,19 @@ impl Dashboard {
         } else if more {
             for (title, page) in [
                 ("デバイスを追加…", "virtuals"),
+                ("デバイスを管理…", "devices"),
                 ("設定…", "settings"),
                 ("診断とログ…", "bottom"),
             ] {
+                if page == "settings" {
+                    body = body.child(div().h_px().bg(rgb(LINE)));
+                }
                 body = body.child(
                     self.btn(title, PANEL, ActionSpec::Panel(page), cx)
                         .text_size(px(14.))
                         .py_2(),
                 );
             }
-            body = body.child(div().h_px().bg(rgb(LINE))).child(
-                self.btn(
-                    "設定を再読み込み…",
-                    PANEL,
-                    call("config.reload", json!({})),
-                    cx,
-                )
-                .text_size(px(14.))
-                .py_2(),
-            );
         } else {
             if self.popup != "pick" {
                 body = body.child(row().child(self.btn(
@@ -242,16 +215,41 @@ mod tests {
     use super::*;
 
     #[::core::prelude::v1::test]
-    fn processor_controls_are_excluded_from_router_forms() {
+    fn adjustments_show_only_public_non_processor_fields() {
         let mut s = json!({"form":[{"id":"pitch"},{"id":"level","visible":false}],"processors":[{"bindings":{"pitch":"pitch"}}]});
         assert!(!has_preset_fields(&s));
         assert!(bound_to(&s["processors"][0], &s["form"][0]));
         s["form"][1]["visible"] = json!(true);
         assert!(has_preset_fields(&s));
-        assert!(!preset_field(&s, &s["form"][0]));
+        assert_eq!(preset_fields(&s).collect::<Vec<_>>(), vec![&s["form"][1]]);
         s["processors"] = json!([]);
         s["override"] = json!(true);
+        assert!(has_preset_fields(&s));
+        s["selection"] = json!({"manual":true});
         assert!(!has_preset_fields(&s));
+    }
+
+    #[::core::prelude::v1::test]
+    fn public_fields_preserve_access_controls() {
+        for kind in [
+            "boolean",
+            "integer",
+            "number",
+            "string",
+            "device",
+            "enum",
+            "multiselect",
+            "matrix",
+        ] {
+            let mut field = json!({"id":"gain","label":"ゲイン","type":kind,"options":["a"]});
+            assert_eq!(Dashboard::project_field(&field)["editable"], true);
+            for (key, value) in [("enabled", false), ("locked", true)] {
+                field[key] = json!(value);
+                assert_eq!(Dashboard::project_field(&field)["editable"], false);
+                field.as_object_mut().unwrap().remove(key);
+            }
+        }
+        assert!(channels::Matrix::new(&json!({"type":"matrix","value":[[1,2]]})).is_some());
     }
 
     #[::core::prelude::v1::test]

@@ -1,11 +1,12 @@
 mod app_capture;
-mod app_tap;
 mod audio;
+mod audio_node;
 mod cli;
 mod daemon;
 mod dashboard;
 #[cfg(target_os = "macos")]
 mod direct_monitor;
+mod distribution;
 #[cfg(target_os = "macos")]
 mod headphones;
 #[cfg(target_os = "macos")]
@@ -13,7 +14,6 @@ mod inline_loader;
 mod log_buffer;
 mod meter;
 mod mixer;
-mod preset_virtuals;
 mod provider;
 mod service;
 #[cfg(target_os = "macos")]
@@ -34,10 +34,7 @@ fn main() -> std::process::ExitCode {
         .init();
     let args: Vec<_> = std::env::args().skip(1).collect();
     if args == ["daemon"] {
-        #[cfg(target_os = "macos")]
-        let result = status_item::serve();
-        #[cfg(not(target_os = "macos"))]
-        let result = daemon::serve();
+        let result = daemon::start();
         return match result {
             Ok(()) => std::process::ExitCode::SUCCESS,
             Err(e) => {
@@ -88,7 +85,7 @@ fn main() -> std::process::ExitCode {
             "invalid_request" => 2,
             "unavailable" => 3,
             "conflict" | "stale_form" | "resync_required" => 4,
-            "permission_denied" | "approval_required" => 5,
+            "permission_denied" => 5,
             "unsupported" => 6,
             "timeout" => 7,
             _ => 8,

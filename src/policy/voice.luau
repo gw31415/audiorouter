@@ -10,6 +10,7 @@ end
 local function selectable(d)
     local uid = d.uid or d.id:gsub("^coreaudio:", "")
     return uid ~= "Koe_UID" and not uid:match("^dev%.amas%.audiorouter%.")
+        and not uid:match("^dev%.amas%.appcapture%.")
 end
 
 local function source(d)
@@ -84,16 +85,17 @@ return {
     build = function(ctx, p)
         local g = ctx:graph({ sample_rate = 48000, buffer = "auto" })
         local mic = physical(ctx, p.input_device)
-        if not mic or not source(mic) then
-            g:inactive("send","input_missing")
-            return g
-        end
+        -- Menu ownership follows the selected preset even without live I/O.
         local output, reason = monitor(ctx, p)
         local fx = g:processor("voice_fx", {
             device = "Koe", uid = "Koe_UID",
             monitor = output and "auto" or "off",
             params = { pitch = g:bind("pitch"), formant = g:bind("formant") },
         })
+        if not mic or not source(mic) then
+            g:inactive("send","input_missing")
+            return g
+        end
         g:route("send", ctx:input("headset_mic", p.input_device), fx.playback, {
             channels = {{1, 1}}, gain_db = g:bind("send_db"), mute = g:bind("send_mute"),
         })

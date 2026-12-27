@@ -13,7 +13,6 @@ pub(crate) struct Edit {
     pub rev: Value,
     owner: AnyWindowHandle,
     form: Option<AnyWindowHandle>,
-    error: String,
     confirming: bool,
     watch: Option<Subscription>,
 }
@@ -37,7 +36,6 @@ impl Edit {
             preview: None,
             matrix: None,
             form: None,
-            error: String::new(),
             confirming: false,
             watch: None,
         }
@@ -47,18 +45,33 @@ impl Edit {
         let name = match e.op.as_str() {
             "selection.auto" => "手動配線や未適用の変更を破棄して自動選択に戻しますか？".into(),
             "plan.apply" => "変更を適用しますか？".into(),
-            "policy.grant" => {
-                format!("この接続を許可しますか？   {}", strval(&e.args["display"]))
+            "local.role" => "役割を追加".into(),
+            "role.bind" => format!(
+                "「{}」を「{}」に割り当てますか？\n現在の送出先や自動選択が変わる場合があります。",
+                strval(&e.args["id"]),
+                strval(&e.args["display"])
+            ),
+            "role.unbind" => format!(
+                "「{}」の上書きを解除して{}に戻しますか？\n現在の送出先や自動選択が変わる場合があります。",
+                strval(&e.args["id"]),
+                strval(&e.args["display"])
+            ),
+            "virtual.rate" => format!(
+                "すべての仮想ミックスを {} Hz に変更しますか？音声が一時的に途切れる場合があります。",
+                e.args["sample_rate"]
+            ),
+            "virtual.publish" => {
+                "確認した virtual.toml の変更をすべてのプリセットに反映しますか？".into()
             }
-            "virtual.create" => "仮想デバイスを作成".into(),
-            "virtual.update" => "仮想デバイスを編集".into(),
-            "virtual.remove" => virtuals::summary(e),
+            "virtual.create" => "デバイスを追加".into(),
+
             "scene.save" if e.args["overwrite"] == true => format!(
                 "プリセット「{}」を現在の設定で上書きしますか？",
                 strval(&e.args["id"])
             ),
             "scene.save" => "プリセットを保存".to_owned(),
             "live.reset" => "一時的な変更を取り消しますか？".to_owned(),
+            "engine.set" if e.key == "set.sample_rate" => "サンプルレートを変更".into(),
             "engine.set" if e.key == "set.buffer_size" => "バッファサイズを変更".into(),
             "route.set" if e.key == "set.gain_db" => "接続のゲインを変更".into(),
             "engine.set" => {
@@ -75,7 +88,7 @@ impl Edit {
             }
             "view.reset" => "カスタム画面定義を削除して標準画面に切り替えますか？".to_owned(),
             "mic.unmute" => "ミュートを解除しますか？".to_owned(),
-            "panic.clear" => "緊急停止を解除して許可済みの接続を復帰しますか？".to_owned(),
+            "panic.clear" => "緊急停止を解除して接続を復帰しますか？".to_owned(),
             "route.draft_add" => "接続する機器とチャンネルを確認してください".to_string(),
             "graph.apply" => "静的配線として適用する内容を確認してください".to_string(),
             "param.set" => {
@@ -100,14 +113,16 @@ impl Edit {
             _ => format!("{}    {}", e.op, e.key),
         };
         let (verb, color) = match e.op.as_str() {
+            "local.role" => ("機器を選ぶ", ACTIVE),
+            "role.unbind" => ("上書きを解除", ACTIVE),
+            "role.bind" => ("割り当てる", ACTIVE),
             "virtual.create" => ("作成", ACTIVE),
-            "virtual.remove" | "scene.delete" | "preset.delete" | "route.remove" => ("削除", RED),
-            "virtual.update" | "scene.rename" | "preset.create" => ("保存", ACTIVE),
+            "scene.delete" | "preset.delete" | "route.remove" => ("削除", RED),
+            "scene.rename" | "preset.create" => ("保存", ACTIVE),
             "scene.save" if e.args["overwrite"] == true => ("上書き保存", ACTIVE),
             "scene.save" => ("保存", ACTIVE),
             "preset.duplicate" | "scene.duplicate" => ("複製", ACTIVE),
             "selection.auto" => ("自動選択に戻す", ACTIVE),
-            "policy.grant" => ("許可", ACTIVE),
             "panic.clear" | "mic.unmute" => ("解除", ACTIVE),
             _ => ("適用", ACTIVE),
         };
@@ -138,7 +153,6 @@ impl Dashboard {
         let key = e.key.clone();
         let input = e.input.clone();
         let virtual_args = (key == "virtual.name").then(|| e.args.clone());
-        let error = e.error.clone();
         let saved_serial = std::mem::take(&mut self.serial);
         let mut edit = col().gap_3().p_4().w_full().bg(rgb(PANEL));
         if let Some(matrix) = e.matrix.clone() {
@@ -147,13 +161,16 @@ impl Dashboard {
                 .child(self.parameter_grid(&matrix, cx));
         } else if !key.is_empty() {
             let mut field = col().gap_1();
-            if key == "virtual.name" {
+            if key == "role.key" {
+                field = field.child(label("役割名"));
+            } else if key == "virtual.name" {
                 field = field.child(label("表示名"));
             } else if matches!(key.as_str(), "id" | "name") {
                 field = field.child(label("プリセット名"));
             }
             if key.starts_with("set.") {
                 let field_name = match (e.op.as_str(), key.as_str()) {
+                    ("engine.set", "set.sample_rate") => "サンプルレート（Hz）".into(),
                     ("engine.set", "set.buffer_size") => "バッファサイズ（フレーム）".into(),
                     ("route.set", "set.gain_db") => "ゲイン（dB）".into(),
                     _ => {
@@ -196,10 +213,7 @@ impl Dashboard {
             );
         }
         if let Some(args) = virtual_args {
-            edit = edit.child(self.virtual_options(&args, cx));
-        }
-        if !error.is_empty() {
-            edit = edit.child(label(error).text_color(rgb(0xff9eab)));
+            edit = edit.child(self.virtual_creation_controls(&args, cx));
         }
         let actions = row()
             .justify_end()
@@ -311,17 +325,7 @@ impl Dashboard {
     }
     pub(super) fn show_dialog(&mut self, mut edit: Edit, cx: &mut Context<Self>) {
         self.cancel_drag();
-        if let Some(active) = self.edit.as_mut() {
-            if edit.op == "virtual.remove"
-                && active.op == "virtual.update"
-                && active.form == Some(edit.owner)
-                && !active.confirming
-            {
-                active.confirming = true;
-                let token = active.input.entity_id();
-                let (name, verb, _) = edit.labels();
-                self.ask_native(token, edit.owner, (name, verb), None, true, cx);
-            }
+        if self.edit.is_some() {
             return;
         }
         if let Some(id) = edit.key.strip_prefix("matrix.") {
@@ -330,12 +334,17 @@ impl Dashboard {
                 .find(|f| f["id"] == id)
                 .and_then(view::channels::Matrix::new)
             else {
-                self.message = "チャンネル設定を編集できません。".into();
+                crate::failure::report(None, "チャンネル設定を編集できません。");
                 return;
             };
             edit.matrix = Some(Rc::new(matrix));
         }
-        self.message.clear();
+        if edit.op == "engine.set"
+            && self.data()["runtime"]["state"] == "running"
+            && self.data()["paused"] != true
+        {
+            edit.preview = Some("変更すると音が一時的に途切れる場合があります。".into());
+        }
         let owner = edit.owner;
         let token = edit.input.entity_id();
         let (name, verb, _) = edit.labels();
@@ -358,7 +367,7 @@ impl Dashboard {
             edit.confirming = true;
             let detail = edit.preview.clone();
             self.edit = Some(edit);
-            self.ask_native(token, owner, (name, verb), detail, false, cx);
+            self.ask_native(token, owner, (name, verb), detail, cx);
             return;
         }
         #[cfg(target_os = "macos")]
@@ -369,8 +378,7 @@ impl Dashboard {
         }
         let height = match edit.op.as_str() {
             _ if edit.matrix.is_some() => 473.,
-            "virtual.update" => 305.,
-            "virtual.create" => 260.,
+            "virtual.create" => 375.,
             _ if edit.args["numeric"].is_object() => 234.,
             _ => 207.,
         };
@@ -425,7 +433,7 @@ impl Dashboard {
             if let Err(error) = result {
                 let _ = dashboard.update(cx, |ui, cx| {
                     ui.dismiss_dialog(cx);
-                    ui.message = format!("編集画面を開けませんでした。{error}");
+                    crate::failure::report(None, &format!("編集画面を開けませんでした。{error}"));
                 });
             }
         });
@@ -437,7 +445,6 @@ impl Dashboard {
         owner: AnyWindowHandle,
         (name, verb): (String, &'static str),
         detail: Option<String>,
-        remove: bool,
         cx: &mut Context<Self>,
     ) {
         let dashboard = cx.weak_entity();
@@ -468,20 +475,11 @@ impl Dashboard {
                     let Some(e) = ui.edit.as_mut().filter(|e| e.input.entity_id() == token) else {
                         return;
                     };
-                    if !yes && remove {
-                        e.confirming = false;
-                        return;
-                    }
                     let ready =
                         yes && cx.windows().contains(&owner) && cx.windows().contains(&e.owner);
                     let mut args = e.args.clone();
-                    let op = if remove {
-                        args = json!({"id":args["id"]});
-                        "virtual.remove".into()
-                    } else {
-                        e.op.clone()
-                    };
-                    if matches!(op.as_str(), "policy.grant" | "route.remove") {
+                    let op = e.op.clone();
+                    if matches!(op.as_str(), "route.remove" | "role.bind" | "role.unbind") {
                         args.as_object_mut().unwrap().remove("display");
                     }
                     let rev = e.rev.clone();
@@ -498,11 +496,9 @@ impl Dashboard {
         if let Some(e) = &mut self.edit
             && let Some(matrix) = &mut e.matrix
         {
-            e.error = Rc::make_mut(matrix)
-                .change(change)
-                .err()
-                .unwrap_or_default()
-                .to_owned();
+            if let Err(error) = Rc::make_mut(matrix).change(change) {
+                failure::report(Some(w), error);
+            }
             w.refresh();
         }
     }
@@ -513,7 +509,7 @@ impl Dashboard {
                 || self.snapshot()["selection_generation"] != e.args["selection_generation"])
         {
             self.dismiss_dialog(cx);
-            self.message = "設定が変更されたため、チャンネル編集を閉じました。".into();
+            crate::failure::report(None, "設定が変更されたため、チャンネル編集を閉じました。");
         }
     }
     #[cfg(target_os = "macos")]
@@ -537,7 +533,9 @@ impl Dashboard {
         let field_name = field.map(Dashboard::field_title);
         let label = match e.key.as_str() {
             _ if e.op == "param.set" => field_name.as_deref().unwrap_or("パラメータ"),
+            "role.key" => "役割名",
             "virtual.name" => "表示名",
+            "set.sample_rate" => "サンプルレート（Hz）",
             "set.buffer_size" => "バッファサイズ（フレーム）",
             "set.gain_db" => "ゲイン（dB）",
             key if key.starts_with("set.") => {
@@ -592,18 +590,20 @@ impl Dashboard {
                 (short, format!("単位：{unit}　{hint}"))
             }
         };
+        if e.op == "engine.set" && e.preview.is_some() {
+            title.push_str("（音が一時的に途切れる場合があります）");
+        }
         if e.op == "param.set" {
             title = format!("{label} の値を入力");
         }
         json!({"token":e.input.entity_id().to_string(),"title":title,"verb":verb,"label":label,"hint":hint,
-            "value":e.input.read(cx).content.to_string(),"error":e.error,"virtual":e.key=="virtual.name",
-            "channels":e.args["channels"].as_u64().unwrap_or(2),
-            "remove":if e.op=="virtual.update"{virtuals::summary(e)}else{String::new()}})
+            "value":e.input.read(cx).content.to_string()})
     }
     #[cfg(target_os = "macos")]
     pub(crate) fn sheet_event(&mut self, event: &Value, w: &mut Window, cx: &mut Context<Self>) {
-        let Some(e) = self.edit.as_mut().filter(|e| {
-            event["token"] == e.input.entity_id().to_string()
+        let Some(_) = self.edit.as_ref().filter(|e| {
+            !e.confirming
+                && event["token"] == e.input.entity_id().to_string()
                 && !e.key.is_empty()
                 && e.matrix.is_none()
         }) else {
@@ -611,16 +611,7 @@ impl Dashboard {
         };
         match strval(&event["op"]) {
             "cancel" => self.dismiss_dialog(cx),
-            "delete" if e.op == "virtual.update" => {
-                let args = json!({"id":e.args["id"]});
-                let rev = e.rev.clone();
-                self.dismiss_dialog(cx);
-                self.send("virtual.remove".into(), args, rev);
-            }
             "save" => {
-                if e.key == "virtual.name" {
-                    e.args["channels"] = event["channels"].clone();
-                }
                 self.submit_text(strval(&event["text"]).to_owned(), w, cx);
             }
             _ => (),
@@ -637,7 +628,7 @@ impl Dashboard {
         };
         self.submit_text(e.input.read(cx).content.to_string(), w, cx);
     }
-    fn parameter_text(f: &Value, input: &str) -> Result<Value, &'static str> {
+    pub(crate) fn parameter_text(f: &Value, input: &str) -> Result<Value, &'static str> {
         match strval(&f["type"]) {
             "string" => Ok(json!(input)),
             "number" | "integer" => {
@@ -686,13 +677,22 @@ impl Dashboard {
             .and_then(|id| list(&snapshot["form"]).iter().find(|f| f["id"] == id));
         let stale_parameter = e.op == "param.set"
             && (snapshot["selection_generation"] != e.args["selection_generation"]
-                || field.is_none_or(|f| {
-                    f["visible"] == false || f["locked"] == true || f["enabled"] == false
-                }));
+                || field.is_none_or(|f| f["locked"] == true || f["enabled"] == false));
         let validation = if self.state.status["revision"] != e.rev || stale_parameter {
             Err("設定が変更されました。いったん閉じてやり直してください。")
         } else if self.live.busy() {
             Err("音量の変更を反映中です。少し待ってから保存してください。")
+        } else if e.key == "role.key" {
+            let name = s.trim();
+            if !audiorouter::policy::valid_role(name) {
+                Err("有効な役割名を入力してください。")
+            } else if snapshot["roles"].get(name).is_some() {
+                Err("同じ役割があります。一覧から選択してください。")
+            } else {
+                self.tabs.insert("role.key".into(), name.into());
+                self.dismiss_dialog(cx);
+                return;
+            }
         } else if let Some(matrix) = &e.matrix {
             matrix
                 .value()
@@ -735,7 +735,7 @@ impl Dashboard {
             Ok(())
         };
         if let Err(error) = validation {
-            e.error = error.into();
+            failure::report(None, error);
             if e.form.is_some() {
                 e.input.focus_handle(cx).focus(w);
             }
@@ -747,7 +747,7 @@ impl Dashboard {
             .try_send((e.op.clone(), args, e.rev.clone()))
             .is_err()
         {
-            e.error = "操作が混み合っています。もう一度お試しください。".into();
+            failure::report(None, "操作が混み合っています。もう一度お試しください。");
             w.refresh();
             return;
         }

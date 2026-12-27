@@ -41,7 +41,6 @@ def run(directory):
         routes = []
         for name in names[1:count]:
             target = session.devices[name]
-            session.call("policy.grant", **{"from": source, "to": target})
             routes.append({"from": source, "to": target, "from_channels": [1, 2],
                            "to_channels": [1, 2]})
         session.call("graph.apply", graph={"engine": {"sample_rate": 48000,

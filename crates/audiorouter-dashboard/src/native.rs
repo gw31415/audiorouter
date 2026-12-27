@@ -2,15 +2,19 @@ use super::*;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::ffi::{CStr, CString, c_char, c_void};
 unsafe extern "C" {
+    #[cfg(not(test))]
     fn ARPositionResume(view: *mut c_void, x: f32, y: f32);
+    #[cfg(not(test))]
     fn ARActivateResume(focus_only: bool);
     fn ARInstallBackdrop(view: *mut c_void);
     fn AROpeningScreen(rect: *mut f32) -> u32;
     fn ARInspectorOrigin(view: *mut c_void, width: f32, height: f32, origin: *mut f32);
+    fn ARContextMenu(view: *mut c_void, data: *const c_char);
     fn ARNext() -> *mut c_char;
     fn ARSync(view: *mut c_void, data: *const c_char);
     fn free(ptr: *mut c_void);
 }
+#[cfg(not(test))]
 pub(super) fn resume_slot() -> impl IntoElement {
     canvas(
         |_, _, _| (),
@@ -32,6 +36,7 @@ pub(super) fn resume_slot() -> impl IntoElement {
     .flex_none()
 }
 
+#[cfg(not(test))]
 pub(super) fn activate_resume(focus_only: bool) {
     // SAFETY: invoked only from the main window's key handler.
     unsafe { ARActivateResume(focus_only) }
@@ -76,18 +81,18 @@ extern "C" fn ARWake() {
         }
     });
 }
-pub(crate) fn listen(w: &Window, cx: &mut Context<Dashboard>) {
+pub(crate) fn listen(w: &Window, cx: &mut Context<Dashboard>, visible: Arc<AtomicBool>) {
     let Some(window) = w.window_handle().downcast::<Dashboard>() else {
         return;
     };
+    let (tx, rx) = async_channel::bounded(1);
+    SIGNAL.with(|slot| slot.replace(Some(tx)));
     if let Some(RawWindowHandle::AppKit(handle)) =
         HasWindowHandle::window_handle(w).ok().map(|h| h.as_raw())
     {
         // SAFETY: main-thread setup, borrowing the Metal view only for this call.
         unsafe { ARInstallBackdrop(handle.ns_view.as_ptr()) };
     }
-    let (tx, rx) = async_channel::bounded(1);
-    SIGNAL.with(|slot| slot.replace(Some(tx)));
     cx.spawn(async move |weak, cx| {
         while rx.recv().await.is_ok() {
             if weak.upgrade().is_none() {
@@ -105,6 +110,15 @@ pub(crate) fn listen(w: &Window, cx: &mut Context<Dashboard>) {
                     event
                 };
                 if let Ok(event) = event {
+                    if let Some(shown) = event["dashboardVisible"].as_bool() {
+                        if !visible.swap(shown, Ordering::Relaxed) && shown {
+                            // Wake the idle worker even if another window stays key.
+                            let _ = weak.update(cx, |m, _| {
+                                let _ = m.tx.try_send(("refresh".into(), Value::Null, Value::Null));
+                            });
+                        }
+                        continue;
+                    }
                     let _ = window.update(cx, |m, w, cx| m.native_event(&event, w, cx));
                 }
             }
@@ -118,27 +132,37 @@ impl Dashboard {
         if self.edit.is_some() {
             return json!({});
         }
-        let graph = &self.data()["graph"];
         let rev = &self.state.status["revision"];
-        if self.panel == "preset" {
+        if matches!(self.panel, "preset" | "manage-presets") {
             return self.parameter_matrix();
         }
         if self.panel == "device" {
-            let (mut cards, links) = group::cards(
-                list(&graph["routes"]),
-                graph,
-                &self.snapshot()["processors"],
-                &self.state.devices,
-            );
+            let (mut cards, links) = group::displayed_cards(self.data(), &self.state.devices);
             group::include_pins(&mut cards, &self.state.devices, &self.layout.pins);
             let Some(card) = cards.get(&self.item) else {
                 return json!({});
             };
-            let rows:Vec<_>=links.iter().enumerate().filter_map(|(i,[a,b])|{
-                let (arrow,id)=if a==&self.item { (if a==b {"↻"} else {"→"}, b) }else if b==&self.item {("←",a)}else{return None};
-                Some(json!({"id":i,"title":format!("{}  {}　　{}",arrow,self.card_name(id,&cards[id].title),self.route_label(i))}))
-            }).collect();
-            return json!({"target":["device",self.item,rev],"title":self.card_name(&self.item,&card.title),"rows":rows});
+            let target = json!([
+                self.panel,
+                self.item,
+                rev,
+                self.data()["inventory_generation"],
+                self.snapshot()["selection_generation"]
+            ]);
+            let title = self.card_name(&self.item, &card.title);
+            let mut rows = vec![];
+            for (i, [a, b]) in links.iter().enumerate() {
+                let (arrow, id) = if a == &self.item {
+                    (if a == b { "↻" } else { "→" }, b)
+                } else if b == &self.item {
+                    ("←", a)
+                } else {
+                    continue;
+                };
+                let status = self.route_label(i);
+                rows.push(json!({"op":"focus","index":i,"title":format!("{}  {}　　{}    ›",arrow,self.card_name(id,&cards[id].title),status)}));
+            }
+            return json!({"target":target,"title":format!("{title}　接続一覧"),"rows":rows});
         }
         if !matches!(self.panel, "channels" | "new") {
             return json!({});
@@ -167,7 +191,7 @@ impl Dashboard {
             m.apply(&mut spec);
             pairs(&spec).eq(pairs(r))
         });
-        json!({"target":[self.panel,self.focus,r["from"],r["to"],edit.revision],"title":format!("{} → {}",self.device_label(strval(&r["from"])),self.device_label(strval(&r["to"]))),"stale":edit.revision!=*rev,
+        json!({"target":[self.panel,self.focus,r["from"],r["to"],edit.revision,edit.inventory,edit.selection],"title":format!("{} → {}",self.device_label(strval(&r["from"])),self.device_label(strval(&r["to"]))),"stale":self.mapping_stale(&edit),
             "start":edit.start,"sizes":sizes,"page":PAGE,"cells":cells,"maps":maps.iter().map(|m|m.title()).collect::<Vec<_>>(),"current":current.map_or(-1,|n|n as i64),"enabled":pairs(r).next().is_some(),"existing":edit.index.is_some()})
     }
     fn detail_event(&mut self, e: &Value, w: &mut Window, cx: &mut Context<Self>) {
@@ -180,10 +204,16 @@ impl Dashboard {
         let action = match strval(&e["op"]) {
             "close" => ActionSpec::Panel(""),
             "back" => ActionSpec::Panel("selected"),
-            "unpin" if self.panel == "device" && list(&state["rows"]).is_empty() => {
-                ActionSpec::Unpin(self.item.clone())
+            "preset" if list(&state["rows"]).iter().any(|r| r["op"] == "preset") => {
+                ActionSpec::Panel("preset")
             }
-            "focus" => ActionSpec::Focus(index),
+            "focus"
+                if list(&state["rows"])
+                    .iter()
+                    .any(|r| r["op"] == "focus" && r["index"] == e["index"]) =>
+            {
+                ActionSpec::Focus(index)
+            }
             "map" => ActionSpec::Channels(Change::Map(
                 [Mapping::Mono, Mapping::Dual, Mapping::Stereo][index],
             )),
@@ -200,10 +230,15 @@ impl Dashboard {
         self.act(action, w, cx)
     }
     fn native_route(&self) -> Value {
-        let i = self.focus;
+        if self.panel != "selected" || self.edit.is_some() {
+            return json!({});
+        }
+        self.native_route_state(self.focus)
+    }
+    pub(super) fn native_route_state(&self, i: usize) -> Value {
         let graph = &self.data()["graph"];
         let r = &graph["routes"][i];
-        if self.panel != "selected" || self.edit.is_some() || !r.is_object() {
+        if !r.is_object() {
             return json!({});
         }
         let s = self.snapshot();
@@ -214,10 +249,7 @@ impl Dashboard {
                 .iter()
                 .find(|f| f["id"] == route["bindings"][key])
         };
-        let enabled = |key: &str| {
-            !route["bindings"][key].is_string()
-                || bound(key).is_some_and(|f| f["enabled"] != false && f["locked"] != true)
-        };
+        let access = self.route_access(i);
         let f = bound("gain_db").unwrap_or(&Value::Null);
         let value = self
             .gesture
@@ -226,20 +258,40 @@ impl Dashboard {
             .map(|g| &g.last)
             .or_else(|| self.live.value(&live::Control::Route(id.into())))
             .unwrap_or(&r["gain_db"]);
-        let device = list(&graph["devices"])
-            .iter()
-            .find(|d| d["name"] == r["to"]);
+        let (_, links) = group::displayed_cards(self.data(), &self.state.devices);
+        let mut target = json!({});
+        let limiter = links
+            .get(i)
+            .and_then(|link| {
+                let key = &link[1];
+                let action =
+                    group::card_action(self.data(), &self.state.devices, &self.layout.pins, key)?;
+                context_menu::limiter_item(
+                    self.data(),
+                    &self.state.devices,
+                    key,
+                    &links,
+                    &action,
+                    &mut target,
+                )
+            })
+            .unwrap_or_else(|| {
+                json!({"enabled":false,"checked":false,
+            "reason":"この出力では LIM を変更できません。"})
+            });
         let channels = list(&r["from_channels"])
             .iter()
             .zip(list(&r["to_channels"]))
             .map(|(a, b)| format!("{a} → {b}"))
             .collect::<Vec<_>>();
-        let approval_required = self.data()["route_reasons"][i]["code"] == "approval_required";
-        json!({"target":[id,r["from"],r["to"],r["from_channels"],r["to_channels"],s["selection_generation"],self.data()["inventory_generation"]],
+        json!({"target":[id,r["from"],r["to"],r["from_channels"],r["to_channels"],s["selection_generation"],self.data()["inventory_generation"],target,route["bindings"],i],
           "name":format!("{} → {}",self.device_label(strval(&r["from"])),self.device_label(strval(&r["to"]))),
           "status":self.route_label(i),"gain":value,"min":f["min"].as_f64().unwrap_or(-60.),"max":f["max"].as_f64().unwrap_or(20.),"step":f["step"].as_f64().unwrap_or(0.5),
-          "mute":self.live.mutes.value(id).unwrap_or(r["mute"]==true),"gainEnabled":enabled("gain_db"),"muteEnabled":enabled("mute"),
-          "limiter":device.is_some_and(|d|d["limiter"]==true),"limiterEnabled":device.is_some(),"approvalRequired":approval_required,
+          "mute":self.live.mutes.value(id).unwrap_or(r["mute"]==true),"gainEnabled":access.gain.is_none(),"muteEnabled":access.mute.is_none(),
+          "gainReason":access.gain.unwrap_or("この接続のゲイン"),"muteReason":access.mute.unwrap_or("この接続のミュート"),
+          "channelsEnabled":access.channels.is_none(),"channelsReason":access.channels.unwrap_or("この接続のチャンネルを変更"),
+          "removeEnabled":access.remove.is_none(),"removeTitle":access.remove_title,"removeReason":access.remove.unwrap_or("この接続を削除"),
+          "limiter":limiter["checked"],"limiterEnabled":limiter["enabled"],"limiterScope":limiter["reason"],"revision":self.state.status["revision"],
           "channels":format!("チャンネル　{}…",if channels.len()<=3 { channels.join("、") } else { format!("{} 件",channels.len()) })})
     }
     pub(super) fn native_sync(&self, w: &Window, cx: &App) {
@@ -263,7 +315,57 @@ impl Dashboard {
         // SAFETY: AppKit consumes both borrowed pointers synchronously on its main thread.
         unsafe { ARSync(handle.ns_view.as_ptr(), data.as_ptr()) }
     }
+    fn context_available(&self) -> bool {
+        self.state.status["ok"] == true
+            && !self.router_off()
+            && self.edit.is_none()
+            && self.popup.is_empty()
+            && self.gesture.is_none()
+            && !self.layout.busy()
+            && !matches!(self.panel, "channels" | "new")
+    }
+    pub(super) fn open_context_menu(
+        &mut self,
+        target: ActionSpec,
+        show_mute: bool,
+        w: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        if cfg!(test) || self.layout.context_open || !self.context_available() {
+            return;
+        }
+        let menu = self.context_menu(&target, show_mute);
+        if !list(&menu["items"]).is_empty()
+            && let Ok(data) = CString::new(menu.to_string())
+        {
+            // Paint without gain hints before AppKit starts its tracking loop.
+            self.layout.context_open = true;
+            cx.notify();
+            w.on_next_frame(move |w, _| {
+                let view = match HasWindowHandle::window_handle(w).ok().map(|h| h.as_raw()) {
+                    Some(RawWindowHandle::AppKit(handle)) => handle.ns_view.as_ptr(),
+                    _ => std::ptr::null_mut(),
+                };
+                // SAFETY: AppKit consumes these borrowed pointers synchronously.
+                // A missing view reports cancellation through the same queue.
+                unsafe { ARContextMenu(view, data.as_ptr()) };
+            });
+        }
+    }
     fn native_event(&mut self, e: &Value, w: &mut Window, cx: &mut Context<Self>) {
+        if e["context"] == true {
+            self.layout.context_open = false;
+            if e["op"].is_string() && self.context_available() {
+                self.context_event(e, w, cx);
+            }
+            cx.notify();
+            return;
+        }
+        if let Some(token) = e["deviceToken"].as_u64() {
+            self.device_event(token as usize, &e["event"]);
+            cx.notify();
+            return;
+        }
         if e["op"] == "router.resume" {
             if self.router_off()
                 && self.edit.is_none()
@@ -299,22 +401,23 @@ impl Dashboard {
         }
         let id = &state["target"][0];
         let i = self.focus;
-        let mut graph = self.data()["graph"].clone();
-        let r = &graph["routes"][i];
+        if e["op"] != "close" && (!e["revision"].is_u64() || e["revision"] != state["revision"]) {
+            cx.notify();
+            return;
+        }
         let action = match strval(&e["op"]) {
             "close" => ActionSpec::Panel(""),
-            "channels" => ActionSpec::Panel("channels"),
-            "remove" => ask(
-                "route.remove",
-                json!({"id":id,"display":describe_route(&graph,r,&self.state.devices)}),
-                "",
-                "",
-            ),
-            "grant" if state["approvalRequired"] == true => self.grant_action(i, r),
-            "mute" if state["muteEnabled"] == true => call(
-                "route.set",
-                json!({"id":id,"set":{"mute":e["value"].as_f64()==Some(1.)}}),
-            ),
+            "channels" if state["channelsEnabled"] == true => ActionSpec::Panel("channels"),
+            "remove" if state["removeEnabled"] == true => self.remove_action(i),
+            "mute"
+                if state["muteEnabled"] == true
+                    && e["value"].as_f64() == Some(if state["mute"] == true { 0. } else { 1. }) =>
+            {
+                call(
+                    "route.set",
+                    json!({"id":id,"selection_generation":state["target"][5],"set":{"mute":state["mute"]!=true}}),
+                )
+            }
             "gain" if state["gainEnabled"] == true => {
                 let mut gesture = Gesture {
                     origin: point(px(0.), px(0.)),
@@ -331,16 +434,16 @@ impl Dashboard {
                 cx.notify();
                 return;
             }
-            "limiter" => {
-                let output = r["to"].clone();
-                let Some(d) = graph["devices"]
-                    .as_array_mut()
-                    .and_then(|ds| ds.iter_mut().find(|d| d["name"] == output))
+            "limiter"
+                if state["limiterEnabled"] == true
+                    && e["value"].as_f64()
+                        == Some(if state["limiter"] == true { 0. } else { 1. }) =>
+            {
+                let Some(action) = context_menu::limit_action(self.data(), &state["target"][7])
                 else {
                     return;
                 };
-                d["limiter"] = json!(e["value"].as_f64() == Some(1.));
-                call("graph.apply", json!({"graph":graph}))
+                action
             }
             _ => return,
         };

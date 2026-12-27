@@ -31,7 +31,7 @@ This corresponds to changing **入力** and **出力** in the dashboard, then
 choosing **上書き保存…**. The dashboard lists named copies alongside
 their source presets. The CLI calls a named copy a scene. To make a new
 one, use **別名で保存…** or `scene save night`, then select it with
-`scene apply night`. Audio grants are separate from saved settings.
+`scene apply night`. Applying a scene can start audio immediately.
 
 In the supplied presets, `@none` leaves input unassigned. `@auto` follows
 the chosen microphone's verified headphone output or a uniquely paired
@@ -67,7 +67,7 @@ against a simulated inventory. In the repository, the
 includes a duplex fixture. With that project as the configuration root,
 `config test --inventory examples/headset/tests/duplex.json --json` should
 select `quiet` and map channel 1 to channels 1 and 2 at −24 dB.
-No assignment or authorization is needed for a preview.
+The preview does not open audio streams.
 
 The service stores the
 accepted sources and the preceding revision in private state. Unplugging a
@@ -92,7 +92,7 @@ The optional `[overlay]` table contains a generated `base` fingerprint,
 `[[overlay.routes]]` entries. Edit channels or
 unbound levels there, then review `config plan` before `config reload`.
 Bound gain and mute values follow the preset parameters. The scene cannot
-supply its own processor lease, role mapping, or grants. Keep the managed
+supply its own processor lease or role mapping. Keep the managed
 send and use exact `id:` references for additional endpoints. Additional
 physical outputs must be verified headphones.
 
@@ -100,8 +100,35 @@ If the preset topology changes or an added physical output becomes unsafe,
 the scene suspends its routes and retries on inventory changes. Inspect
 `data.snapshot.reason` in `status --json`. For intentional changes to the
 preset topology, reapply the preset, edit its wiring and save the scene
-again. Missing endpoints and unapproved routes still require reconnection
-and explicit grants as usual.
+again. Routes waiting for missing devices can resume on reconnection.
+
+## Assigning device roles
+
+Open 「設定」 → 「機器の役割」. Choose an existing role or enter a new key
+such as `headset_mic`. Choose a device and confirm its ID. The local
+override persists in the service's accepted state across restarts. It
+leaves `devices.toml` unchanged. 「上書きを解除」 restores the file value,
+or leaves the role unset if there is none. Disconnected IDs stay listed.
+A matching display name does not replace a missing ID.
+
+A role affects only presets that reference it. If a preset uses the role
+as a default, a live or saved device selection takes priority. Changing
+a role used directly in routing or automatic selection can immediately
+change the active output. Review the confirmation before applying it.
+
+## Editing additional parameters
+
+「現在のプリセットを調整…」 shows the visible controls declared by the
+preset. It is omitted when there are none. Locked and disabled fields
+remain read-only. Use `audiorouter param list --json` to inspect the
+preset’s parameter IDs, including hidden fields.
+
+Adjust pitch and formant on the Koe node. These changes are temporary.
+「一時的な変更を取り消す…」 discards live parameter changes across the
+preset. To discard only the starter preset’s voice adjustments, run
+`audiorouter processor reset voice_fx`. Use 「別名で保存…」 or
+「上書き保存…」 to save current values, including voice settings,
+along with the applied wiring.
 
 ## A dynamic form with custom field names
 
@@ -162,8 +189,8 @@ audiorouter preset apply listen --set mode=manual --set trim=-20
 ```
 
 The preset starts muted with unassigned endpoints. Choose device option
-IDs with `param set "talkback=$INPUT_ID" "cue=$OUTPUT_ID"`. Check the route
-and grant only the intended pair before unmuting. To select this preset
+IDs with `param set "talkback=$INPUT_ID" "cue=$OUTPUT_ID"`. Check the input and output
+before unmuting. To select this preset
 automatically, a minimal `main.luau` is
 `return {select=function(ctx) return ctx:preset("listen") end}`.
 
@@ -227,38 +254,50 @@ id = "stream"
 name = "Stream"
 channels = 2
 low_latency = true
+limiter = true
 ```
 
-`virtual list` reads the declarations. `virtual publish` sends the current
+The optional `limiter` setting defaults to `false`. Change LIM when creating
+or editing the device. It applies once to the combined output for that UID
+across all presets and scenes. A scene's `overlay.limiters` cannot override
+the shared setting. A system output routed to a virtual device uses its LIM
+setting and resumes its own setting when switched back to physical hardware.
+
+`virtual list` shows the shared published devices. `virtual publish` sends the current
 `virtual.toml` to the driver. The commands `virtual create stream --name
 Stream --channels 2`, `virtual update stream --name Broadcast` and
 `virtual remove stream` update the file as well. Use `driver status` to
-inspect availability. Binding endpoints to roles and approving their audio
-routes are separate steps.
+inspect availability. You can bind published endpoints to roles.
 
-### Preset virtual devices
+### Using a published device in a preset
 
-Inside a Luau preset's `build`, declare endpoints only while needed.
-For example, if your graph `g` already sends a microphone to a connected
-Koe processor `fx`, route its mono output to both channels of a virtual
-input. This leaves the system output unchanged.
+Create the device once with `audiorouter virtual create stream --name Stream
+--channels 2` or publish the file above. All presets and scenes share the
+same devices. With a connected Koe processor `fx`, route its mono output
+to both channels of the published input.
 
 ```lua
-local voice = g:virtual("Voice", 2)
-g:route("voice", fx.capture, voice, {channels = {{1, 1}, {1, 2}}})
+local stream = g:virtual("stream")
+g:route("voice", fx.capture, stream, {channels = {{1, 1}, {1, 2}}})
 ```
 
-`g:virtual(name, channels)` returns the device name for use as a route
-endpoint. Use 1–16 channels and unique names across the preset and
-`virtual.toml`. The combined limit is 32 devices. Preset declarations
-leave the file unchanged. Guard declarations with availability checks
-when the mix requires specific hardware.
+`g:virtual(id)` returns the stable logical ID. For labels use
+`ctx:virtualName(id)`, which returns the published display name or
+`nil` if missing. Renaming a device preserves the ID and wiring. The published
+device determines the actual channel count.
 
-To keep a device available while a microphone is unplugged or no apps
-are selected, declare it before any early returns. Preview
-`preset_virtuals` with `config plan`. Select the published device as an
-input in the receiving app or in System Settings → Sound → Input.
-AudioRouter leaves macOS input and output preferences unchanged.
+Use `ctx.virtualDevices` to enumerate the shared published devices in file
+order. This read-only list contains `id`, `name` and `channels`. For a
+stereo picker, offer IDs with at least two channels. Keep any saved missing
+ID in the form options and mark it unavailable. Changing an active destination can redirect audio immediately.
+
+Inspect `virtual_refs` with `config plan`. A missing ID leaves its routes
+unavailable even if another device has the same display name. Selecting
+a preset, editing parameters, reloading or rolling back a configuration
+never creates or removes a device. Publish pending edits to `virtual.toml`
+explicitly. Select the published device as an input in the receiving app
+or in System Settings → Sound → Input. AudioRouter leaves macOS input and
+output preferences unchanged.
 
 ### Following the system input or output
 
@@ -288,62 +327,40 @@ feeding a virtual mix back into itself. To simulate a switch with
 
 ### Selected application audio
 
-Use `ctx.applications` for the running application list. Each entry
-contains a bundle ID in `id` and a display name in `label`. A
-`multiselect` parameter holds a list of distinct option IDs. Previously
-selected apps stay listed while unavailable and can be deselected.
-New selections must match offered options.
+Create an input in [AppCapture](../guide/installation.md#appcapture-on-macos)
+or the [dashboard](../guide/dashboard.md#app-audio-inputs). Each input has
+two channels at 48 kHz and no output channels. AppCapture keeps the selected
+applications per device. A scene stores wiring and parameter values.
+
+For example, bind the role `music` to the input **アプリ音声** in
+**設定 → 一般 → 機器の役割…**. Publish a stereo mix with ID `stream`
+and display name **AU WET**. Inside a preset's build function, add these
+routes to a graph with an existing Koe processor `fx`.
 
 ```lua
-return {
-    params = function(ctx)
-        return { apps = {
-            type = "multiselect", label = "音声を共有するアプリ",
-            options = ctx.applications, default = {},
-        } }
-    end,
-    build = function(ctx, p)
-        local g = ctx:graph()
-        local mix = g:virtual("Mix", 2)
-        if #p.apps > 0 then
-            local source = g:application(g:bind("apps"))
-            g:route("music", source, mix, {channels = {{1, 1}, {2, 2}}})
-        end
-        return g
-    end,
-}
+local mix = g:virtual("stream")
+g:route("voice", fx.capture, mix, {channels = {{1, 1}, {1, 2}}})
+if ctx.roles.music then
+    g:route("music", ctx:input("music"), mix, {
+        channels = {{1, 1}, {2, 2}}, gain_db = -6, mute = false,
+    })
+end
 ```
 
-This example starts with no apps selected and no capture route. It
-requires macOS 14.2 or later and the AudioRouter virtual device driver.
-Select running apps in the preset or pass their bundle IDs as a JSON
-array. Replace the example ID with an offered ID from `param list`.
+Select **AU WET** in the call app. Keep the music route outside any
+microphone availability check if it should work without a microphone.
+Use ordinary `g:bind` values for adjustable route gain and mute.
+Applying a preset or opening device settings can immediately restore
+selected audio to an enabled route or direct reader. Muting one route leaves direct listeners and
+other routes unaffected.
 
-```sh
-audiorouter param list --json
-audiorouter param set 'apps=["com.example.Player"]'
-audiorouter status --json
-```
+Renaming an input preserves its device ID. A same-name replacement needs
+a new role assignment. AppCapture excludes selected players and helpers
+whose input use would create a feedback loop. For example, a player
+reading **AU WET** cannot join an input routed into that mix. It can
+still join an independent input. Check which devices the player reads. Third-party
+forwarding may escape detection.
 
-Verify the route from `app:selected` to `Mix` before running
-`audiorouter policy grant music` if approval is required. The grant
-covers that selector and destination pair across selection changes.
-Allow macOS audio capture when prompted. Check `app_capture` in
-`status --json` for pending playback or permission errors.
-
-Use a live selection or a saved scene. A nonempty preset default cannot
-authorize capture. Bind one stereo source directly to the selected IDs
-and route it exactly once to a virtual device declared by this preset.
-Select `Mix` in the receiving app. The `app:` prefix is reserved. If an app quits, its bundle
-ID stays selected so capture can resume when it plays again. There is
-no fallback to system audio. Run `audiorouter param set 'apps=[]'` to
-clear the live selection. Update any saved scene separately if it
-should also start empty.
-
-On macOS, AudioRouter guards against sending a call's audio back into
-its own microphone. When an app starts reading the mix, AudioRouter
-hides it from the list and removes it from the live selection. Other
-selected apps continue playing into the mix. Once the app stops reading
-the mix, select it again to resume sharing its audio. This check cannot
-detect a call using another microphone or distinguish individual tabs
-in the same browser.
+Generic `multiselect` fields accept distinct string IDs from their
+options. Saved choices stay visible when temporarily unavailable. They
+do not select applications in AppCapture.

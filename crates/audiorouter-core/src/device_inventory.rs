@@ -14,6 +14,7 @@ pub struct AudioDeviceInfo {
     /// Physical presentation only. Never use as a routing or permission key.
     pub group_id: String,
     pub uid: String,
+    pub physical: bool,
     pub safe_monitor: bool,
     pub monitor_output_id: Option<String>,
     pub monitor_reason: String,
@@ -64,6 +65,15 @@ pub fn list_audio_devices() -> anyhow::Result<DevicesResponse> {
             .as_ref()
             .map(|d| d.name().to_owned())
             .unwrap_or_else(|| id.clone());
+        let physical = description.as_ref().is_some_and(|d| {
+            !matches!(
+                d.interface_type(),
+                cpal::InterfaceType::Unknown
+                    | cpal::InterfaceType::Virtual
+                    | cpal::InterfaceType::Aggregate
+                    | cpal::InterfaceType::Network
+            )
+        });
         let safe_monitor = output.is_some()
             && description.is_some_and(|d| {
                 matches!(
@@ -87,6 +97,7 @@ pub fn list_audio_devices() -> anyhow::Result<DevicesResponse> {
             id: id.clone(),
             group_id: id.clone(),
             uid: endpoint.id().to_string(),
+            physical,
             safe_monitor,
             monitor_output_id: None,
             monitor_reason: if safe_monitor {
@@ -221,6 +232,7 @@ mod tests {
             id: name.to_string(),
             group_id: name.to_string(),
             uid: name.to_string(),
+            physical: true,
             safe_monitor: false,
             monitor_output_id: None,
             monitor_reason: String::new(),

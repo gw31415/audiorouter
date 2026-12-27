@@ -111,7 +111,7 @@ fn inspect(id: u32) -> (bool, &'static str) {
     classify(transport, active, headphones)
 }
 // Only pair two one-way physical engines with a unique reciprocal relationship.
-// Grouping alone cannot grant a route or identify an endpoint as a headphone.
+// Grouping alone cannot identify an endpoint as a headphone.
 struct Engine {
     hal: u32,
     input: bool,
@@ -205,6 +205,31 @@ fn group(d: &mut audiorouter_core::DevicesResponse) {
     }
 }
 pub fn enrich(d: &mut audiorouter_core::DevicesResponse) {
+    // CPAL does not expose transport for every Core Audio endpoint.
+    for dev in &mut d.all {
+        dev.physical = device_id(&dev.uid)
+            .and_then(|id| word(id, address(kAudioDevicePropertyTransportType)))
+            .is_some_and(|kind| {
+                [
+                    kAudioDeviceTransportTypeBuiltIn,
+                    kAudioDeviceTransportTypeUSB,
+                    kAudioDeviceTransportTypeBluetooth,
+                    kAudioDeviceTransportTypeBluetoothLE,
+                    kAudioDeviceTransportTypeThunderbolt,
+                    kAudioDeviceTransportTypeFireWire,
+                    kAudioDeviceTransportTypeHDMI,
+                    kAudioDeviceTransportTypeDisplayPort,
+                    kAudioDeviceTransportTypePCI,
+                ]
+                .contains(&kind)
+            });
+    }
+    for dev in d.inputs.iter_mut().chain(&mut d.outputs) {
+        dev.physical = d
+            .all
+            .iter()
+            .any(|other| other.id == dev.id && other.physical);
+    }
     for dev in &mut d.outputs {
         let (safe, reason) = device_id(&dev.uid)
             .map(inspect)
