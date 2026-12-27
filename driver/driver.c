@@ -23,6 +23,7 @@ enum {
 };
 enum {
     // The existing arv2 records (no flag) get automatic timing.
+    InputOnly = 0x40000000u,
     SyncToTimestamp = 0x80000000u,
     Undecided = UINT32_MAX
 };
@@ -54,7 +55,10 @@ _Static_assert(ATOMIC_LLONG_LOCK_FREE == 2 && ATOMIC_INT_LOCK_FREE == 2, "real-t
 typedef struct {
     ID id;
     Record config;
-    CFStringRef name, uid;
+    // Four IDs per slot: public device, input stream, output stream,
+    // optional hidden writer. Both devices share the same clock and ring.
+    CFStringRef name, uid, writerUID;
+    UInt32 writers;
     UInt32 running;
     bool pending, syncNextStart;
     atomic_uint advance, writeFrames;
@@ -92,12 +96,17 @@ static void notify(UInt32 count) {
 static Device *lookup(ID id) {
     if (id < 2)
         return NULL;
-    Device *d = &devices[((id - 2) / 3) % Slots];
-    return d->id && id - d->id < 3 ? d : NULL;
+    Device *d = &devices[((id - 2) / 4) % Slots];
+    return d->id && id - d->id < (d->writerUID ? 4u : 3u) ? d : NULL;
+}
+static bool deviceID(Device *d, ID id) {
+    return d && (id == d->id || (d->writerUID && id == d->id + 3));
 }
 static void retire(Device *d) {
     CFRelease(d->name);
     CFRelease(d->uid);
+    if (d->writerUID) CFRelease(d->writerUID);
+    d->writerUID = NULL;
     d->id = 0;
 }
 static CFStringRef makeUID(const Record *r) {
@@ -120,7 +129,7 @@ static OSStatus replace(CFDataRef data, const UInt8 *owner) {
     Record records[MaxDevices];
     if (length)
         memcpy(records, CFDataGetBytePtr(data), length);
-    CFStringRef names[MaxDevices] = {0}, uids[MaxDevices] = {0};
+    CFStringRef names[MaxDevices] = {0}, uids[MaxDevices] = {0}, writers[MaxDevices] = {0};
     bool keep[Slots] = {0}, matched[MaxDevices] = {0}, sync[Slots] = {0};
     int needed = count;
     OSStatus result = Invalid;
@@ -143,7 +152,7 @@ static OSStatus replace(CFDataRef data, const UInt8 *owner) {
         Record *r = &records[i];
         // Timing is a per-session preference, not part of the stream format.
         Record format = *r;
-        format.channels &= ~SyncToTimestamp;
+        format.channels &= ~(SyncToTimestamp | InputOnly);
         size_t n = strnlen(r->name, sizeof r->name);
         if (!n || n == 128 || (r->rate != 44100 && r->rate != 48000) ||
             !format.channels || format.channels > Channels)
@@ -161,7 +170,7 @@ static OSStatus replace(CFDataRef data, const UInt8 *owner) {
             Device *d = &devices[j];
             if (!d->id || (memcmp(r->uuid, d->config.uuid, 16) && !CFEqual(d->name, names[i])))
                 continue;
-            if (!memcmp(&format, &d->config, sizeof format)) {
+            if (!!d->writerUID == !!(r->channels & InputOnly) && !memcmp(&format, &d->config, sizeof format)) {
                 sync[j] = (r->channels & SyncToTimestamp) != 0;
                 keep[j] = matched[i] = true;
                 needed--;
@@ -170,6 +179,10 @@ static OSStatus replace(CFDataRef data, const UInt8 *owner) {
         }
         if (!matched[i] && !(uids[i] = makeUID(r)))
             goto done;
+        if (!matched[i] && (r->channels & InputOnly)) {
+            writers[i] = CFStringCreateWithFormat(NULL, NULL, CFSTR("%@.writer"), uids[i]);
+            if (!writers[i]) goto done;
+        }
     }
     for (int j = 0; j < Slots; j++)
         if (!keep[j] && !devices[j].running)
@@ -197,12 +210,14 @@ static OSStatus replace(CFDataRef data, const UInt8 *owner) {
             while (devices[j].id)
                 j++;
             Device *d = &devices[j];
-            generation = (generation + 1) % (UINT32_MAX / (Slots * 3) - 1);
-            d->id = 2 + 3 * (generation * Slots + j);
+            generation = (generation + 1) % (UINT32_MAX / (Slots * 4) - 1);
+            d->id = 2 + 4 * (generation * Slots + j);
             d->pending = false;
             d->config = records[i];
             d->syncNextStart = (d->config.channels & SyncToTimestamp) != 0;
-            d->config.channels &= ~SyncToTimestamp;
+            d->config.channels &= ~(SyncToTimestamp | InputOnly);
+            d->writerUID = writers[i];
+            writers[i] = NULL;
             d->name = names[i];
             names[i] = NULL;
             d->uid = uids[i];
@@ -226,6 +241,7 @@ done:
     for (int i = 0; i < count; i++) {
         if (names[i])
             CFRelease(names[i]);
+        if (writers[i]) CFRelease(writers[i]);
         if (uids[i])
             CFRelease(uids[i]);
     }
@@ -255,7 +271,8 @@ static OSStatus property(ID id, const Address *a, UInt32 qs, const void *q, UInt
         return BadID;
     if (!a || !size)
         return Invalid;
-    bool stream = d && d->id != id;
+    bool writer = d && id == d->id + 3;
+    bool stream = d && !deviceID(d, id);
     bool input = stream && id == d->id + 1;
     UInt32 ch = d ? d->config.channels : 0;
     AudioObjectPropertySelector s = a->mSelector;
@@ -283,7 +300,7 @@ static OSStatus property(ID id, const Address *a, UInt32 qs, const void *q, UInt
             CFRetain(x);                                                                           \
         VALUE(CFTypeRef, x);                                                                       \
     } while (0)
-    ID list[Slots];
+    ID list[Slots * 2];
     UInt32 n = 0;
     switch (s) {
     case kAudioObjectPropertyBaseClass:
@@ -291,7 +308,7 @@ static OSStatus property(ID id, const Address *a, UInt32 qs, const void *q, UInt
     case kAudioObjectPropertyClass:
         U(!d ? kAudioPlugInClassID : stream ? kAudioStreamClassID : kAudioDeviceClassID);
     case kAudioObjectPropertyOwner:
-        U(!d ? 0 : stream ? d->id : Plugin);
+        U(!d ? 0 : stream ? d->id + (d->writerUID && !input ? 3 : 0) : Plugin);
     case kAudioObjectPropertyManufacturer:
         REF(CFSTR("AudioRouter"));
     case kAudioObjectPropertyName:
@@ -324,17 +341,22 @@ static OSStatus property(ID id, const Address *a, UInt32 qs, const void *q, UInt
                     return BadSize;
                 memcpy(&uid, q, sizeof uid);
                 if (uid)
-                    for (int j = 0; j < Slots; j++)
-                        if (devices[j].id && CFEqual(uid, devices[j].uid))
-                            U(devices[j].id);
+                    for (int j = 0; j < Slots; j++) {
+                        Device *entry = &devices[j];
+                        if (!entry->id) continue;
+                        if (CFEqual(uid, entry->uid)) U(entry->id);
+                        if (entry->writerUID && CFEqual(uid, entry->writerUID)) U(entry->id + 3);
+                    }
             }
             U(0);
         }
         case kAudioObjectPropertyOwnedObjects:
         case kAudioPlugInPropertyDeviceList:
             for (int j = 0; j < Slots; j++)
-                if (devices[j].id)
+                if (devices[j].id) {
                     list[n++] = devices[j].id;
+                    if (devices[j].writerUID) list[n++] = devices[j].id + 3;
+                }
             goto ids;
         default:
             return Unknown;
@@ -374,7 +396,7 @@ static OSStatus property(ID id, const Address *a, UInt32 qs, const void *q, UInt
     }
     switch (s) {
     case kAudioDevicePropertyDeviceUID:
-        REF(d->uid);
+        REF(writer ? d->writerUID : d->uid);
     case kAudioDevicePropertyModelUID:
         REF(CFSTR("dev.amas.audiorouter.virtual"));
     case kAudioDevicePropertyTransportType:
@@ -384,23 +406,25 @@ static OSStatus property(ID id, const Address *a, UInt32 qs, const void *q, UInt
         goto ids;
     case kAudioObjectPropertyOwnedObjects:
     case kAudioDevicePropertyStreams:
-        if (a->mScope != kAudioObjectPropertyScopeOutput)
-            list[n++] = id + 1;
-        if (a->mScope != kAudioObjectPropertyScopeInput)
-            list[n++] = id + 2;
+        if (!writer && a->mScope != kAudioObjectPropertyScopeOutput)
+            list[n++] = d->id + 1;
+        if ((!d->writerUID || writer) && a->mScope != kAudioObjectPropertyScopeInput)
+            list[n++] = d->id + 2;
         goto ids;
     case kAudioDevicePropertyDeviceIsRunning:
-        U(d->running != 0);
+        U(writer ? d->writers != 0 : d->running != d->writers);
     case kAudioDevicePropertyDeviceIsAlive:
     case kAudioDevicePropertyClockIsStable:
+        U(1);
     case kAudioDevicePropertyDeviceCanBeDefaultDevice:
     case kAudioDevicePropertyDeviceCanBeDefaultSystemDevice:
-        U(1);
+        U(!writer && (!d->writerUID || a->mScope != kAudioObjectPropertyScopeOutput));
     case kAudioDevicePropertyClockDomain:
     case kAudioDevicePropertyLatency:
     case kAudioDevicePropertySafetyOffset:
-    case kAudioDevicePropertyIsHidden:
         U(0);
+    case kAudioDevicePropertyIsHidden:
+        U(writer);
     case kAudioObjectPropertyControlList:
         goto ids;
     case kAudioDevicePropertyNominalSampleRate:
@@ -529,7 +553,8 @@ static OSStatus start(Driver driver, ID id, UInt32 client) {
     pthread_mutex_lock(&lock);
     Device *d = lookup(id);
     OSStatus err = BadID;
-    if (d && d->id == id) {
+    if (deviceID(d, id)) {
+        if (id != d->id) d->writers++;
         if (!d->running++) {
             d->first = d->end = 0;
             d->advance = d->syncNextStart ? 0 : Undecided;
@@ -548,7 +573,8 @@ static OSStatus stop(Driver driver, ID id, UInt32 client) {
     Device *d = lookup(id);
     OSStatus err = BadID;
     bool removed = false;
-    if (d && d->id == id && d->running) {
+    if (deviceID(d, id) && (id == d->id ? d->running > d->writers : d->writers > 0)) {
+        if (id != d->id) d->writers--;
         if (!--d->running && d->pending) {
             retire(d);
             removed = true;
@@ -566,7 +592,7 @@ static OSStatus stop(Driver driver, ID id, UInt32 client) {
 static OSStatus stamp(Driver driver, ID id, UInt32 client, Float64 *sample, UInt64 *time,
                       UInt64 *seed) {
     Device *d = lookup(id);
-    if (!d || d->id != id)
+    if (!deviceID(d, id))
         return BadID;
     *sample = floor((mach_absolute_time() - d->anchor) / (Period * d->ticks)) * Period;
     *time = d->anchor + (UInt64)(*sample * d->ticks);
@@ -575,8 +601,10 @@ static OSStatus stamp(Driver driver, ID id, UInt32 client, Float64 *sample, UInt
 }
 static OSStatus will(Driver driver, ID id, UInt32 client, UInt32 op, Boolean *yes,
                      Boolean *inPlace) {
-    *yes =
-        op == kAudioServerPlugInIOOperationReadInput || op == kAudioServerPlugInIOOperationWriteMix;
+    Device *d = lookup(id);
+    if (!deviceID(d, id)) return BadID;
+    *yes = (op == kAudioServerPlugInIOOperationReadInput && id == d->id) ||
+           (op == kAudioServerPlugInIOOperationWriteMix && (!d->writerUID || id != d->id));
     *inPlace = true;
     return 0;
 }
@@ -692,12 +720,13 @@ static unsigned mixedAdvance(unsigned writer, unsigned reader, int64_t available
 static OSStatus process(Driver driver, ID id, ID stream, UInt32 client, UInt32 op, UInt32 frames,
                         const AudioServerPlugInIOCycleInfo *cycle, void *main, void *secondary) {
     Device *d = lookup(id);
-    if (!d || d->id != id)
+    if (!deviceID(d, id))
         return BadID;
     bool read = op == kAudioServerPlugInIOOperationReadInput;
     if (!read && op != kAudioServerPlugInIOOperationWriteMix)
         return kAudioHardwareUnsupportedOperationError;
-    if (!cycle || !main || stream != id + (read ? 1 : 2) || frames > Frames)
+    if (!cycle || !main || (d->writerUID && read != (id == d->id)) ||
+        stream != d->id + (read ? 1 : 2) || frames > Frames)
         return Invalid;
     UInt32 stride = d->config.channels * 4;
     double t = read ? cycle->mInputTime.mSampleTime : cycle->mOutputTime.mSampleTime;

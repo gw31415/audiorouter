@@ -30,7 +30,7 @@ int main(int argc, char **argv) {
         [NSApp setActivationPolicy:NSApplicationActivationPolicyProhibited];
         NSString *dir = argc > 1 ? [NSString stringWithUTF8String:argv[1]] : nil;
         for (int dark = 0; dark < 2; dark++) {
-            CGFloat height = 160;
+            CGFloat height = 202;
             CGFloat width = dark ? 320 : 649;
             NSWindow *window = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, width, height)
                 styleMask:NSWindowStyleMaskBorderless backing:NSBackingStoreBuffered defer:NO];
@@ -40,7 +40,7 @@ int main(int argc, char **argv) {
             [window.appearance performAsCurrentDrawingAppearance:^{
                 parent.layer.backgroundColor = NSColor.windowBackgroundColor.CGColor;
             }];
-            NSDictionary *changes = @{@"limiter":@YES, @"channels":@4, @"low_latency":@NO};
+            NSDictionary *changes = @{@"input_only":@YES, @"limiter":@YES, @"channels":@4, @"low_latency":@NO};
             for (NSString *key in changes) {
                 BOOL limiterOnly = [key isEqual:@"limiter"];
                 sent = nil;
@@ -59,24 +59,25 @@ int main(int argc, char **argv) {
                 if (limiterOnly)
                     snapshot(parent, dir, dark ? @"virtual-mix-manager-dark.png" : @"virtual-mix-manager-light.png");
                 NSButton *save = nil;
-                NSSwitch *lim = nil, *latency = nil;
+                NSSwitch *lim = nil, *latency = nil, *inputOnly = nil;
                 NSPopUpButton *channels = nil;
                 for (NSControl *item in view.subviews) {
                     assert(![item.accessibilityLabel isEqual:@"名前"]);
                     if ([item.accessibilityLabel isEqual:@"チャンネル数"]) channels = (NSPopUpButton *)item;
+                    if ([item.accessibilityLabel isEqual:@"入力専用（マイク）"]) inputOnly = (NSSwitch *)item;
                     if ([item.accessibilityLabel isEqual:@"低遅延モード"]) latency = (NSSwitch *)item;
                     if (item.action == NSSelectorFromString(@"save:")) save = (NSButton *)item;
                     if ([item.accessibilityLabel isEqual:@"出力リミッター（LIM）"]) lim = (NSSwitch *)item;
                 }
                 assert(lim && latency && channels && save && !save.enabled);
                 NSMutableDictionary *values = [@{@"channels":@2,
-                    @"low_latency":@YES, @"limiter":@NO} mutableCopy];
+                    @"input_only":@NO, @"low_latency":@YES, @"limiter":@NO} mutableCopy];
                 values[key] = changes[key];
                 if ([key isEqual:@"channels"]) {
                     [channels selectItemAtIndex:[values[key] integerValue] - 1];
                     [channels sendAction:channels.action to:channels.target];
                 } else {
-                    NSSwitch *toggle = limiterOnly ? lim : latency;
+                    NSSwitch *toggle = limiterOnly ? lim : [key isEqual:@"input_only"] ? inputOnly : latency;
                     toggle.state = [values[key] boolValue] ? NSControlStateValueOn : NSControlStateValueOff;
                     [toggle sendAction:toggle.action to:toggle.target];
                 }

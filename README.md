@@ -57,7 +57,10 @@ With the [matching signed apps and drivers](docs/src/guide/installation.md#appca
 choose **デバイスを追加…** and create an **アプリ音声入力** named **アプリ音声**.
 Open its settings and check the source apps. Create or reuse a stereo
 **仮想ミックス** named **AU WET**. Wire both paths and choose **AU WET** as
-the microphone in the call app.
+the microphone in the call app. For a microphone-only endpoint, turn on
+**入力専用（マイク）** in the mix settings. This keeps the mix available as
+an AudioRouter destination while hiding its playback side from macOS output
+pickers. It requires AudioRouter.driver 0.8.0 or later.
 
 ```text
 Microphone → Koe → AU WET

@@ -9,7 +9,7 @@ Use `provider.create` with kind `virtual`, a unique `request_id` and
 `values.name`. The optional `values.id` is the permanent registry key. If
 omitted, the provider derives it from the name and adds a numeric suffix
 when a previous rename still reserves that key. Supported options are
-`channels` (1–16), `low_latency` and `limiter`. Gain belongs to each route.
+`channels` (1–16), `input_only`, `low_latency` and `limiter`. Gain belongs to each route.
 
 For `provider.rename`, `provider.update` or `provider.remove`, pass the UID
 and revision returned by `provider.list`. Treat the revision as an opaque
@@ -21,7 +21,7 @@ defaults and busy devices. The common device list owns removal.
 [AudioRouterUI.m](AudioRouterUI.m) implements the four DeviceOptions v1
 entry points. The host passes a single device snapshot and its revision.
 With `presentation: "manager"` the host owns the name and identity. The
-panel uses the signed 320 × 160 pt minimum-width layout, expands with its
+panel uses the signed 320 × 202 pt minimum-width layout, expands with its
 parent, and excludes the name from drafts, conflict checks and updates.
 A rename preserves unsaved options and advances the revision.
 Changing fields prepares a local draft. Confirming the edit emits a

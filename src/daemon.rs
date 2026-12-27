@@ -206,7 +206,7 @@ fn describe(op: &str) -> Value {
         "virtual.publish" => "hash?:string",
         "scene.param_clear" => "id:string scene:string selection_generation:integer",
         "virtual.create" | "virtual.update" => {
-            "id:string name?:string channels?:integer low_latency?:boolean limiter?:boolean uid?:string"
+            "id:string name?:string channels?:integer input_only?:boolean low_latency?:boolean limiter?:boolean uid?:string"
         }
         "source.put" => "id:string source:string hash?:string",
         "source.delete" => "id:string hash:string",
@@ -1653,6 +1653,7 @@ impl Controller {
                         name: id.into(),
                         channels: 2,
                         low_latency: true,
+                        input_only: false,
                     },
                 })
             }
@@ -1684,6 +1685,9 @@ impl Controller {
                 if let Some(v) = a.get("name") {
                     d.name = v.as_str().context("expected name")?.into()
                 }
+                if let Some(v) = a.get("input_only") {
+                    d.input_only = v.as_bool().context("expected input_only")?
+                }
                 if let Some(v) = a.get("low_latency") {
                     d.low_latency = v.as_bool().context("expected low_latency")?
                 }
@@ -1694,9 +1698,11 @@ impl Controller {
         let mut affected = previous_registry.removed_uids(&registry);
         for old in &self.virtual_devices {
             if file.engine.sample_rate != published_engine.sample_rate
-                || devices
-                    .iter()
-                    .any(|d| old["id"] == d.id && old["channels"] != d.device.channels)
+                || devices.iter().any(|d| {
+                    old["id"] == d.id
+                        && (old["channels"] != d.device.channels
+                            || (old["input_only"] == true) != d.device.input_only)
+                })
             {
                 affected.push(old["uid"].as_str().context("missing UID")?.to_owned());
             }
@@ -1720,7 +1726,7 @@ impl Controller {
                 .iter()
                 .zip(&self.virtual_devices)
                 .all(|(next, old)| {
-                    ["id", "uid", "name", "channels", "low_latency"]
+                    ["id", "uid", "name", "channels", "low_latency", "input_only"]
                         .iter()
                         .all(|&k| next[k] == old[k])
                 });

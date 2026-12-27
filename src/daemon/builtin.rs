@@ -25,7 +25,7 @@ fn device(d: &Value, rev: u64, rate: u32) -> Value {
     row["inputs"] = d["channels"].clone();
     row["outputs"] = d["channels"].clone();
     row["rate"] = json!(rate);
-    row["values"] = json!({"name":d["name"],"channels":d["channels"],"low_latency":d["low_latency"],"limiter":d["limiter"]});
+    row["values"] = json!({"name":d["name"],"channels":d["channels"],"input_only":d["input_only"]==true,"low_latency":d["low_latency"],"limiter":d["limiter"]});
     row
 }
 
@@ -161,7 +161,7 @@ mod tests {
             let (action, args) = prepare(c, op, a)?;
             c.edit_virtuals(action, &args, |_, _| Ok(|| {}))
         };
-        let mut create = json!({"provider":"dev.amas.audiorouter","kind":"virtual","request_id":"unit","values":{"id":"record","name":"収録","channels":6,"low_latency":false,"limiter":true}});
+        let mut create = json!({"provider":"dev.amas.audiorouter","kind":"virtual","request_id":"unit","values":{"id":"record","name":"収録","channels":6,"input_only":true,"low_latency":false,"limiter":true}});
         edit(&mut c, "provider.create", &create).unwrap();
         let d = catalog(&c)["devices"][0].clone();
         assert_eq!(d["outputs"], 6);
@@ -173,6 +173,7 @@ mod tests {
         assert_eq!(renamed["uid"], d["uid"]);
         assert_eq!(renamed["id"], "record");
         assert_eq!(renamed["limiter"], true);
+        assert_eq!(renamed["values"]["input_only"], true);
         create["values"] = json!({"name":"record"});
         assert_eq!(
             prepare(&c, "provider.create", &create).unwrap().1["id"],

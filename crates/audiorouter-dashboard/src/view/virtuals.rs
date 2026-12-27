@@ -98,6 +98,9 @@ impl<'a> OutputLimit<'a> {
 #[cfg(test)]
 fn create_args(value: &Value, existing: &Value) -> Result<Value, &'static str> {
     let mut args = json!({"channels":value["channels"],"low_latency":value["low_latency"]!=false,"limiter":value["limiter"]==true});
+    if value["input_only"] == true {
+        args["input_only"] = json!(true);
+    }
     let id = strval(&value["id"]).trim();
     if !id.is_empty() {
         if list(existing).iter().any(|d| d["id"] == id) {
@@ -252,6 +255,13 @@ impl Dashboard {
                 .child(div().flex_1())
                 .child(stepper),
         );
+        let mic = args["input_only"] == true;
+        body = body.child(self.switch(
+            "入力専用（マイク）",
+            mic,
+            ActionSpec::Virtual("input_only", json!(!mic)),
+            cx,
+        ));
         let low = args["low_latency"] != false;
         body = body.child(self.switch(
             "低遅延モード",

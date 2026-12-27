@@ -1,6 +1,6 @@
 [package]
 name = "audiorouter"
-version = "0.7.0"
+version = "0.8.0"
 edition = "2024"
 description = "Cross-platform command-line audio router with a terminal UI"
 license = "Apache-2.0"
@@ -12,7 +12,7 @@ categories = ["command-line-utilities", "multimedia::audio"]
 [dependencies]
 unicode-width = "0.2"
 tempfile = "3"
-audiorouter-core = { path = "crates/audiorouter-core", version = "=0.7.0" }
+audiorouter-core = { path = "crates/audiorouter-core", version = "=0.8.0" }
 mlua = { version = "0.11", features = ["luau", "serialize", "error-send"] }
 sha2 = "0.10"
 serde_json = "1"
@@ -41,8 +41,9 @@ dispatch2 = { version = "0.3", default-features = false, features = ["std"] }
 objc2 = "0.6"
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSObject", "NSString"] }
 objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSRunningApplication", "NSCell", "NSMenu", "NSMenuItem", "NSEvent", "NSGraphicsContext", "NSWindow", "NSStatusBar", "NSStatusItem", "NSStatusBarButton", "NSControl", "NSButton", "NSImage", "NSResponder", "NSView", "objc2-core-foundation"] }
-objc2-core-audio = { version = "0.3", default-features = false, features = ["std", "AudioHardware"] }
+objc2-core-audio = { version = "0.3", default-features = false, features = ["std", "AudioHardware", "objc2-core-audio-types"] }
 objc2-core-foundation = "0.3"
+objc2-core-audio-types = "0.3"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_Pipes"] }

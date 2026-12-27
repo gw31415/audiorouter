@@ -260,6 +260,14 @@ low_latency = true
 limiter = true
 ```
 
+Set `input_only = true` to publish a microphone without a public playback
+endpoint (AudioRouter.driver 0.8.0 or later). AudioRouter writes to a hidden
+companion device using the same clock and sample buffer. The mix remains a
+destination in the patchbay. Other apps can select the microphone, including
+browsers using echo cancellation. The hidden sink is not an access control.
+The default is duplex. Stop clients and temporarily change any system default
+using the device before changing modes. The ID and UID are preserved.
+
 The optional `limiter` setting defaults to `false`. Change LIM when creating
 or editing the device. It applies once to the combined output for that UID
 across all presets and scenes. A scene's `overlay.limiters` cannot override

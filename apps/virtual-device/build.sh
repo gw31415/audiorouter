@@ -23,9 +23,9 @@ digest() { shasum -a 256 "$1" | cut -d' ' -f1; }
 plutil -insert AudioRouterDeviceProviderSHA256 -string "$(digest "$manifest")" "$plist"
 plutil -insert AudioDeviceOptions -json "{
     \"ABIVersion\":1,
-    \"ManagerContentSize\":{\"Width\":320,\"Height\":160},
-    \"PreferredContentSize\":{\"Width\":320,\"Height\":160},
-    \"MinimumContentSize\":{\"Width\":320,\"Height\":160},
+    \"ManagerContentSize\":{\"Width\":320,\"Height\":202},
+    \"PreferredContentSize\":{\"Width\":320,\"Height\":202},
+    \"MinimumContentSize\":{\"Width\":320,\"Height\":202},
     \"Library\":\"AudioRouterUI.dylib\",
     \"LibrarySHA256\":\"$(digest "$lib")\",
     \"Identifier\":\"$identifier\",

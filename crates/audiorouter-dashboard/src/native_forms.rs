@@ -109,8 +109,13 @@ fn virtual_review(data: &Value, plan: &Value, rev: &Value) -> Value {
     }
     let detail = |d: &Value| {
         format!(
-            "{}　{} ch　低遅延 {}　LIM {}",
+            "{}{}　{} ch　低遅延 {}　LIM {}",
             strval(&d["name"]),
+            if d["input_only"] == true {
+                "（入力専用）"
+            } else {
+                ""
+            },
             d["channels"],
             if d["low_latency"] != false {
                 "オン"

@@ -668,6 +668,17 @@ pub fn find_stream_config(
     find_config_for(device, is_input, sample_rate, 1, desired_buffer_size)
 }
 
+/// A microphone-only mix still has a logical sink inside AudioRouter.
+/// Its hidden writer shares the public microphone's format and clock.
+pub fn is_virtual_mic(device: &Device) -> bool {
+    cfg!(target_os = "macos")
+        && device
+            .id()
+            .is_ok_and(|id| id.id().starts_with("dev.amas.audiorouter."))
+        && !device.supports_output()
+        && device.supports_input()
+}
+
 pub(crate) fn collect_devices(host: &Host, is_input: bool) -> anyhow::Result<Vec<Device>> {
     let mut result = Vec::new();
     if is_input {
@@ -675,6 +686,8 @@ pub(crate) fn collect_devices(host: &Host, is_input: bool) -> anyhow::Result<Vec
             result.push(device);
         }
     } else {
+        #[cfg(target_os = "macos")]
+        result.extend(host.input_devices()?.filter(is_virtual_mic));
         for device in host.output_devices()? {
             result.push(device);
         }
@@ -694,7 +707,7 @@ pub(crate) fn max_channels(device: &Device, is_input: bool) -> Option<u16> {
 /// the device advertises when an app simply opens it without explicit
 /// channel configuration — the "preferred channels".
 pub(crate) fn preferred_channels(device: &Device, is_input: bool) -> u16 {
-    let result = if is_input {
+    let result = if is_input || is_virtual_mic(device) {
         device.default_input_config()
     } else {
         device.default_output_config()
@@ -711,7 +724,7 @@ fn supported_configs(
     device: &Device,
     is_input: bool,
 ) -> anyhow::Result<Vec<SupportedStreamConfigRange>> {
-    if is_input {
+    if is_input || is_virtual_mic(device) {
         Ok(device.supported_input_configs()?.collect())
     } else {
         Ok(device.supported_output_configs()?.collect())

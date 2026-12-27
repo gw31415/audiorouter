@@ -535,5 +535,37 @@ int main(void) {
     memcpy(b.uuid, a.uuid, 16);
     assert(update(2, &b, 1)); // UUID collision under a distinct name and owner.
     assert(!update(0xab, NULL, 0));
+    // Microphone mode keeps its public UID, with a separate hidden sink.
+    a.channels = 0x40000002u;
+    assert(!update(0xab, &a, 1));
+    assert(devices(ids, 1) == 2);
+    AudioObjectID mic = ids[0], sink = ids[1];
+    AudioObjectPropertyAddress hidden = {kAudioDevicePropertyIsHidden, kAudioObjectPropertyScopeGlobal, 0};
+    AudioObjectPropertyAddress streams = {kAudioDevicePropertyStreams, kAudioObjectPropertyScopeOutput, 0};
+    UInt32 value;
+    assert(!D->GetPropertyData(driver, mic, 0, &hidden, 0, NULL, 4, &size, &value) && !value);
+    assert(!D->GetPropertyData(driver, sink, 0, &hidden, 0, NULL, 4, &size, &value) && value);
+    assert(!D->GetPropertyDataSize(driver, mic, 0, &streams, 0, NULL, &size) && !size);
+    assert(!D->GetPropertyData(driver, sink, 0, &streams, 0, NULL, 4, &size, &value) && value == mic + 2);
+    streams.mScope = kAudioObjectPropertyScopeInput;
+    assert(!D->GetPropertyDataSize(driver, sink, 0, &streams, 0, NULL, &size) && !size);
+    assert(!D->GetPropertyData(driver, mic, 0, &uidAddr, 0, NULL, sizeof uid, &size, &uid));
+    assert(CFEqual(uid, CFSTR("dev.amas.audiorouter.07000000000000000000000000000000")));
+    CFRelease(uid);
+    assert(!D->StartIO(driver, sink, 1));
+    assert(!D->StartIO(driver, mic, 2));
+    AudioServerPlugInIOCycleInfo stamp = {0};
+    float send[8] = {1, 2, 3, 4}, receive[8] = {0};
+    assert(!D->DoIOOperation(driver, sink, mic + 2, 1, kAudioServerPlugInIOOperationWriteMix,
+                             4, &stamp, send, NULL));
+    transfer(mic, true, 0, receive);
+    assert(!memcmp(send, receive, sizeof send));
+    a.channels = 2;
+    assert(update(0xab, &a, 1));
+    assert(!D->StopIO(driver, sink, 1));
+    assert(!D->StopIO(driver, mic, 2));
+    assert(!update(0xab, &a, 1));
+    assert(devices(ids, 1) == 1);
+    assert(!update(0xab, NULL, 0));
     puts("AudioRouter driver tests passed");
 }

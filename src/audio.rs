@@ -19,8 +19,34 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use cpal::traits::{DeviceTrait, StreamTrait};
-use cpal::{Device, InputCallbackInfo, OutputCallbackInfo, SampleFormat, Stream, StreamConfig};
+use cpal::{Device, InputCallbackInfo, OutputCallbackInfo, SampleFormat, StreamConfig};
 use ringbuf::{HeapCons, HeapProd, HeapRb, traits::*};
+
+#[cfg(target_os = "macos")]
+#[path = "mic_writer.rs"]
+mod mic_writer;
+
+enum Stream {
+    Cpal(cpal::Stream),
+    #[cfg(target_os = "macos")]
+    Writer(mic_writer::Writer),
+}
+impl Stream {
+    fn play(&self) -> Result<(), cpal::Error> {
+        match self {
+            Self::Cpal(s) => s.play(),
+            #[cfg(target_os = "macos")]
+            Self::Writer(s) => s.play(),
+        }
+    }
+    fn buffer_size(&self) -> Result<u32, cpal::Error> {
+        match self {
+            Self::Cpal(s) => s.buffer_size(),
+            #[cfg(target_os = "macos")]
+            Self::Writer(s) => s.buffer_size(),
+        }
+    }
+}
 
 use crate::error::AppError;
 use crate::meter::MeterBank;
@@ -609,6 +635,7 @@ impl AudioEngine {
                         signals.clone(),
                         settings.frames as usize,
                     )
+                    .map(Stream::Cpal)
                 })
                 .map_err(|e| OpenFailure::stream(alias, true, settings.frames, e))?;
                 inputs.opened.insert(alias.clone(), stream);
@@ -701,6 +728,19 @@ impl AudioEngine {
                 };
                 edit(&mut state);
                 let stream = Live::open(state, indices, |callback, invalid| {
+                    #[cfg(target_os = "macos")]
+                    if let Some(device) = dev.output.as_ref()
+                        && crate::devices::is_virtual_mic(device)
+                    {
+                        return mic_writer::Writer::new(
+                            device.id()?.id(),
+                            settings.config.channels(),
+                            settings.frames,
+                            callback,
+                            invalid,
+                        )
+                        .map(Stream::Writer);
+                    }
                     build_output_stream(
                         dev.output.as_ref().unwrap(),
                         settings.stream_config(),
@@ -710,6 +750,7 @@ impl AudioEngine {
                         signals.clone(),
                         settings.frames as usize,
                     )
+                    .map(Stream::Cpal)
                 })
                 .map_err(|e| OpenFailure::stream(alias, false, settings.frames, e))?;
                 outputs.opened.insert(alias.clone(), stream);
@@ -1034,7 +1075,7 @@ fn build_input_stream(
     invalid: Arc<AtomicBool>,
     meter_bank: Arc<MeterBank>,
     buffer_frames: usize,
-) -> Result<Stream, cpal::Error> {
+) -> Result<cpal::Stream, cpal::Error> {
     let channels = config.channels as usize;
     #[cfg(target_os = "macos")]
     crate::devices::require_input(device)?;
@@ -1287,7 +1328,7 @@ fn build_output_stream(
     invalid: Arc<AtomicBool>,
     meter_bank: Arc<MeterBank>,
     buffer_frames: usize,
-) -> Result<Stream, cpal::Error> {
+) -> Result<cpal::Stream, cpal::Error> {
     #[cfg(target_os = "macos")]
     let endpoint = crate::headphones::output_id(device.id()?.id())?;
     let blocked = move || {

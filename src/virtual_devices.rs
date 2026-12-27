@@ -149,6 +149,7 @@ impl Registry {
     }
     pub fn describe(&self, id: &str, d: &crate::config::VirtualDeviceConfig) -> Value {
         let mut v = json!(d);
+        v["input_only"] = json!(d.input_only);
         v["low_latency"] = json!(d.low_latency);
         v["id"] = json!(id);
         v["limiter"] = json!(self.entries.get(id).is_some_and(|e| e.limiter));
@@ -199,6 +200,7 @@ mod mac {
     const RECORD: usize = 160;
     // Flag opt-outs only, keeping legacy records in automatic mode.
     const DISABLE_LOW_LATENCY: u32 = 1 << 31;
+    const INPUT_ONLY: u32 = 1 << 30;
     const MAX: usize = 32;
     type Owner = [u8; 8];
     const INSTALL: &str = "AudioRouter.driver unavailable. Install the macOS driver with scripts/install-driver.sh before using [[virtual_devices]].";
@@ -237,7 +239,10 @@ mod mac {
             } else {
                 DISABLE_LOW_LATENCY
             };
-            record[12..16].copy_from_slice(&(u32::from(dev.channels) | flags).to_le_bytes());
+            record[12..16].copy_from_slice(
+                &(u32::from(dev.channels) | flags | if dev.input_only { INPUT_ONLY } else { 0 })
+                    .to_le_bytes(),
+            );
             record[16..16 + dev.name.len()].copy_from_slice(dev.name.as_bytes());
             record[144..].copy_from_slice(
                 &registry
@@ -346,6 +351,7 @@ mod mac {
                 candidate[144..] == record[144..]
                     && candidate[8..12] == record[8..12]
                     && candidate[12..15] == record[12..15]
+                    && (candidate[15] ^ record[15]) & 0x40 == 0
                     && candidate[16..144] == record[16..144]
             });
             if !same_format && let Some(object) = device_id(&uid(record[144..].try_into().unwrap()))
@@ -425,7 +431,9 @@ mod mac {
             let name = uid(&path
                 .uuid(&device.name)
                 .map_err(|e| AppError::config(e.to_string()))?);
-            while device_id(&name).is_none() {
+            while device_id(&name).is_none()
+                || device.input_only && device_id(&format!("{name}.writer")).is_none()
+            {
                 if Instant::now() >= deadline {
                     return Err(AppError::runtime(format!(
                         "Core Audio did not publish {:?}",
@@ -442,7 +450,7 @@ mod mac {
     mod tests {
         use super::*;
         #[test]
-        fn packet_preserves_channel_count_and_marks_only_opt_outs() {
+        fn packet_preserves_channel_count_and_encodes_independent_modes() {
             let plan = crate::validate::validate_config(
                 toml::from_str(
                     r#"
@@ -454,6 +462,7 @@ low_latency = false
 name = "Voice"
 channels = 2
 low_latency = true
+input_only = true
 "#,
                 )
                 .unwrap(),
@@ -468,7 +477,7 @@ low_latency = true
             let key = reg.owner;
             let bytes = packet(&reg, &plan).unwrap();
             assert_eq!(&bytes[20..24], &[16, 0, 0, 0x80]);
-            assert_eq!(&bytes[RECORD + 20..RECORD + 24], &[2, 0, 0, 0]);
+            assert_eq!(&bytes[RECORD + 20..RECORD + 24], &[2, 0, 0, 0x40]);
             assert_eq!(previous(key, &bytes[8..]).unwrap(), bytes);
         }
 

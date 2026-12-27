@@ -9,9 +9,9 @@ static NSString *const provider = @"dev.amas.audiorouter";
     NSString *_uid;
     AudioDeviceUIEmit _emit;
     void *_token;
-    NSTextField *_channelLabel, *_latencyLabel, *_limitLabel;
+    NSTextField *_channelLabel, *_latencyLabel, *_limitLabel, *_inputLabel;
     NSPopUpButton *_channels;
-    NSSwitch *_latency, *_limit;
+    NSSwitch *_latency, *_limit, *_inputOnly;
     NSButton *_save, *_reset;
     NSDictionary *_original, *_confirmation;
     NSNumber *_revision;
@@ -47,18 +47,22 @@ static NSString *const provider = @"dev.amas.audiorouter";
     _latencyLabel = [self label:@"低遅延モード"];
     _latency = [NSSwitch new];
     _latency.accessibilityLabel = _latencyLabel.stringValue;
+    _inputLabel = [self label:@"入力専用（マイク）"];
+    _inputOnly = [NSSwitch new];
+    _inputOnly.accessibilityLabel = _inputLabel.stringValue;
+    _inputOnly.toolTip = @"macOSの出力先から隠します。AudioRouterからは引き続き送信できます。";
     _limitLabel = [self label:@"出力リミッター（LIM）"];
     _limit = [NSSwitch new];
     _limit.accessibilityLabel = _limitLabel.stringValue;
     _limitLabel.toolTip = _limit.toolTip = _limit.accessibilityHelp =
         @"この出力に送る全経路・全プリセットに適用";
-    for (NSControl *control in @[_channels, _latency, _limit]) {
+    for (NSControl *control in @[_channels, _latency, _inputOnly, _limit]) {
         control.target = self;
         control.action = @selector(changed:);
     }
     _save = [NSButton buttonWithTitle:@"変更を保存" target:self action:@selector(save:)];
     _reset = [NSButton buttonWithTitle:@"変更を取り消す" target:self action:@selector(reset:)];
-    for (NSControl *control in @[_channels, _latency, _limit, _save, _reset]) {
+    for (NSControl *control in @[_channels, _latency, _inputOnly, _limit, _save, _reset]) {
         [self addSubview:control];
         control.enabled = NO;
     }
@@ -75,19 +79,23 @@ static NSString *const provider = @"dev.amas.audiorouter";
     _latency.frame = NSMakeRect(right - 40, y + 39, 40, 24);
     _limitLabel.frame = NSMakeRect(0, y + 84, 185, 20);
     _limit.frame = NSMakeRect(right - 40, y + 81, 40, 24);
-    _reset.frame = NSMakeRect(right - 236, y + 115, 126, 32);
-    _save.frame = NSMakeRect(right - 106, y + 115, 110, 32);
+    _inputLabel.frame = NSMakeRect(0, y + 126, 185, 20);
+    _inputOnly.frame = NSMakeRect(right - 40, y + 123, 40, 24);
+    _reset.frame = NSMakeRect(right - 236, y + 157, 126, 32);
+    _save.frame = NSMakeRect(right - 106, y + 157, 110, 32);
 }
 
 - (NSDictionary *)values {
     return @{@"channels":@(_channels.indexOfSelectedItem + 1),
+             @"input_only":@(_inputOnly.state == NSControlStateValueOn),
              @"low_latency":(_latency.state == NSControlStateValueOn ? @YES : @NO),
              @"limiter":(_limit.state == NSControlStateValueOn ? @YES : @NO)};
 }
 
 // Only the limiter runs entirely in the host.
 - (BOOL)publishes:(NSDictionary *)values {
-    return ![values[@"channels"] isEqual:_original[@"channels"]] ||
+    return ![values[@"input_only"] isEqual:_original[@"input_only"]] ||
+        ![values[@"channels"] isEqual:_original[@"channels"]] ||
         ![values[@"low_latency"] isEqual:_original[@"low_latency"]];
 }
 
@@ -96,7 +104,7 @@ static NSString *const provider = @"dev.amas.audiorouter";
     BOOL dirty = _original && ![v isEqual:_original];
     BOOL blocked = _draft && dirty && [self publishes:v];
     BOOL editable = _original && _revision && !_busy && !_unavailable && _emit;
-    for (NSControl *control in @[_channels, _latency, _limit]) control.enabled = editable;
+    for (NSControl *control in @[_channels, _latency, _inputOnly, _limit]) control.enabled = editable;
     _reset.enabled = editable && dirty;
     _save.enabled = _reset.enabled && !blocked;
     _save.title = _busy ? @"保存中…" : @"変更を保存";
@@ -111,6 +119,7 @@ static NSString *const provider = @"dev.amas.audiorouter";
 - (void)reset:(id)sender {
     _conflict = NO;
     [_channels selectItemAtIndex:[_original[@"channels"] integerValue] - 1];
+    _inputOnly.state = [_original[@"input_only"] boolValue];
     _latency.state = [_original[@"low_latency"] boolValue];
     _limit.state = [_original[@"limiter"] boolValue];
     [self changed:sender];
@@ -185,7 +194,8 @@ static NSString *const provider = @"dev.amas.audiorouter";
         // The manager owns rename. A new name alone must not conflict with
         // unsaved options, and the panel must never send an old name back.
         NSArray *keys = @[@"channels", @"low_latency", @"limiter"];
-        NSDictionary *latest = [d dictionaryWithValuesForKeys:keys];
+        NSMutableDictionary *latest = [[d dictionaryWithValuesForKeys:keys] mutableCopy];
+        latest[@"input_only"] = @([d[@"input_only"] boolValue]);
         if (![latest isEqual:_original]) {
             BOOL editing = _original && ![self.values isEqual:_original] && ![self.values isEqual:latest];
             _original = latest;

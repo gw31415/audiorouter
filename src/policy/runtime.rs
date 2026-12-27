@@ -269,6 +269,7 @@ pub fn evaluate(model: &Model, inventory: &Value, patch: &Value, preview: bool) 
                 name: id.into(),
                 channels: 16,
                 low_latency: true,
+                input_only: false,
             }
         };
         device.name = id.into();

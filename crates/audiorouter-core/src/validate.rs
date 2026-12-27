@@ -397,6 +397,7 @@ mod tests {
             .map(|i| VirtualDeviceConfig {
                 name: format!("Bus {i}"),
                 low_latency: true,
+                input_only: false,
                 channels: 1,
             })
             .collect();
@@ -405,6 +406,7 @@ mod tests {
         config.virtual_devices.push(VirtualDeviceConfig {
             name: "extra".into(),
             low_latency: true,
+            input_only: false,
             channels: 2,
         });
         assert!(validate_config(config.clone()).is_err());

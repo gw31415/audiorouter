@@ -497,7 +497,7 @@ checksum = "1505bd5d3d116872e7271a6d4e16d81d0c8570876c8de68093a09ac269d8aac0"
 
 [[package]]
 name = "audiorouter"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "anyhow",
  "audiorouter-core",
@@ -514,6 +514,7 @@ dependencies = [
  "objc2",
  "objc2-app-kit",
  "objc2-core-audio",
+ "objc2-core-audio-types",
  "objc2-core-foundation",
  "objc2-foundation",
  "ringbuf",
@@ -530,7 +531,7 @@ dependencies = [
 
 [[package]]
 name = "audiorouter-core"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "anyhow",
  "cpal",
@@ -543,7 +544,7 @@ dependencies = [
 
 [[package]]
 name = "audiorouter-dashboard"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "async-channel 2.5.0",
  "audiorouter",

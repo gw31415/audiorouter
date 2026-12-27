@@ -21,7 +21,7 @@ pub struct Config {
     pub routes: Vec<RouteConfig>,
 }
 
-/// A duplex macOS loopback device managed by audiorouter.
+/// A macOS loopback device managed by audiorouter.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct VirtualDeviceConfig {
     pub name: String,
@@ -29,6 +29,9 @@ pub struct VirtualDeviceConfig {
     /// Automatic low-latency mode. Disable for recording synchronization.
     #[serde(default = "default_low_latency", skip_serializing_if = "is_true")]
     pub low_latency: bool,
+    /// Expose only the microphone to ordinary Core Audio clients.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub input_only: bool,
 }
 
 fn default_low_latency() -> bool {
