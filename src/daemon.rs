@@ -2565,6 +2565,7 @@ impl Controller {
                     "startup.set"
                         | "settings.edit"
                         | "settings.delete"
+                        | "preset.delete"
                         | "role.bind"
                         | "role.unbind"
                         | "scene.save"
@@ -2692,7 +2693,6 @@ impl Controller {
                         | "source.delete"
                         | "preset.create"
                         | "preset.update"
-                        | "preset.delete"
                         | "preset.duplicate"
                 ) {
                     self.change(op)

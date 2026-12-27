@@ -60,6 +60,9 @@ fn path(root: &Path, name: &str) -> Result<PathBuf> {
     ensure!(!p.is_symlink(), "symlink not allowed");
     Ok(p)
 }
+pub fn exists(root: &Path, name: &str) -> Result<bool> {
+    Ok(path(root, name)?.try_exists()?)
+}
 pub fn read(root: &Path, name: &str) -> Result<String> {
     let p = path(root, name)?;
     let meta = p.metadata()?;

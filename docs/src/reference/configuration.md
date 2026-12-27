@@ -59,7 +59,10 @@ headphone return. Adjust Pitch and Formant in the Koe panel and gain on the wire
   with `audiorouter view get dashboard --source --json` and its evaluated
   tree with `audiorouter view tree --json`.
 
-Edits to preset source files remain pending until `config reload`.
+Deleting an unused preset with `preset delete ID` or the dashboard removes it
+from the catalog immediately. Presets in use by a scene, the current selection,
+or the startup setting must be unlinked first. Direct source file edits remain
+pending until `config reload`.
 Use `config check` to validate and `config plan` to inspect the proposed
 changes. `config test --inventory FILE --json` evaluates the candidate
 against a simulated inventory. In the repository, the

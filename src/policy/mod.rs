@@ -390,7 +390,6 @@ impl Policy {
                     | "source.delete"
                     | "preset.create"
                     | "preset.update"
-                    | "preset.delete"
                     | "preset.duplicate"
             )
         {
@@ -504,7 +503,7 @@ impl Policy {
                 m.roles.remove(valid(id)?);
                 persist = true
             }
-            "settings.delete" => {
+            "settings.delete" | "preset.delete" => {
                 valid(id)?;
                 ensure!(
                     s["preset"] != id
@@ -525,7 +524,11 @@ impl Policy {
                 let mut candidate = m.files.clone();
                 candidate.remove(&path);
                 m.adopt_files(candidate, &Default::default())?;
-                delete = Some(path);
+                // Older preset.delete removed only the source. Allow the UI to
+                // retire that stale catalog entry without adopting other edits.
+                if files::exists(root, &path)? {
+                    delete = Some(path);
+                }
                 persist = true;
             }
             "settings.form" | "settings.edit" => {
@@ -602,7 +605,7 @@ impl Policy {
                     return Ok(form(&preview));
                 }
             }
-            "preset.create" | "preset.update" | "preset.duplicate" | "preset.delete" => {
+            "preset.create" | "preset.update" | "preset.duplicate" => {
                 let exists = |key: &str| {
                     ["toml", "luau"]
                         .iter()
@@ -673,11 +676,6 @@ impl Policy {
                     path = format!("presets/{id}.toml")
                 }
                 match op {
-                    "preset.delete" => files::delete(
-                        root,
-                        &path,
-                        &expected(&path)?.context("missing preset hash")?,
-                    )?,
                     "preset.duplicate" => files::write(
                         root,
                         &format!(
@@ -689,9 +687,6 @@ impl Policy {
                         false,
                     )?,
                     _ => files::put(root, &path, source()?, expected(&path)?.as_deref())?,
-                }
-                if op == "preset.delete" {
-                    self.retired.insert(path);
                 }
                 return Ok(json!({"pending":true}));
             }
@@ -849,7 +844,11 @@ impl Policy {
             && m.startup != m.selection
             && matches!(
                 op,
-                "config.reload" | "scene.delete" | "scene.rename" | "settings.delete"
+                "config.reload"
+                    | "scene.delete"
+                    | "scene.rename"
+                    | "settings.delete"
+                    | "preset.delete"
             )
         {
             let mut startup = m.clone();

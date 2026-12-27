@@ -236,8 +236,8 @@ fn duplicate_ids_and_startup_conflicts() {
     assert!(p.call("preset.apply", &json!({})).is_err());
     p.call("startup.set", &json!({"mode":"preset","id":"record"}))
         .unwrap();
-    p.call("preset.delete", &json!({"id":"record"})).unwrap();
-    assert!(p.call("config.reload", &json!({})).is_err());
+    assert!(p.call("preset.delete", &json!({"id":"record"})).is_err());
+    p.call("config.reload", &json!({})).unwrap();
     assert_eq!(p.snapshot()["scene"], "desk");
 }
 #[test]
@@ -982,4 +982,47 @@ fn processor_uids_are_unique_even_when_ids_differ() {
     );
     let error = p.call("config.reload", &json!({})).unwrap_err();
     assert!(error.contains("duplicate processor UID"), "{error}");
+}
+
+#[test]
+fn preset_delete_updates_catalog_and_restart_without_reloading_unrelated_edits() {
+    for (op, missing) in [("preset.delete", false), ("settings.delete", true)] {
+        let (dir, mut p) = init();
+        let root = dir.path().join("config");
+        let path = root.join("presets/record.luau");
+        let listed = |p: &mut Policy| {
+            p.call("preset.list", &json!({}))
+                .unwrap()
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|entry| entry["id"] == "record")
+        };
+        let args = json!({"id":"record"});
+        let graph = p.snapshot()["graph"].clone();
+        assert!(listed(&mut p));
+        std::fs::write(root.join("main.luau"), "invalid pending edit").unwrap();
+        if missing {
+            std::fs::remove_file(&path).unwrap();
+        }
+        p.call(op, &args).unwrap();
+        assert!(!path.exists());
+        assert!(!listed(&mut p));
+        assert_eq!(p.snapshot()["graph"], graph);
+        let mut restarted = Policy::new(root, dir.path().join("state"));
+        restarted.inventory(&json!({"all":[]})).unwrap();
+        assert_eq!(restarted.snapshot()["scene"], "desk");
+        assert!(!listed(&mut restarted));
+    }
+}
+
+#[test]
+fn preset_delete_protects_pending_edits_and_referenced_presets() {
+    let (dir, mut p) = init();
+    let path = dir.path().join("config/presets/record.luau");
+    std::fs::write(&path, "edited externally").unwrap();
+    assert!(p.call("preset.delete", &json!({"id":"record"})).is_err());
+    assert_eq!(std::fs::read_to_string(path).unwrap(), "edited externally");
+    assert!(p.call("preset.delete", &json!({"id":"voice"})).is_err());
+    assert!(dir.path().join("config/presets/voice.luau").exists());
 }
