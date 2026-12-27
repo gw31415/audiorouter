@@ -12,6 +12,8 @@ jobs:
       MACOSX_DEPLOYMENT_TARGET: "15.0"
     steps:
       - uses: actions/checkout@v5
+        with:
+          submodules: true
       - name: Select Xcode 26 (macOS)
         shell: bash
         run: |
@@ -44,4 +46,4 @@ jobs:
         run: |
           app="$RUNNER_TEMP/AppCapture.app"
           apps/appcapture/build.sh "$app"
-          scripts/verify-appcapture.sh "$app"
+          apps/appcapture/scripts/verify.sh "$app"

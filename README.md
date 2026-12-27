@@ -61,7 +61,7 @@ or open settings with an active route or direct reader. Allow the relevant
 macOS access when prompted. Muting a cable affects that route alone.
 Uncheck every app to silence the input for all readers.
 
-[AppCapture](apps/appcapture/README.md) can run independently with its own
+[AppCapture](https://github.com/gw31415/appcapture) can run independently with its own
 driver. In the signed macOS distribution, AudioRouterMenu automatically
 discovers supported providers and restores their devices, even without
 routes. It can also manage Koe’s standalone controls. An active owner

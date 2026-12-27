@@ -59,6 +59,13 @@ graphics and windowing dependencies.
 cargo build --locked --release --workspace
 ```
 
+AppCapture is a separate repository, [gw31415/appcapture](https://github.com/gw31415/appcapture),
+pinned as a submodule at `apps/appcapture`. Clone with
+`git clone --recurse-submodules`. An existing clone needs
+`git submodule update --init`. The Rust tests and the macOS scripts read it;
+`cargo build` alone does not. Build and package AppCapture from its own
+repository.
+
 Keep `audiorouter` and `audiorouter-dashboard` together in a stable
 directory on PATH. On Windows both filenames end in `.exe`. A headless
 build only needs `cargo build --locked --release -p audiorouter`.

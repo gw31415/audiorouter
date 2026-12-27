@@ -37,7 +37,7 @@ When the selected preset assigns Koe, `processor.set` edits the live bindings an
 stores those adjustments with the rest of the preset. Without that assignment, AudioRouterMenu can maintain standalone
 control using Koe’s separate local settings, even without live routes.
 
-AppCapture runs its Source internally and feeds [its own driver](include/AppCapture.h).
+AppCapture runs its Source internally and feeds [its own driver](https://github.com/gw31415/appcapture/blob/main/include/AppCapture.h).
 AudioRouter reads the published inputs through Core Audio. The signed
 `AudioDeviceService` entry names `AppCaptureService.dylib` with identifier
 `dev.amas.appcapture.AppCaptureService`. The settings panel uses
@@ -60,6 +60,10 @@ outside the graph can escape detection.
 
 ## Local checks
 
+AppCapture is a separate repository, [gw31415/appcapture](https://github.com/gw31415/appcapture),
+pinned as a submodule at `apps/appcapture`. Clone with
+`git clone --recurse-submodules`. An existing clone needs
+`git submodule update --init` before its build and test scripts can run.
 From the repository root on Apple Silicon with Xcode and the matching
 Developer ID Application identity, run
 
@@ -77,18 +81,23 @@ The stage signs the nested CLI as `audiorouter` and
 the audio-input entitlement. In a normal bundled GUI session the menu
 process owns the service and status icon. Staging checks both HAL bundles,
 the signed apps and the signed service/driver pair without installing them.
-Use `apps/appcapture/test-signed.sh` with `CODE_SIGN_IDENTITY` for the
-separate signed tests. OS prompts, real readers and latency require
+Use `test-signed.sh` in the AppCapture repository with `CODE_SIGN_IDENTITY` for
+the separate signed tests. OS prompts, real readers and latency require
 [device checks](../PLAN.md).
 
 ## Release packaging
 
 `scripts/package-cask.sh` with `NOTARY_PROFILE` builds the timestamped
-distribution, verifies the extracted ZIP and submits it for notarization.
-Use the SHA-256 of the final accepted `target/AudioRouter-macos-arm64.zip`.
-The external cask must install both apps and both HAL bundles from
-`AudioRouter/`, set both drivers to root:wheel, then restart Core Audio.
-Keep the CLI links and completions. Quit both apps and stop older services
-before upgrading. Installation must leave app launch and OS permission
-prompts to the user. The standalone installer defaults to AudioRouter
-only. Use `--appcapture` for AppCapture alone or `--both` for both.
+AudioRouter distribution, verifies the extracted ZIP and submits it for
+notarization. Use the SHA-256 of the final accepted
+`target/AudioRouter-macos-arm64.zip`. The external cask must install
+`AudioRouter.app` and `AudioRouter.driver` from `AudioRouter/`, set the
+driver to root:wheel, then restart Core Audio. Keep the CLI links and
+completions. Quit the app and stop older services before upgrading.
+Installation must leave app launch and OS permission prompts to the user.
+The standalone installer defaults to AudioRouter only. Use `--appcapture`
+for AppCapture alone or `--both` for both where that driver is present.
+
+AppCapture has its own archive. `scripts/package.sh` in the AppCapture
+repository tests, signs and notarizes `AppCapture/` into
+`build/AppCapture-macos-arm64.zip`.

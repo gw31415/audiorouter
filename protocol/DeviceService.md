@@ -113,7 +113,7 @@ these rows for display without granting edit authority.
 
 ## Selection profile 2 (ADS_CAP_SELECTION)
 
-The [signed selection declaration](../apps/appcapture/AudioRouterDeviceProvider.json)
+The [signed selection declaration](https://github.com/gw31415/appcapture/blob/main/AudioRouterDeviceProvider.json)
 names the list operation, per-kind create, rename and remove operations,
 and three distinct methods in `selection` named `protect`, `panel` and `put`.
 Declare `selectionProfile: 2` independently of the unchanged C ABI version.

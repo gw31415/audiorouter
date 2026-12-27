@@ -60,7 +60,7 @@ codesign --verify --strict -R='anchor apple generic and certificate leaf[subject
 test "$("$menu/Contents/MacOS/AudioRouterMenu" --version)" = "audiorouter $version"
 codesign --display --xml --entitlements - "$daemon" > "$temp/daemon-entitlements.plist"
 test "$(/usr/libexec/PlistBuddy -c 'Print :com.apple.security.device.audio-input' "$temp/daemon-entitlements.plist")" = true
-scripts/verify-appcapture.sh "$stage/AppCapture.app" --developer-id
+apps/appcapture/scripts/verify.sh "$stage/AppCapture.app" --developer-id
 codesign --verify --strict -R='anchor apple generic and certificate leaf[subject.OU] = "P5X9736J6B" and identifier "audiorouter"' "$daemon"
 AUDIO_NODE_TEST_APP="$stage/AppCapture.app" AUDIO_SERVICE_TEST_DRIVER="$stage/AppCapture.driver" cargo test --locked --bin audiorouter \
     audio_node::tests::signed_stage -- --ignored --exact

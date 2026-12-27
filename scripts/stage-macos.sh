@@ -10,7 +10,7 @@ stage=$2
 "$(dirname "$0")/../apps/virtual-device/verify.sh" "$stage/AudioRouter.app"
 test ! -e "$stage/AppCapture.app" && test ! -L "$stage/AppCapture.app" || exit 1
 "$(dirname "$0")/../apps/appcapture/build.sh" "$stage/AppCapture.app"
-"$(dirname "$0")/verify-appcapture.sh" "$stage/AppCapture.app"
+"$(dirname "$0")/../apps/appcapture/scripts/verify.sh" "$stage/AppCapture.app"
 for exe in audiorouter audiorouter-dashboard; do
     ln -s "AudioRouter.app/Contents/MacOS/$exe" "$stage/$exe"
     test -x "$stage/$exe"

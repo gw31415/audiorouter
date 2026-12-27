@@ -8,32 +8,28 @@ profile=${NOTARY_PROFILE:?Set NOTARY_PROFILE to a notarytool keychain profile}
 export APP_VERSION="$version"
 cargo build --workspace --release --locked
 scripts/test-audio-node.sh
-CODE_SIGN_IDENTITY="${CODE_SIGN_IDENTITY:-Developer ID Application}" apps/appcapture/test-signed.sh
 CODE_SIGN_IDENTITY="${CODE_SIGN_IDENTITY:-Developer ID Application}" python3 protocol/tests/signed-helper.py
 temp=$(mktemp -d)
 trap 'rm -rf "$temp"' EXIT
 stage="$temp/AudioRouter"
+# The stage also signs the AppCapture pair for the signed-stage test in
+# stage-cask.sh. AppCapture ships from its own repository, so this archive
+# holds AudioRouter only.
 scripts/stage-cask.sh "$stage" --release
-capture="$temp/AppCapture"
-mkdir "$capture"
-mv "$stage/AppCapture.app" "$stage/AppCapture.driver" "$capture/"
-cp -R "$stage/scripts" "$stage/LICENSE" "$capture/"
-for product in AudioRouter AppCapture; do
-    zip="$temp/$product-macos-arm64.zip"
-    ditto -c -k --keepParent --noextattr "$temp/$product" "$zip"
-    ditto -x -k "$zip" "$temp/check"
-    expanded="$temp/check/$product"
-    test -f "$expanded/scripts/require-developer-id"
-    cmp scripts/install-driver.sh "$expanded/scripts/install-driver.sh"
-    flag=$(echo "$product" | tr '[:upper:]' '[:lower:]')
-    "$expanded/scripts/install-driver.sh" "--$flag" --verify-only
-    for item in "$product.app" "$product.driver"; do
-        diff -qr "$temp/$product/$item" "$expanded/$item"
-        codesign --verify --deep --strict --all-architectures "$expanded/$item"
-    done
-    xcrun notarytool submit "$zip" --keychain-profile "$profile" --wait --output-format plist > "$temp/notary.plist"
-    plutil -p "$temp/notary.plist"
-    test "$(plutil -extract status raw "$temp/notary.plist")" = Accepted
-    mv "$zip" target/
-    shasum -a 256 "target/$product-macos-arm64.zip"
+rm -rf "$stage/AppCapture.app" "$stage/AppCapture.driver"
+zip="$temp/AudioRouter-macos-arm64.zip"
+ditto -c -k --keepParent --noextattr "$stage" "$zip"
+ditto -x -k "$zip" "$temp/check"
+expanded="$temp/check/AudioRouter"
+test -f "$expanded/scripts/require-developer-id"
+cmp scripts/install-driver.sh "$expanded/scripts/install-driver.sh"
+"$expanded/scripts/install-driver.sh" --audiorouter --verify-only
+for item in AudioRouter.app AudioRouter.driver; do
+    diff -qr "$stage/$item" "$expanded/$item"
+    codesign --verify --deep --strict --all-architectures "$expanded/$item"
 done
+xcrun notarytool submit "$zip" --keychain-profile "$profile" --wait --output-format plist > "$temp/notary.plist"
+plutil -p "$temp/notary.plist"
+test "$(plutil -extract status raw "$temp/notary.plist")" = Accepted
+mv "$zip" target/
+shasum -a 256 "target/AudioRouter-macos-arm64.zip"
