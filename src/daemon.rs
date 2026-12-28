@@ -2367,7 +2367,16 @@ impl Controller {
                 crate::provider::open_ui(id, uid).map_err(anyhow::Error::msg)?;
                 return Ok(json!({"opened":id}));
             }
-            "metrics" => return Ok(self.stats.clone()),
+            "metrics" => {
+                #[cfg(feature = "route-profile")]
+                {
+                    let mut stats = self.stats.clone();
+                    stats["route_profile"] = crate::audio::route_profile::snapshot();
+                    return Ok(stats);
+                }
+                #[cfg(not(feature = "route-profile"))]
+                return Ok(self.stats.clone());
+            }
             "logs" => return crate::log_buffer::read(a["since"].as_u64()),
             "startup.get" => return self.command("startup.show", a),
             "events" => {

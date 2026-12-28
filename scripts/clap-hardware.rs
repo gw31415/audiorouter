@@ -24,7 +24,7 @@ pub(crate) fn hardware() {
     bank.enable();
     let make_route = || {
         let (producer, consumer) = HeapRb::<f32>::new(8192).split();
-        let input_frames = Arc::new(AtomicUsize::new(0));
+        let input_frames = Arc::new(RoutePeriod::default());
         (
             RouteProducer {
                 producer,

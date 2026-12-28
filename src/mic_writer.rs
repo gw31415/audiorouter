@@ -25,7 +25,7 @@ unsafe extern "C-unwind" fn render(
     _: NonNull<AudioBufferList>,
     _: NonNull<AudioTimeStamp>,
     mut output: NonNull<AudioBufferList>,
-    _: NonNull<AudioTimeStamp>,
+    _playback: NonNull<AudioTimeStamp>,
     context: *mut c_void,
 ) -> i32 {
     // SAFETY: HAL serializes this IOProc. Context is exclusively owned by
@@ -47,7 +47,20 @@ unsafe extern "C-unwind" fn render(
     if crate::daemon::blocked() {
         data.fill(0.)
     } else {
-        state.callback.begin().process(data)
+        #[cfg(not(feature = "route-profile"))]
+        {
+            state.callback.begin().process(data)
+        }
+        #[cfg(feature = "route-profile")]
+        {
+            // SAFETY: the IOProc provides its output timestamp for this callback.
+            let host = unsafe { _playback.as_ref().mHostTime };
+            state.callback.begin().profiled(
+                data.len() / state.channels as usize,
+                super::route_profile::host_nanos(host),
+                |s| s.process(data),
+            )
+        }
     }
     0
 }

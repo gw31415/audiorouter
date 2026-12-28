@@ -487,7 +487,7 @@ pub(super) struct Tap<P = Processor> {
     channels: usize,
     incoming: Vec<RouteMixMeta>,
     limiter: Option<PeakLimiter>,
-    outputs: Vec<RouteProducer>,
+    pub(super) outputs: Vec<RouteProducer>,
     params: HeapCons<Parameters>,
     current: Parameters,
     gate: Arc<Gate>,
@@ -579,8 +579,16 @@ impl<P: Render> Tap<P> {
                 continue;
             }
             for output in &mut self.outputs {
+                #[cfg(feature = "route-profile")]
+                output
+                    .input_frames
+                    .stamp(&output.producer, dst.len(), self.channels);
                 let written = output.producer.push_slice(dst);
                 if written < dst.len() {
+                    #[cfg(feature = "route-profile")]
+                    output
+                        .input_frames
+                        .dropped((dst.len() - written) / self.channels);
                     meters.dropped((dst.len() - written) / self.channels);
                 }
             }
@@ -594,7 +602,7 @@ impl<P: Render> Tap<P> {
 
 pub(super) struct Alternate {
     pub(super) index: usize,
-    other: ConsumerEntry,
+    pub(super) other: ConsumerEntry,
     gate: Arc<Gate>,
     inline: bool,
     standby_len: usize,
@@ -626,6 +634,14 @@ impl Alternate {
         {
             std::mem::swap(route, &mut self.other);
             self.inline = requested;
+            #[cfg(feature = "route-profile")]
+            {
+                route.input_frames.switches.fetch_add(1, Ordering::Relaxed);
+                self.other
+                    .input_frames
+                    .switches
+                    .fetch_add(1, Ordering::Relaxed);
+            }
             route.surplus_blocks = 0;
             retain_period(route, frames);
             // A short ramp suppresses a hard edge on timeline changes.
@@ -656,6 +672,17 @@ impl Alternate {
             self.gate
                 .surplus
                 .fetch_add(queued.saturating_sub(frames), Ordering::Relaxed);
+        }
+        #[cfg(feature = "route-profile")]
+        {
+            route.input_frames.standby.store(false, Ordering::Relaxed);
+            self.other
+                .input_frames
+                .standby
+                .store(true, Ordering::Relaxed);
+            self.other
+                .input_frames
+                .idle(self.other.consumer.occupied_len() / self.other.channels);
         }
         if self.inline || requested {
             retain_period(&mut self.other, frames);
@@ -976,7 +1003,10 @@ impl Plan {
                     continue;
                 };
                 let (producer, consumer) = HeapRb::<f32>::new(capacity).split();
-                let input_frames = Arc::new(AtomicUsize::new(0));
+                #[cfg(feature = "route-profile")]
+                let input_frames = route_profile::register(i, source, &r.to, true, capacity);
+                #[cfg(not(feature = "route-profile"))]
+                let input_frames = Arc::new(RoutePeriod::default());
                 outputs.push(RouteProducer {
                     producer,
                     input_frames: input_frames.clone(),
@@ -1081,7 +1111,7 @@ mod tests {
     }
     fn stream(capacity: usize) -> (RouteProducer, ConsumerEntry) {
         let (producer, consumer) = HeapRb::<f32>::new(capacity).split();
-        let input_frames = Arc::new(AtomicUsize::new(0));
+        let input_frames = Arc::new(RoutePeriod::default());
         (
             RouteProducer {
                 producer,

@@ -532,7 +532,10 @@ impl AudioEngine {
                 plan.config.virtual_devices.iter().any(|d| &d.name == name)
             });
             let (producer, consumer) = HeapRb::<f32>::new(capacity).split();
-            let input_frames = Arc::new(AtomicUsize::new(0));
+            #[cfg(feature = "route-profile")]
+            let input_frames = route_profile::register(i, &route.from, &route.to, false, capacity);
+            #[cfg(not(feature = "route-profile"))]
+            let input_frames = Arc::new(RoutePeriod::default());
             producers.insert(
                 i,
                 Ok(RouteProducer {
@@ -935,7 +938,7 @@ impl From<&crate::validate::ValidatedRoute> for RouteMixMeta {
 /// Consumer side of a per-route ring buffer.
 struct ConsumerEntry {
     consumer: HeapCons<f32>,
-    input_frames: Arc<AtomicUsize>,
+    input_frames: Arc<RoutePeriod>,
     channels: usize,
     surplus_blocks: u16,
     digital_loopback: bool,
@@ -974,6 +977,27 @@ fn route_capacity(
 // ─── Input stream ────────────────────────────────────────────────────────
 
 use crate::meter::StreamMeters;
+#[cfg(feature = "route-profile")]
+#[path = "route_profile.rs"]
+pub(crate) mod route_profile;
+#[cfg(feature = "route-profile")]
+type RoutePeriod = route_profile::Profile;
+#[cfg(not(feature = "route-profile"))]
+type RoutePeriod = AtomicUsize;
+
+macro_rules! timed_callback {
+    ($state:expr,$frames:expr,$time:expr,|$s:ident| $body:expr) => {{
+        #[cfg(feature = "route-profile")]
+        {
+            $state.profiled($frames, $time, |$s| $body)
+        }
+        #[cfg(not(feature = "route-profile"))]
+        {
+            let $s = $state;
+            $body
+        }
+    }};
+}
 
 fn stream_error(bank: &MeterBank, input: bool, err: cpal::Error) {
     match err.kind() {
@@ -990,7 +1014,7 @@ fn stream_error(bank: &MeterBank, input: bool, err: cpal::Error) {
 
 struct RouteProducer {
     producer: HeapProd<f32>,
-    input_frames: Arc<AtomicUsize>,
+    input_frames: Arc<RoutePeriod>,
 }
 
 impl RouteProducer {
@@ -1027,8 +1051,16 @@ impl InputState {
         for route in &mut self.producers {
             // Ring capacity, writes and reads are always multiples of channels.
             // A slow output can fill its own ring without blocking its siblings.
+            #[cfg(feature = "route-profile")]
+            route
+                .input_frames
+                .stamp(&route.producer, samples.len(), self.channels);
             let written = route.producer.push_slice(samples);
             if written < samples.len() {
+                #[cfg(feature = "route-profile")]
+                route
+                    .input_frames
+                    .dropped((samples.len() - written) / self.channels);
                 self.meters
                     .dropped((samples.len() - written) / self.channels);
             }
@@ -1092,8 +1124,13 @@ fn build_input_stream(
             let mut scratch = vec![0.; buffer_frames * channels];
             device.build_input_stream(
                 config,
-                move |data: &[$ty], _: &InputCallbackInfo| {
-                    state.begin().process_integer(data, &mut scratch)
+                move |data: &[$ty], _info: &InputCallbackInfo| {
+                    timed_callback!(
+                        state.begin(),
+                        data.len() / channels,
+                        route_profile::nanos(_info.timestamp().capture),
+                        |s| s.process_integer(data, &mut scratch)
+                    )
                 },
                 err_fn,
                 None,
@@ -1103,7 +1140,14 @@ fn build_input_stream(
     match sample_format {
         SampleFormat::F32 => device.build_input_stream(
             config,
-            move |data: &[f32], _: &InputCallbackInfo| state.begin().process(data),
+            move |data: &[f32], _info: &InputCallbackInfo| {
+                timed_callback!(
+                    state.begin(),
+                    data.len() / channels,
+                    route_profile::nanos(_info.timestamp().capture),
+                    |s| s.process(data)
+                )
+            },
             err_fn,
             None,
         ),
@@ -1202,6 +1246,8 @@ impl OutputState {
         }
         for route in &mut self.consumers {
             let queued = route.consumer.occupied_len() / route.channels;
+            #[cfg(feature = "route-profile")]
+            route.input_frames.output(queued);
             // Allow one jitter period, plus a partial burst for unequal periods.
             let input = route.input_frames.load(Ordering::Relaxed);
             let period = self.buffer_frames.max(frames).max(input);
@@ -1225,9 +1271,16 @@ impl OutputState {
             }
             if route.quiet_surplus(frames, tolerance == 0 && queued == reserve) {
                 route.recover(frames, frames);
+                #[cfg(feature = "route-profile")]
+                route.input_frames.quiet(frames);
                 self.meters.trimmed(frames);
             } else if queued > reserve + tolerance {
                 route.recover(queued - reserve, frames);
+                #[cfg(feature = "route-profile")]
+                route
+                    .input_frames
+                    .excess
+                    .fetch_add(queued - reserve, Ordering::Relaxed);
                 self.meters.trimmed(queued - reserve);
             }
         }
@@ -1250,6 +1303,13 @@ impl OutputState {
                 continue;
             }
             let (first, second) = route.consumer.as_slices();
+            #[cfg(feature = "route-profile")]
+            route.input_frames.read(
+                &route.consumer,
+                route.channels,
+                (first, second),
+                data.len() / self.channels,
+            );
             let mut dst = &mut *data;
             for src in [first, second] {
                 let frames = (src.len() / route.channels).min(dst.len() / self.channels);
@@ -1288,6 +1348,8 @@ impl OutputState {
             complete &= remaining == 0;
             // An output may start before its source has delivered any audio.
             if remaining >= self.channels && route.input_frames.load(Ordering::Relaxed) != 0 {
+                #[cfg(feature = "route-profile")]
+                route.input_frames.short(remaining / self.channels);
                 self.meters.starved(remaining / self.channels);
             }
             route
@@ -1360,12 +1422,17 @@ fn build_output_stream(
             let mut scratch = vec![0.; buffer_frames.max(1) * channels];
             device.build_output_stream(
                 config,
-                move |data: &mut [$ty], _: &OutputCallbackInfo| {
+                move |data: &mut [$ty], _info: &OutputCallbackInfo| {
                     if blocked() {
                         data.fill(<$ty as FromF32>::from_f32(0.));
                         return;
                     }
-                    state.begin().process_integer(data, &mut scratch)
+                    timed_callback!(
+                        state.begin(),
+                        data.len() / channels,
+                        route_profile::nanos(_info.timestamp().playback),
+                        |s| s.process_integer(data, &mut scratch)
+                    )
                 },
                 err_fn,
                 None,
@@ -1375,11 +1442,16 @@ fn build_output_stream(
     match sample_format {
         SampleFormat::F32 => device.build_output_stream(
             config,
-            move |data: &mut [f32], _: &OutputCallbackInfo| {
+            move |data: &mut [f32], _info: &OutputCallbackInfo| {
                 if blocked() {
                     data.fill(0.);
                 } else {
-                    state.begin().process(data)
+                    timed_callback!(
+                        state.begin(),
+                        data.len() / channels,
+                        route_profile::nanos(_info.timestamp().playback),
+                        |s| s.process(data)
+                    )
                 }
             },
             err_fn,
@@ -1456,7 +1528,7 @@ mod callback_tests {
         let outputs = (0..count)
             .map(|_| {
                 let (producer, consumer) = HeapRb::new(32).split();
-                let input_frames = Arc::new(AtomicUsize::new(0));
+                let input_frames = Arc::new(RoutePeriod::default());
                 input.producers.push(RouteProducer {
                     producer,
                     input_frames: input_frames.clone(),

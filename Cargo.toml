@@ -9,6 +9,9 @@ readme = "README.md"
 keywords = ["audio", "routing", "cpal", "tui", "mixer"]
 categories = ["command-line-utilities", "multimedia::audio"]
 
+[features]
+route-profile = []
+
 [build-dependencies]
 cc = "1"
 
