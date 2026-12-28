@@ -1250,3 +1250,46 @@ fn static_output_fx_require_a_new_loader_and_a_pinned_scene_cannot_go_dry() {
     assert!(p.call("config.reload", &json!({})).is_err());
     assert_eq!(p.config().unwrap().output_fx["phones"].id, "post");
 }
+
+#[test]
+fn disconnected_input_keeps_scene_and_restores_saved_device() {
+    let (_tmp, mut p) = init();
+    put(&mut p, "main.luau", "return {}");
+    put(
+        &mut p,
+        "presets/single.luau",
+        r#"
+        return {scene_only=true,params={mic={type="device",direction="input",default="mic",
+          disconnected="@none",choices={{id="@none",label="None"}}}},
+          build=function(ctx,p)
+            local g=ctx:graph({})
+            g:route("music","id:music","id:out",{channels={{1,1}}})
+            if p.mic~="@none" then g:route("send","id:"..p.mic,"id:out",{channels={{1,1}}}) end
+            return g
+          end}
+    "#,
+    );
+    p.call("config.reload", &json!({})).unwrap();
+    p.call("preset.apply", &json!({"id":"single"})).unwrap();
+    let mut graph = p.snapshot()["graph"].clone();
+    graph["node_patch"] = json!(true);
+    p.call("scene.save", &json!({"id":"saved","overlay":graph}))
+        .unwrap();
+    p.call("scene.apply", &json!({"id":"saved"})).unwrap();
+    assert!(
+        !p.snapshot()["presets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v["id"] == "single")
+    );
+    p.inventory(&json!({"all":[]})).unwrap();
+    assert_eq!(p.snapshot()["params"]["mic"], "@none");
+    assert_eq!(p.snapshot()["routes"].as_array().unwrap().len(), 1);
+    p.call("scene.save", &json!({"id":"saved","overwrite":true}))
+        .unwrap();
+    p.inventory(&json!({"all":[{"name":"Mic","id":"mic","maxInputChannels":1}]}))
+        .unwrap();
+    assert_eq!(p.snapshot()["params"]["mic"], "mic");
+    assert_eq!(p.snapshot()["routes"].as_array().unwrap().len(), 2);
+}

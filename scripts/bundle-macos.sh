@@ -38,7 +38,9 @@ cp "$root/assets/AppIcon.icns" "$menu/Contents/Resources/"
 mkdir -p "$app/Contents/Frameworks" "$menu/Contents/Frameworks"
 dylib="$app/Contents/Frameworks/libspecbleach.dylib"
 sh "$root/scripts/build-denoise.sh" "$dylib"
-codesign --force --options runtime --timestamp=none --sign "${CODE_SIGN_IDENTITY:--}" "$dylib"
+timestamp=--timestamp=none
+if [ "${AUDIOROUTER_NO_TIMESTAMP:-1}" = 0 ]; then timestamp=--timestamp; fi
+codesign --force --options runtime "$timestamp" --sign "${CODE_SIGN_IDENTITY:--}" "$dylib"
 cp "$dylib" "$menu/Contents/Frameworks/"
 cp "$root/vendor/libspecbleach/LICENSE" "$app/Contents/Resources/libspecbleach-LICENSE.txt"
 cp "$root/vendor/libspecbleach/thirdparty/pffft/LICENSE.txt" "$app/Contents/Resources/pffft-LICENSE.txt"

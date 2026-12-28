@@ -877,6 +877,18 @@ impl Policy {
             "scene.save" => {
                 selected(s)?;
                 let mut data = json!({"preset":s["preset"],"version":1,"params":s["params"]});
+                for field in s["form"].as_array().into_iter().flatten() {
+                    if field["disconnected"] == "@none"
+                        && field["value"] == "@none"
+                        && field["disconnected_id"].is_string()
+                    {
+                        data["params"][text(field, "id")?] = field["disconnected_id"].clone();
+                    }
+                }
+                ensure!(
+                    s["patch_suspended"] != true || a.get("overlay").is_none(),
+                    "cannot replace disconnected wiring"
+                );
                 let fx = overlay::current_fx(&m, s)?;
                 if fx.is_object() {
                     data["version"] = json!(2);

@@ -1504,11 +1504,18 @@ impl Dashboard {
                     })
                     .child(folds::card(
                         summary,
-                        self.internal
-                            .as_ref()
-                            .and_then(|_| self.layout.names.get(&self.node_scope(&name)))
-                            .cloned()
-                            .unwrap_or_else(|| info.title.clone()),
+                        {
+                            #[cfg(target_os = "macos")]
+                            let title = self
+                                .internal
+                                .as_ref()
+                                .and_then(|_| self.layout.names.get(&self.node_scope(&name)))
+                                .cloned()
+                                .unwrap_or_else(|| info.title.clone());
+                            #[cfg(not(target_os = "macos"))]
+                            let title = info.title.clone();
+                            title
+                        },
                         z,
                     ));
                 // These are read-only anchors. Dragging a cable to the folded

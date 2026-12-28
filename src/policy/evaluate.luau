@@ -131,9 +131,26 @@ return function(main,presets,scenes,roles,inventory,selection,live,patch,preview
         table.insert(sceneList,{id=id,preset=s.preset})
     end
     table.sort(sceneList,function(a,b) return a.id<b.id end)
+    -- A template with one saved scene can also be the target of an old selection.
+    local templates={}
+    for _,entry in ipairs(sceneList) do
+        if presets[entry.preset].scene_only then
+            templates[entry.preset]=templates[entry.preset] and true or entry.id
+        end
+    end
+    if next(templates) then
+        local visible={}
+        for _,entry in ipairs(list) do
+            if not templates[entry.id] then table.insert(visible,entry) end
+        end
+        list=visible
+    end
     local chosen=selection
     if not chosen.preset and not chosen.scene and main.select then chosen=main.select(ctx) end
     if type(chosen)=="string" then chosen=ctx:preset(chosen) end
+    if not chosen.scene and type(templates[chosen.preset])=="string" then
+        chosen=ctx:scene(templates[chosen.preset])
+    end
     local scene=chosen.scene and assert(scenes[chosen.scene],"unknown scene")
     local id=scene and scene.preset or chosen.preset
     local result={presets=list,scenes=sceneList,preset=id,scene=chosen.scene,reason=chosen.reason}
@@ -228,6 +245,13 @@ return function(main,presets,scenes,roles,inventory,selection,live,patch,preview
         elseif f.type=="matrix" then matrix(v,f)
         elseif f.type=="device" then assert(type(v)=="string","expected device id")
         else error("unknown parameter type "..tostring(f.type)) end
+        if f.type=="device" and f.disconnected=="@none" and patch[k]==nil and v~="@none" then
+            local d=ctx:device(v)
+            if not d or d.unavailable then
+                field.disconnected_id=v
+                v="@none"
+            end
+        end
         values[k]=v
         field.saved=scene~=nil and scene.params~=nil and scene.params[k]~=nil
         field.id=k;field.value=v;field.source=source;field.label=f.label or k

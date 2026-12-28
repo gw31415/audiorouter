@@ -383,6 +383,9 @@ pub(super) fn restore_nodes(model: &Model, s: &mut Value, expanded: &mut usize) 
     *expanded += serde_json::to_vec(data)?.len();
     ensure!(*expanded <= 1024 * 1024, "node patch expansion too large");
     let patch: NodePatch = serde_json::from_value(data.clone())?;
+    if s["patch_suspended"] == true {
+        return Ok(());
+    }
     if s["reason"] == "scene_topology_unavailable" || s["reason"] == "scene_output_unconfirmed" {
         ensure!(
             s["graph"]["routes"] == json!([]),
@@ -529,6 +532,49 @@ fn wait(s: &mut Value, reason: &str) {
     // no lease is acquired and no stale overlay route can run.
 }
 
+fn can_suspend_patch(s: &Value, edit: &Value) -> bool {
+    let patch = &edit["node_patch"];
+    if !patch.is_object()
+        || s["processors"] != json!([])
+        || !s["form"].as_array().is_some_and(|fields| {
+            fields.iter().any(|f| {
+                f["type"] == "device"
+                    && f["direction"] == "input"
+                    && f["disconnected"] == "@none"
+                    && f["value"] == "@none"
+            })
+        })
+    {
+        return false;
+    }
+    let Some(saved) = edit["routes"].as_array() else {
+        return false;
+    };
+    s["graph"]["routes"].as_array().is_some_and(|routes| {
+        routes.iter().all(|r| {
+            let mut matches = saved
+                .iter()
+                .enumerate()
+                .filter(|(_, old)| old["from"] == r["from"] && old["to"] == r["to"]);
+            let Some((i, old)) = matches.next() else {
+                return false;
+            };
+            let slot = &patch["inputs"][i];
+            matches.next().is_none()
+                && slot["from"] == r["from"]
+                && slot["to"] == r["to"]
+                && slot["fx"]["mode"] == "dry"
+                && patch["output_fx"][r["to"].as_str().unwrap_or("")]["mode"] == "dry"
+                && ["from_channels", "to_channels", "mute", "gain_db"]
+                    .iter()
+                    .all(|k| old[*k] == r[*k])
+                && !["from", "to"]
+                    .iter()
+                    .any(|k| edit["limiters"][r[*k].as_str().unwrap_or("")] == true)
+        })
+    })
+}
+
 pub(super) fn restore(model: &Model, inventory: &Value, s: &mut Value) -> Result<()> {
     let Some(edit) = current(model, s)? else {
         return Ok(());
@@ -554,6 +600,12 @@ pub(super) fn restore(model: &Model, inventory: &Value, s: &mut Value) -> Result
     );
     // This comparison is a stale-edit check, never a source of authority.
     if text(&edit, "base")? != signature(s) {
+        // A disconnected input may leave independent dry paths. Never start
+        // a new route or bypass a saved effect, mute or channel assignment.
+        if can_suspend_patch(s, &edit) {
+            s["patch_suspended"] = json!(true);
+            return Ok(());
+        }
         wait(s, "scene_topology_unavailable");
         return Ok(());
     }
