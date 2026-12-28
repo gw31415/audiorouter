@@ -42,6 +42,19 @@ fn signature(s: &Value) -> String {
         routes,
         processors
     ]);
+    if s["routes"]
+        .as_array()
+        .is_some_and(|rs| rs.iter().any(|r| r.get("composite").is_some()))
+    {
+        structure.as_array_mut().unwrap().push(json!(
+            s["routes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|r| json!([r["composite"]["id"], r["composite"]["ref"]]))
+                .collect::<Vec<_>>()
+        ));
+    }
     // Luau table iteration order can change with each VM.
     structure.sort_all_objects();
     files::hash(&structure.to_string())
@@ -75,12 +88,17 @@ pub(super) fn save(
             }
         }
         ensure!(
-            s["processors"].as_array().is_some_and(|p| !p.is_empty()),
+            s["processors"].as_array().is_some_and(|p| !p.is_empty())
+                || s["routes"]
+                    .as_array()
+                    .is_some_and(|rs| rs.iter().any(|r| r["composite"].is_object())),
             "processor required for scene wiring"
         );
         let base = previous
             .as_ref()
-            .map_or_else(|| json!(signature(s)), |v| v["base"].clone());
+            .and_then(|v| v.get("base"))
+            .cloned()
+            .unwrap_or_else(|| json!(signature(s)));
         let cfg: Config = serde_json::from_value(graph.clone())?;
         let limiters: BTreeMap<_, _> = cfg
             .devices
@@ -93,8 +111,16 @@ pub(super) fn save(
             })
             .map(|dev| (&dev.name, dev.limiter))
             .collect();
+        // Keep definitions and controls in the pinned preset. Scene wiring
+        // only records which instance was on each cable.
+        let mut routes = json!(cfg.routes);
+        for route in routes.as_array_mut().unwrap() {
+            if let Some(fx) = route.as_object_mut().unwrap().remove("composite") {
+                route["composite_id"] = fx["id"].clone();
+            }
+        }
         scene["overlay"] =
-            json!({"base":base,"engine":cfg.engine,"routes":cfg.routes,"limiters":limiters});
+            json!({"base":base,"engine":cfg.engine,"routes":routes,"limiters":limiters});
     } else if let Some(mut saved) = previous {
         if let Some(limiters) = saved["limiters"].as_object_mut() {
             let cfg: Config = serde_json::from_value(s["graph"].clone())?;
@@ -147,7 +173,10 @@ pub(super) fn restore(model: &Model, inventory: &Value, s: &mut Value) -> Result
     }
     let base = s["routes"].as_array().unwrap();
     let processors = s["processors"].as_array().unwrap();
-    ensure!(!processors.is_empty(), "missing scene processor");
+    ensure!(
+        !processors.is_empty() || base.iter().any(|r| r["composite"].is_object()),
+        "missing scene processor"
+    );
     let mut graph = s["graph"].clone();
     graph["engine"] = edit["engine"].clone();
     graph["routes"] = edit["routes"].clone();
@@ -156,11 +185,20 @@ pub(super) fn restore(model: &Model, inventory: &Value, s: &mut Value) -> Result
     let mut matched = BTreeSet::new();
     let mut unsafe_output = false;
     for (i, r) in routes.as_array_mut().unwrap().iter_mut().enumerate() {
-        if let Some((n, orig)) = base
-            .iter()
-            .enumerate()
-            .find(|(n, o)| !matched.contains(n) && o["from"] == r["from"] && o["to"] == r["to"])
-        {
+        let stored = &edit["routes"][i];
+        ensure!(
+            stored.get("composite").is_none(),
+            "scene cannot define composite"
+        );
+        if let Some((n, orig)) = base.iter().enumerate().find(|(n, o)| {
+            !matched.contains(n)
+                && o["from"] == r["from"]
+                && o["to"] == r["to"]
+                && o["composite"]["id"] == stored["composite_id"]
+        }) {
+            if let Some(fx) = s["graph"]["routes"][n].get("composite") {
+                r["composite"] = fx.clone();
+            }
             matched.insert(n);
             r["id"] = orig["id"].clone();
             r["bindings"] = orig["bindings"].clone();
@@ -170,6 +208,14 @@ pub(super) fn restore(model: &Model, inventory: &Value, s: &mut Value) -> Result
                 }
             }
         } else {
+            ensure!(
+                stored.get("composite_id").is_none()
+                    && !base.iter().enumerate().any(|(n, o)| !matched.contains(&n)
+                        && o["from"] == r["from"]
+                        && o["to"] == r["to"]
+                        && o["composite"].is_object()),
+                "scene cannot replace composite"
+            );
             for side in ["from", "to"] {
                 if base.iter().any(|o| o[side] == r[side]) {
                     continue;

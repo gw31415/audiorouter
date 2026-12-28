@@ -8,6 +8,7 @@ use std::{
 };
 #[cfg(target_os = "macos")]
 pub mod native_menu;
+pub use audiorouter_core::composite;
 pub mod policy;
 pub mod virtual_config;
 pub const LIMIT: u64 = 4 * 1024 * 1024;

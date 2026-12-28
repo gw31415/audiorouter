@@ -104,6 +104,8 @@ fn default_buffer_size() -> u32 {
 /// channel numbers**.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct RouteConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub composite: Option<Box<crate::composite::Instance>>,
     pub from: String,
     pub to: String,
     pub from_channels: Vec<usize>,

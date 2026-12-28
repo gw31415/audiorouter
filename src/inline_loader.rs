@@ -464,6 +464,31 @@ pub(crate) fn load(
     if builtin_mix(uid, driver_bundle_id) {
         return signed_mix_driver().then_some(Processor::Loopback);
     }
+    load_verified(uid, driver_bundle_id, rate, channels, max_frames, None)
+}
+// A signed update is not by itself evidence that the fixed real-time profile
+// and latency were tested. Keep the existing Inline policy independent.
+pub(crate) fn load_composite_voice(max_frames: u32) -> Option<Processor> {
+    load_verified(
+        "Koe_UID",
+        crate::distribution::mac::EFFECT_DRIVER,
+        48000,
+        1,
+        max_frames,
+        Some(&[
+            "dbf81dfeb5415c453842dc7b306e4cc047d8a3c4107895ab122445c391781d72",
+            "b5b64cbcee23aa63ab253ec2234f7f05b24c8b73a102693654fa4c2511d0abf7",
+        ]),
+    )
+}
+fn load_verified(
+    uid: &str,
+    driver_bundle_id: &str,
+    rate: u32,
+    channels: u32,
+    max_frames: u32,
+    expected: Option<&[&str]>,
+) -> Option<Processor> {
     let policy = role(uid)?;
     if policy.driver != driver_bundle_id
         || policy.rate != rate
@@ -488,6 +513,9 @@ pub(crate) fn load(
         return None;
     }
     let digest = clap_digest(&plist, uid, driver_bundle_id)?;
+    if expected.is_some_and(|v| !v.contains(&digest.as_str())) {
+        return None;
+    }
     let tmp = verified_bundle(app, &digest, &req)?;
     Effect::open(tmp, max_frames).map(Processor::Clap)
 }

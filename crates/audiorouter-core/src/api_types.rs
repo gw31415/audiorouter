@@ -378,6 +378,7 @@ mod tests {
 
     fn route(from: &str, to: &str) -> RouteConfig {
         RouteConfig {
+            composite: None,
             from: from.to_string(),
             to: to.to_string(),
             from_channels: vec![1, 2],

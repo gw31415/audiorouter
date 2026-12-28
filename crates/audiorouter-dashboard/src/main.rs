@@ -306,11 +306,13 @@ fn execute(op: &str, args: Value, rev: Value, devices: &Value) -> Result<Update,
         {
             return Err("配線が変わりました。もう一度選択してください。".into());
         }
+        view::route_fx::preserve(&context["base"], &args["graph"])?;
         let validated = rpc(
             "graph.validate",
             json!({"graph":args["graph"]}),
             rev.clone(),
         )?;
+        view::route_fx::preserve(&context["base"], &validated["data"])?;
         args["graph"] = validated["data"].clone();
     }
     let manual = args.as_object_mut().and_then(|a| a.remove("_manual_graph"));
@@ -338,6 +340,7 @@ fn execute(op: &str, args: Value, rev: Value, devices: &Value) -> Result<Update,
     }
     if let Some(id) = r["data"].get("plan_id") {
         if let Some(context) = &edit {
+            view::route_fx::preserve(&context["base"], &r["data"]["preview"])?;
             return Ok(Update::Plan(
                 id.clone(),
                 strval(&context["summary"]).into(),

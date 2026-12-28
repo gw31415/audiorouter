@@ -9,6 +9,8 @@ the same local service. Closing the dashboard leaves audio running.
 - Manage devices from one dashboard. On macOS, install VirtualMix for virtual mixes,
   AppCapture for app inputs and Koe for voice processing.
 
+See [the 0.11 guide](design/graph/USAGE.md) for patchbay groups, reusable input effects, publishing to VirtualMix and the optional CLAP bundles.
+
 ## Install on macOS
 
 Starting with version 0.10, AudioRouter supports Apple Silicon Macs running macOS 15 or later. To install, run

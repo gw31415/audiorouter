@@ -284,7 +284,8 @@ impl Dashboard {
             .zip(list(&r["to_channels"]))
             .map(|(a, b)| format!("{a} → {b}"))
             .collect::<Vec<_>>();
-        json!({"target":[id,r["from"],r["to"],r["from_channels"],r["to_channels"],s["selection_generation"],self.data()["inventory_generation"],target,route["bindings"],i],
+        json!({"target":[id,r["from"],r["to"],r["from_channels"],r["to_channels"],s["selection_generation"],self.data()["inventory_generation"],target,route["bindings"],i,r["composite"]],
+          "fx":route_fx::details(graph, r).unwrap_or_default(),
           "name":format!("{} → {}",self.device_label(strval(&r["from"])),self.device_label(strval(&r["to"]))),
           "status":self.route_label(i),"gain":value,"min":f["min"].as_f64().unwrap_or(-60.),"max":f["max"].as_f64().unwrap_or(20.),"step":f["step"].as_f64().unwrap_or(0.5),
           "mute":self.live.mutes.value(id).unwrap_or(r["mute"]==true),"gainEnabled":access.gain.is_none(),"muteEnabled":access.mute.is_none(),

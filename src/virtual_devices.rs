@@ -37,6 +37,12 @@ pub struct Registry {
     entries: BTreeMap<String, Identity>,
     #[serde(skip)]
     preserved: BTreeSet<String>,
+    #[cfg(target_os = "macos")]
+    #[serde(skip)]
+    expected_previous: Option<Vec<u8>>,
+    // An ambiguous HAL write must leave its durable intent for reconciliation.
+    #[serde(skip)]
+    pub(crate) write_attempted: std::cell::Cell<bool>,
 }
 #[derive(Clone, Serialize, Deserialize)]
 struct Identity {
@@ -56,6 +62,19 @@ fn uid(uuid: &[u8; 16], original: bool) -> String {
     format!("{prefix}{:032x}", u128::from_be_bytes(*uuid))
 }
 impl Registry {
+    fn expect_previous(&mut self, previous: Option<&(Registry, ValidatedConfig)>) -> AnyResult<()> {
+        #[cfg(target_os = "macos")]
+        {
+            self.expected_previous = Some(match previous {
+                Some((registry, plan)) => mac::packet(registry, plan)?,
+                None => self.owner.to_vec(),
+            });
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = previous;
+        Ok(())
+    }
+
     // The configuration and registry format stay portable. Import only
     // machine-local, explicitly observed UIDs, never names or timestamps.
     pub fn read(dir: &Path, data: Value) -> AnyResult<Self> {
@@ -256,7 +275,7 @@ mod mac {
         (status == 0 && size == 4 && id != 0 && advertises(id, LIST)).then_some(id)
     }
 
-    fn packet(registry: &Registry, plan: &ValidatedConfig) -> Result<Vec<u8>, AppError> {
+    pub(super) fn packet(registry: &Registry, plan: &ValidatedConfig) -> Result<Vec<u8>, AppError> {
         let key = registry.owner;
         let mut bytes = key.to_vec();
         for dev in &plan.config.virtual_devices {
@@ -334,7 +353,7 @@ mod mac {
 
     // On a failed stream open restore just this file's previous declarations.
     #[derive(Default)]
-    pub struct Change(Option<(u32, Vec<u8>)>);
+    pub struct Change(Option<Update>);
     impl Change {
         pub fn commit(mut self) {
             self.0 = None;
@@ -342,12 +361,21 @@ mod mac {
     }
     impl Drop for Change {
         fn drop(&mut self) {
-            if let Some((id, bytes)) = self.0.take()
-                && let Err(e) = write(id, &bytes)
-            {
-                tracing::error!("could not restore virtual devices: {e}");
+            if let Some(update) = self.0.take() {
+                if !matches_table(update.id, &update.new) {
+                    tracing::error!("virtual device owner table changed; skipping rollback");
+                } else if let Err(e) = write(update.id, &update.old) {
+                    tracing::error!("could not restore virtual devices: {e}");
+                }
             }
         }
+    }
+
+    fn matches_table(id: u32, expected: &[u8]) -> bool {
+        plugin() == Some(id)
+            && data_property(id, LIST, MAX * RECORD)
+                .and_then(|table| previous(expected[..8].try_into().ok()?, &table).ok())
+                .is_some_and(|current| current == expected)
     }
 
     struct Update {
@@ -359,7 +387,9 @@ mod mac {
     fn prepare(path: &Registry, plan: &ValidatedConfig) -> Result<Option<Update>, AppError> {
         let devices = &plan.config.virtual_devices;
         let Some(id) = plugin() else {
-            return if devices.is_empty() {
+            return if devices.is_empty()
+                && path.expected_previous.as_ref().is_none_or(|v| v.len() == 8)
+            {
                 Ok(None)
             } else {
                 Err(AppError::runtime(INSTALL))
@@ -370,6 +400,27 @@ mod mac {
             .ok_or_else(|| AppError::runtime("cannot read VirtualMix.driver device list"))?;
         let old = previous(key, &table)?;
         let new = packet(path, plan)?;
+        // A normal restore can repopulate an empty owner table. A transaction
+        // may only replace its captured predecessor, or observe its own result.
+        let predecessor = path.expected_previous.as_deref().unwrap_or(&key);
+        if old != new && old != predecessor {
+            return Err(AppError::runtime("conflict: virtual owner table changed"));
+        }
+        for record in table.as_chunks::<RECORD>().0 {
+            if record[..8] != key
+                && [predecessor, &new].iter().any(|bytes| {
+                    bytes[8..]
+                        .as_chunks::<RECORD>()
+                        .0
+                        .iter()
+                        .any(|ours| ours[144..] == record[144..])
+                })
+            {
+                return Err(AppError::runtime(
+                    "conflict: a virtual UID belongs to another owner",
+                ));
+            }
+        }
         // Never create a duplicate while the former driver still publishes
         // this identity. The same check protects a hidden microphone writer.
         for dev in devices {
@@ -484,8 +535,21 @@ mod mac {
         };
         let mut change = Change::default();
         if new != old {
-            write(id, &new)?;
-            change.0 = Some((id, old));
+            if !matches_table(id, &old) {
+                return Err(AppError::runtime(
+                    "conflict: virtual table changed before publication",
+                ));
+            }
+            path.write_attempted.set(true);
+            if let Err(e) = write(id, &new) {
+                path.write_attempted.set(!matches_table(id, &old));
+                return Err(e);
+            }
+            change.0 = Some(Update {
+                id,
+                old,
+                new: new.clone(),
+            });
         }
         // HAL publishes inventory asynchronously after PropertiesChanged.
         // Wait only on the control thread, never on a device's I/O thread.
@@ -505,6 +569,9 @@ mod mac {
                 }
                 std::thread::sleep(Duration::from_millis(5));
             }
+        }
+        if !matches_table(id, &new) {
+            return Err(AppError::runtime("conflict: virtual table readback failed"));
         }
         Ok(change)
     }
@@ -670,5 +737,416 @@ mod registry_tests {
         r.reconcile(&[]).unwrap();
         r.reconcile(&[("desk".into(), "New".into())]).unwrap();
         assert_ne!(r.uuid("New").unwrap(), old);
+    }
+}
+
+// One daemon writer holds the control thread across this transaction. Every
+// path is fixed here, never supplied by a journal. A stage means "about to
+// apply": the current target alone may already have its new bytes on disk.
+pub(crate) mod publication {
+    use super::*;
+    use anyhow::Result;
+    use sha2::{Digest, Sha256};
+    use std::{fs, path::PathBuf};
+
+    const NAME: &str = "virtual-publication.json";
+    pub fn pending(dir: &Path) -> Result<bool> {
+        match fs::symlink_metadata(dir.join(NAME)) {
+            Ok(_) => Ok(true),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e.into()),
+        }
+    }
+    pub fn read(path: &Path) -> Result<Option<String>> {
+        match fs::symlink_metadata(path) {
+            Ok(info) => {
+                ensure!(
+                    info.is_file(),
+                    "conflict: invalid publication file {}",
+                    path.display()
+                );
+                Ok(Some(fs::read_to_string(path)?))
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+    fn digest(value: &str) -> String {
+        format!("{:x}", Sha256::digest(value.as_bytes()))
+    }
+    #[derive(Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Target {
+        old: Option<String>,
+        next: Option<String>,
+        old_hash: Option<String>,
+        next_hash: Option<String>,
+    }
+    impl Target {
+        fn new(old: Option<String>, next: Option<String>) -> Self {
+            Self {
+                old_hash: old.as_deref().map(digest),
+                next_hash: next.as_deref().map(digest),
+                old,
+                next,
+            }
+        }
+        fn valid(&self) -> bool {
+            self.old.as_deref().map(digest) == self.old_hash
+                && self.next.as_deref().map(digest) == self.next_hash
+        }
+    }
+    #[derive(Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub struct Journal {
+        schema: u8,
+        root: PathBuf,
+        owner: [u8; 8],
+        request_id: String,
+        expected: BTreeMap<String, String>,
+        files: [Target; 3],
+        stage: usize,
+        dsp_only: bool,
+    }
+    impl Journal {
+        pub fn prepare(
+            dir: &Path,
+            root: &Path,
+            request: Option<&str>,
+            dsp_only: bool,
+            source: (Option<String>, String),
+            registry: (Option<Vec<u8>>, String),
+            policy: (Option<String>, Option<String>),
+        ) -> Result<Self> {
+            let saved: Value = serde_json::from_str(&registry.1)?;
+            let reg = Registry::read(dir, saved)?;
+            let journal = Self {
+                schema: 1,
+                root: root.canonicalize()?,
+                owner: reg.owner,
+                request_id: match request {
+                    Some(s) => s.to_owned(),
+                    None => format!("{:032x}", u128::from_be_bytes(random()?)),
+                },
+                expected: reg
+                    .entries
+                    .iter()
+                    .map(|(id, e)| (id.clone(), reg.full_uid(&e.uuid)))
+                    .collect(),
+                files: [
+                    Target::new(source.0, Some(source.1)),
+                    Target::new(
+                        registry.0.map(String::from_utf8).transpose()?,
+                        Some(registry.1),
+                    ),
+                    Target::new(policy.0, policy.1),
+                ],
+                stage: 0,
+                dsp_only,
+            };
+            ensure!(!pending(dir)?, "conflict: pending virtual publication");
+            journal.check(dir, root)?;
+            journal.plan(dir)?;
+            // Never replace another writer's intent in the check/create gap.
+            use std::io::Write;
+            let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+            tmp.write_all(&serde_json::to_vec(&journal)?)?;
+            tmp.as_file().sync_all()?;
+            tmp.persist_noclobber(dir.join(NAME))?;
+            #[cfg(unix)]
+            fs::File::open(dir)?.sync_all()?;
+            Ok(journal)
+        }
+        pub fn load(dir: &Path, root: &Path) -> Result<Option<Self>> {
+            let Some(raw) = read(&dir.join(NAME))? else {
+                return Ok(None);
+            };
+            let journal: Self = serde_json::from_str(&raw)
+                .context("conflict: invalid virtual publication journal")?;
+            journal.check(dir, root)?;
+            Ok(Some(journal))
+        }
+        fn paths(&self, dir: &Path) -> [PathBuf; 3] {
+            [
+                self.root.join("virtual.toml"),
+                dir.join("virtual-registry.json"),
+                dir.join("accepted.json"),
+            ]
+        }
+        fn sync(&self, dir: &Path) -> Result<()> {
+            crate::daemon::atomic(&dir.join(NAME), &serde_json::to_vec(self)?)
+        }
+        fn check(&self, dir: &Path, root: &Path) -> Result<()> {
+            ensure!(
+                self.schema == 1
+                    && self.stage <= 4
+                    && self.root == root.canonicalize()?
+                    && self.owner != [0; 8]
+                    && !self.request_id.is_empty()
+                    && self.files.iter().all(Target::valid),
+                "conflict: invalid virtual publication journal or root"
+            );
+            for (index, path) in self.paths(dir).iter().enumerate() {
+                let current = read(path)?;
+                let file = &self.files[index];
+                ensure!(
+                    (self.stage <= index + 1 && current == file.old)
+                        || (self.stage >= index + 1 && current == file.next),
+                    "conflict: external change to {}",
+                    path.display()
+                );
+            }
+            Ok(())
+        }
+        pub fn source(&self) -> Result<&str> {
+            self.files[0]
+                .next
+                .as_deref()
+                .context("conflict: missing publication source")
+        }
+        pub fn policy(&self) -> (Option<&str>, Option<&str>) {
+            (self.files[2].old.as_deref(), self.files[2].next.as_deref())
+        }
+        pub fn plan(&self, dir: &Path) -> Result<(Registry, ValidatedConfig)> {
+            let saved: Value =
+                serde_json::from_str(self.files[1].next.as_deref().context("missing registry")?)?;
+            ensure!(
+                saved["published"]["root"] == json!(self.root),
+                "conflict: wrong publication root"
+            );
+            let plan = crate::validate::validate_config(serde_json::from_value(
+                saved["published"]["config"].clone(),
+            )?)
+            .map_err(|errors| anyhow::anyhow!(errors.join("; ")))?;
+            let mut reg = Registry::read(dir, saved)?;
+            reg.validate(&plan.config)?;
+            ensure!(
+                reg.owner == self.owner
+                    && reg.entries.len() == self.expected.len()
+                    && reg
+                        .entries
+                        .iter()
+                        .all(|(id, e)| self.expected.get(id) == Some(&reg.full_uid(&e.uuid))),
+                "conflict: publication ownership or UID changed"
+            );
+            let file: File = toml::from_str(self.source()?)?;
+            let mut matching = reg.clone();
+            matching.reconcile_file(&file.virtual_devices)?;
+            ensure!(
+                file.engine == plan.config.engine
+                    && serde_json::to_value(matching)? == json!(reg)
+                    && file
+                        .virtual_devices
+                        .iter()
+                        .map(|d| &d.device)
+                        .eq(plan.config.virtual_devices.iter()),
+                "conflict: publication source and registry disagree"
+            );
+            let mut prior = None;
+            if let Some(old) = self.files[1].old.as_deref() {
+                let saved: Value = serde_json::from_str(old)?;
+                let previous = Registry::read(dir, saved.clone())?;
+                ensure!(
+                    previous.owner == self.owner,
+                    "conflict: publication owner changed"
+                );
+                if !previous.entries.is_empty() {
+                    ensure!(
+                        saved["published"]["root"] == json!(self.root),
+                        "conflict: previous publication root changed"
+                    );
+                    let old_plan = crate::validate::validate_config(serde_json::from_value(
+                        saved["published"]["config"].clone(),
+                    )?)
+                    .map_err(|errors| anyhow::anyhow!(errors.join("; ")))?;
+                    previous.validate(&old_plan.config)?;
+                    prior = Some((previous, old_plan));
+                }
+            }
+            reg.expect_previous(prior.as_ref())?;
+            Ok((reg, plan))
+        }
+        pub fn hardware(&self) -> bool {
+            !self.dsp_only
+        }
+        pub fn advance(&mut self, dir: &Path, root: &Path) -> Result<()> {
+            self.check(dir, root)?;
+            ensure!(self.stage < 4, "publication already verified");
+            ensure!(
+                read(&dir.join(NAME))?.as_deref() == Some(serde_json::to_string(self)?.as_str()),
+                "conflict: publication journal changed"
+            );
+            self.stage += 1;
+            self.sync(dir)
+        }
+        pub fn finish(&mut self, dir: &Path, root: &Path) -> Result<()> {
+            self.check(dir, root)?;
+            if self.stage == 0 {
+                self.advance(dir, root)?;
+            }
+            while self.stage <= 3 {
+                self.write_target(dir, root)?;
+                self.advance(dir, root)?;
+            }
+            self.check(dir, root)?;
+            self.remove(dir)
+        }
+        fn write_target(&self, dir: &Path, root: &Path) -> Result<()> {
+            self.check(dir, root)?;
+            ensure!(
+                read(&dir.join(NAME))?.as_deref() == Some(serde_json::to_string(self)?.as_str()),
+                "conflict: publication journal changed"
+            );
+            let i = self.stage - 1;
+            let path = &self.paths(dir)[i];
+            let target = &self.files[i];
+            if read(path)? != target.next {
+                let bytes = target
+                    .next
+                    .as_deref()
+                    .context("conflict: missing publication data")?;
+                ensure!(
+                    read(path)? == target.old,
+                    "conflict: publication target changed"
+                );
+                use std::io::Write;
+                let parent = path.parent().context("missing publication folder")?;
+                let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+                tmp.write_all(bytes.as_bytes())?;
+                tmp.as_file().sync_all()?;
+                self.check(dir, root)?;
+                if target.old.is_none() {
+                    tmp.persist_noclobber(path)?;
+                } else {
+                    ensure!(
+                        read(path)? == target.old,
+                        "conflict: publication target changed"
+                    );
+                    tmp.persist(path)?;
+                }
+                #[cfg(unix)]
+                fs::File::open(parent)?.sync_all()?;
+            }
+            ensure!(
+                read(path)? == target.next,
+                "conflict: publication readback failed"
+            );
+            Ok(())
+        }
+        pub fn cancel_before_hal(&self, dir: &Path, root: &Path) -> Result<()> {
+            self.check(dir, root)?;
+            ensure!(self.stage == 0, "publication has already started");
+            self.remove(dir)
+        }
+        fn remove(&self, dir: &Path) -> Result<()> {
+            let path = dir.join(NAME);
+            ensure!(
+                read(&path)?.as_deref() == Some(serde_json::to_string(self)?.as_str()),
+                "conflict: publication journal changed"
+            );
+            fs::remove_file(path)?;
+            #[cfg(unix)]
+            fs::File::open(dir)?.sync_all()?;
+            Ok(())
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn staged(dir: &Path) -> Journal {
+            let root = dir.join("config");
+            fs::create_dir(&root).unwrap();
+            let source =
+                "[[virtual_devices]]\nid='voice'\nname='Voice'\nchannels=1\ninput_only=true\n";
+            let file: File = toml::from_str(source).unwrap();
+            let mut registry = Registry::default();
+            registry.reconcile_file(&file.virtual_devices).unwrap();
+            let config = crate::config::Config {
+                engine: file.engine,
+                devices: vec![],
+                routes: vec![],
+                virtual_devices: file.virtual_devices.into_iter().map(|e| e.device).collect(),
+            };
+            let mut saved = json!(registry);
+            saved["published"] = json!({"config":config,"root":root.canonicalize().unwrap()});
+            fs::write(dir.join("accepted.json"), "old policy").unwrap();
+            Journal::prepare(
+                dir,
+                &root,
+                Some("request-1"),
+                false,
+                (None, source.into()),
+                (None, saved.to_string()),
+                (Some("old policy".into()), Some("new policy".into())),
+            )
+            .unwrap()
+        }
+
+        #[test]
+        fn restart_before_and_after_each_durable_write_reuses_reserved_uid() {
+            for cut in 0..=7 {
+                let dir = tempfile::tempdir().unwrap();
+                let dir = dir.path();
+                let root = dir.join("config");
+                let mut j = staged(dir);
+                let uid = j.expected["voice"].clone();
+                for step in 0..cut {
+                    if step % 2 == 0 {
+                        j.advance(dir, &root).unwrap();
+                    } else {
+                        j.write_target(dir, &root).unwrap();
+                    }
+                }
+                drop(j);
+                let mut loaded = Journal::load(dir, &root).unwrap().unwrap();
+                let (reg, plan) = loaded.plan(dir).unwrap();
+                assert_eq!(reg.device_uid("Voice").unwrap(), uid);
+                assert!(plan.config.virtual_devices[0].input_only);
+                loaded.finish(dir, &root).unwrap();
+                assert!(!pending(dir).unwrap());
+                assert_eq!(published_ids(dir, &root).unwrap()["voice"], uid);
+                assert_eq!(
+                    fs::read_to_string(dir.join("accepted.json")).unwrap(),
+                    "new policy"
+                );
+            }
+        }
+        #[test]
+        fn recovery_refuses_changed_files_roots_owners_and_corrupt_journal() {
+            for step in 0..=7 {
+                let dir = tempfile::tempdir().unwrap();
+                let dir = dir.path();
+                let root = dir.join("config");
+                let mut j = staged(dir);
+                for n in 0..step {
+                    if n % 2 == 0 {
+                        j.advance(dir, &root).unwrap();
+                    } else {
+                        j.write_target(dir, &root).unwrap();
+                    }
+                }
+                assert!(Journal::load(dir, dir).is_err());
+                let mut altered = serde_json::to_value(&j).unwrap();
+                altered["owner"] = json!([0, 0, 0, 0, 0, 0, 0, 0]);
+                fs::write(dir.join(NAME), altered.to_string()).unwrap();
+                assert!(Journal::load(dir, &root).is_err());
+                j.sync(dir).unwrap();
+                for path in j.paths(dir) {
+                    let prior = read(&path).unwrap();
+                    fs::write(&path, "external").unwrap();
+                    assert!(Journal::load(dir, &root).is_err());
+                    assert!(j.finish(dir, &root).is_err());
+                    assert_eq!(read(&path).unwrap().as_deref(), Some("external"));
+                    if let Some(prior) = prior {
+                        fs::write(path, prior).unwrap();
+                    } else {
+                        fs::remove_file(path).unwrap();
+                    }
+                }
+                assert!(pending(dir).unwrap());
+            }
+        }
     }
 }

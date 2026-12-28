@@ -50,7 +50,7 @@ fn path(root: &Path, name: &str) -> Result<PathBuf> {
         ensure!(
             matches!(
                 (dir, ext),
-                ("presets", "luau" | "toml") | ("scenes", "toml")
+                ("presets", "luau" | "toml") | ("scenes", "toml") | ("composites", "toml")
             ),
             "invalid path"
         );
@@ -85,7 +85,7 @@ pub fn collect(root: &Path) -> Result<Files> {
         }
     }
     let mut size = 0;
-    for dir in ["presets", "scenes"] {
+    for dir in ["presets", "scenes", "composites"] {
         let p = root.join(dir);
         if !p.exists() {
             continue;

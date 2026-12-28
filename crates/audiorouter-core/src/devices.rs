@@ -909,6 +909,7 @@ mod tests {
             routes: routes
                 .iter()
                 .map(|&(from, to)| crate::RouteConfig {
+                    composite: None,
                     from: from.into(),
                     to: to.into(),
                     from_channels: vec![1],

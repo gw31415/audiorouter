@@ -243,6 +243,35 @@ impl Policy {
     /// Called only by the publication transaction. Policy reload and rollback
     /// cannot adopt unpublished edits or resurrect a removed device.
     pub fn accept_virtuals(&mut self, text: &str) -> Result<(), String> {
+        self.apply_virtuals(text, true)
+    }
+    /// Prepare the same policy transition without advancing the live policy or
+    /// writing accepted.json. The publication journal owns the durable write.
+    pub fn prepare_virtuals(
+        &self,
+        text: &str,
+        accepted: Option<&str>,
+    ) -> Result<(Self, Option<String>)> {
+        ensure!(self.load_error.is_none(), "accepted configuration corrupt");
+        if let Some(old) = accepted {
+            let disk: Model = serde_json::from_str(old)?;
+            ensure!(
+                serde_json::to_value(&disk)? == serde_json::to_value(&self.model)?,
+                "conflict: accepted policy changed outside the daemon"
+            );
+        }
+        let mut candidate = self.clone();
+        candidate
+            .apply_virtuals(text, false)
+            .map_err(anyhow::Error::msg)?;
+        let bytes = if accepted.is_some() {
+            Some(serde_json::to_string(&candidate.model)?)
+        } else {
+            None
+        };
+        Ok((candidate, bytes))
+    }
+    fn apply_virtuals(&mut self, text: &str, persist: bool) -> Result<(), String> {
         if let Some(previous) = self.model.files.get("virtual.toml")
             && (previous == text
                 || (toml::from_str::<toml::Value>(previous)
@@ -260,7 +289,7 @@ impl Policy {
             return Err("accepted configuration corrupt".into());
         }
         // Preserve policy rollback history across device-only changes.
-        if self.state.join("accepted.json").exists() {
+        if persist && self.state.join("accepted.json").exists() {
             files::atomic(
                 &self.state.join("accepted.json"),
                 &serde_json::to_vec(&m).map_err(|e| e.to_string())?,

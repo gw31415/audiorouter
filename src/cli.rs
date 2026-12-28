@@ -132,7 +132,7 @@ fn parse(tokens: Vec<String>) -> Result<Value> {
 pub fn run(tokens: Vec<String>) -> Result<Value> {
     if tokens.iter().any(|s| s == "--help" || s == "-h") {
         println!(
-            "AudioRouter {}\n\naudiorouter [COMMAND [ACTION] [ID]] [--set KEY=VALUE] [--json]\naudiorouter rpc METHOD --input - [--if-revision N] [--request-id ID]\naudiorouter events [--since CURSOR] --ndjson\n\nSetup\n  audiorouter service enable --now\n  audiorouter config init\n  audiorouter device list --json\n  audiorouter virtual list --json\n  audiorouter config plan --json\n  audiorouter config reload\n  audiorouter preset form record --json\n  audiorouter preset apply record --set input_device=ENDPOINT_ID --set output_device=@auto\n  audiorouter route list\n  audiorouter scene save quiet\n\nOptions\n  --input FILE|-     read a JSON argument object\n  --stdin            read source from stdin\n  --set KEY=VALUE    typed assignment, repeatable\n  --dry-run          preview a supported operation without applying\n  --hash TOKEN       source.read hash for replacing or deleting a file\n  --if-revision N    reject stale edits\n  --request-id ID    deduplicate single requests (excludes events and watch)\n  --wait STAGE       accepted, applied, flowing [--timeout-ms N]\n  --json             one structured response, including errors\n  --ndjson           line-delimited watch output\n  --source           print raw source for view get or source read\n  --inventory FILE   simulated inventory for config test\n\nLocal: service status/start/stop/restart/enable/disable [--now], dashboard, tui\nUse schema --json for method arguments. Daemon methods:\n{}",
+            "AudioRouter {}\n\naudiorouter [COMMAND [ACTION] [ID]] [--set KEY=VALUE] [--json]\naudiorouter rpc METHOD --input - [--if-revision N] [--request-id ID]\naudiorouter events [--since CURSOR] --ndjson\n\nSetup\n  audiorouter composite plan|verify FILE --json\n  audiorouter service enable --now\n  audiorouter config init\n  audiorouter device list --json\n  audiorouter virtual list --json\n  audiorouter config plan --json\n  audiorouter config reload\n  audiorouter preset form record --json\n  audiorouter preset apply record --set input_device=ENDPOINT_ID --set output_device=@auto\n  audiorouter route list\n  audiorouter scene save quiet\n\nOptions\n  --input FILE|-     read a JSON argument object\n  --stdin            read source from stdin\n  --set KEY=VALUE    typed assignment, repeatable\n  --dry-run          preview a supported operation without applying\n  --hash TOKEN       source.read hash for replacing or deleting a file\n  --if-revision N    reject stale edits\n  --request-id ID    deduplicate single requests (excludes events and watch)\n  --wait STAGE       accepted, applied, flowing [--timeout-ms N]\n  --json             one structured response, including errors\n  --ndjson           line-delimited watch output\n  --source           print raw source for view get or source read\n  --inventory FILE   simulated inventory for config test\n\nLocal: service status/start/stop/restart/enable/disable [--now], dashboard, tui\nUse schema --json for method arguments. Daemon methods:\n{}",
             env!("APP_VERSION"),
             crate::daemon::operations().join("  ")
         );
@@ -141,6 +141,29 @@ pub fn run(tokens: Vec<String>) -> Result<Value> {
     if tokens.iter().any(|s| s == "--version" || s == "-V") {
         println!("audiorouter {}", env!("APP_VERSION"));
         return Ok(Value::Null);
+    }
+    if tokens.first().is_some_and(|s| s == "composite") {
+        ensure!(
+            matches!(tokens.len(), 3 | 4)
+                && matches!(tokens[1].as_str(), "plan" | "verify")
+                && tokens.get(3).is_none_or(|s| s == "--json"),
+            "usage: audiorouter composite plan|verify FILE [--json]"
+        );
+        let src = input(&tokens[2])?;
+        ensure!(src.len() <= 1024 * 1024, "definition too large");
+        let definition: audiorouter_core::composite::Definition = toml::from_str(&src)?;
+        let instance = audiorouter_core::composite::Instance {
+            id: definition.id.clone(),
+            definition,
+            values: Default::default(),
+        };
+        if tokens[1] == "verify" {
+            return verify_composite(instance);
+        }
+        use sha2::{Digest, Sha256};
+        return Ok(success(
+            json!({"id":instance.id,"revision":instance.definition.revision,"digest":format!("sha256:{:x}",Sha256::digest(src.as_bytes())),"plan":instance.compile()?}),
+        ));
     }
     let mut msg = parse(tokens)?;
     let op = msg["op"].as_str().unwrap().to_string();
@@ -351,4 +374,34 @@ mod tests {
         assert_eq!(req["args"]["set"], json!({"pitch":-2,"monitor":false}));
         assert_eq!(req["if_revision"], 9);
     }
+}
+
+// Exercise the actual signed loader on the CLI main thread. No streams,
+// device writes, daemon edits or configuration changes.
+fn verify_composite(instance: audiorouter_core::composite::Instance) -> Result<Value> {
+    let plan = instance.compile()?;
+    let delay = plan.latency;
+    let mut budget = 1 << 20;
+    let mut voices = 4;
+    let mut dsp = crate::composite::Prepared::prepare(plan, 15, &mut budget, || {
+        ensure!(voices > 0, "too many Koe instances");
+        voices -= 1;
+        crate::composite::open_voice(15)
+    })?;
+    let mut peak = 0.0f32;
+    let mut first = None;
+    for i in 0..1024 {
+        let input: [f32; 15] =
+            std::array::from_fn(|k| ((15 * i + k + 1) as f32 * 0.027).sin() * 0.3);
+        for (j, sample) in dsp.process(&input).iter().enumerate() {
+            if *sample != 0. {
+                first.get_or_insert(15 * i + j);
+            }
+            peak = peak.max(sample.abs());
+        }
+        ensure!(!dsp.failed(), "composite render failed");
+    }
+    Ok(success(
+        json!({"peak":peak,"first_nonzero":first,"latency_frames":delay,"frames":15360,"id":instance.id}),
+    ))
 }

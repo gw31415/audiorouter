@@ -954,7 +954,9 @@ impl Plan {
                 continue;
             };
             let source = &first.from;
-            if source == alias
+            if incoming.iter().any(|r| r.composite.is_some())
+                || enabled().any(|(_, r)| &r.from == alias && r.composite.is_some())
+                || source == alias
                 || incoming.iter().any(|r| &r.from != source)
                 || rx.config.channels() != tx.config.channels()
                 || rx.config.sample_format() != SampleFormat::F32

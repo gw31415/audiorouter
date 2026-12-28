@@ -276,7 +276,7 @@ impl Dashboard {
         let draft = self.data()["has_draft"] == true
             || (!self.state.draft.is_null() && self.state.draft != *graph);
         let mut target = json!({"revision":self.state.status["revision"],"selection":s["selection_generation"],"inventory":self.data()["inventory_generation"],"showMute":show_mute});
-        let items = match action {
+        let mut items = match action {
             ActionSpec::Panel("") => {
                 target["background"] = json!(true);
                 target["locked"] = json!(self.layout.locked);
@@ -312,6 +312,25 @@ impl Dashboard {
             ),
             _ => return Value::Null,
         };
+        if !items.is_empty()
+            && target["port"] != true
+            && let Some(key) = target["key"].as_str()
+            && let Some(selected) = self.layout.selectable(key)
+        {
+            target["layout"] = json!(self.layout.layout_epoch);
+            items.extend([
+                Value::Null,
+                item(
+                    "fold-select",
+                    if selected {
+                        "選択から外す"
+                    } else {
+                        "グループ用に選択  ⇧クリック"
+                    },
+                    true,
+                ),
+            ]);
+        }
         json!({"target":target,"items":items})
     }
 
@@ -334,6 +353,11 @@ impl Dashboard {
             return;
         }
         let action = match strval(&e["op"]) {
+            "fold-select" => {
+                self.layout.toggle_selection(key);
+                cx.notify();
+                return;
+            }
             "add" => ActionSpec::Panel("virtuals"),
             "preset" => ActionSpec::Panel("preset"),
             "zoom" => ActionSpec::Zoom(0),

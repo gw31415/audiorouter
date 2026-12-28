@@ -1026,3 +1026,71 @@ fn preset_delete_protects_pending_edits_and_referenced_presets() {
     assert!(p.call("preset.delete", &json!({"id":"voice"})).is_err());
     assert!(dir.path().join("config/presets/voice.luau").exists());
 }
+
+#[test]
+fn composite_is_pinned_and_shared_without_registering_devices() {
+    use sha2::{Digest, Sha256};
+    let (_tmp, mut p) = init();
+    let source = include_str!("../design/graph/voice.toml");
+    let hash = format!("sha256:{:x}", Sha256::digest(source.as_bytes()));
+    put(&mut p, "composites/voice-1.toml", source);
+    put(
+        &mut p,
+        "presets/board.luau",
+        &r#"
+return {params={amount={type="number",default=3}},build=function(ctx,p)
+ local g=ctx:graph({sample_rate=48000, buffer="auto"})
+ local voice=g:composite("talk",{id="voice",revision=1,digest="HASH"},{pitch=g:bind("amount")})
+ g:route("a","mic","phones",{channels={{1,1}},composite=voice})
+ g:route("b","mic","stream",{channels={{1,1}},composite=voice})
+ return g
+end}
+"#
+        .replace("HASH", &hash),
+    );
+    put(
+        &mut p,
+        "main.luau",
+        "return {select=function(ctx) return ctx:preset('board') end}",
+    );
+    p.call("config.reload", &json!({})).unwrap();
+    p.call("preset.apply", &json!({"id":"board"})).unwrap();
+    let config = p.config().unwrap();
+    assert_eq!(config.routes.len(), 2);
+    assert!(config.virtual_devices.is_empty());
+    assert_eq!(config.routes[0].composite, config.routes[1].composite);
+    assert_eq!(
+        config.routes[0].composite.as_ref().unwrap().values["pitch"],
+        3.
+    );
+    let mut edit = p.snapshot()["graph"].clone();
+    edit["routes"][0]["gain_db"] = json!(-9.0);
+    p.call("scene.save", &json!({"id":"wired","overlay":edit}))
+        .unwrap();
+    let scene = p.call("scene.show", &json!({"id":"wired"})).unwrap();
+    assert_eq!(scene["overlay"]["routes"][0]["composite_id"], "talk");
+    assert!(scene["overlay"]["routes"][0].get("composite").is_none());
+    p.call("scene.apply", &json!({"id":"wired"})).unwrap();
+    assert_eq!(p.snapshot()["graph"], edit);
+    p.call("param.set", &json!({"set":{"amount":4}})).unwrap();
+    assert_eq!(p.snapshot()["graph"]["routes"][0]["gain_db"], json!(-9.0));
+    assert_eq!(
+        p.config().unwrap().routes[0]
+            .composite
+            .as_ref()
+            .unwrap()
+            .values["pitch"],
+        4.
+    );
+    p.call("preset.apply", &json!({"id":"board"})).unwrap();
+    put(
+        &mut p,
+        "composites/voice-1.toml",
+        &source.replace("-3.0", "-2.0"),
+    );
+    assert!(p.call("config.reload", &json!({})).is_err());
+    assert_eq!(
+        p.config().unwrap().routes[0].composite,
+        config.routes[0].composite
+    );
+}

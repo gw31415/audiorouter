@@ -20,6 +20,7 @@ pub(crate) mod native_preset;
 pub(crate) mod patchbay;
 mod roles;
 mod route_access;
+pub(crate) mod route_fx;
 pub(crate) mod tools;
 pub(crate) mod virtuals;
 mod widgets;
@@ -92,11 +93,16 @@ pub(crate) fn route_description(
             format!("{name}（{} ch）", mapping.join(", "))
         }
     };
-    format!(
+    let mut text = format!(
         "{} → {}",
         side("from", "from_channels", "入力"),
         side("to", "to_channels", "出力")
-    )
+    );
+    if let Some(badge) = route_fx::badge(route) {
+        text.push_str("  ·  ");
+        text.push_str(&badge);
+    }
+    text
 }
 
 pub(crate) fn endpoint(d: &Value) -> String {
@@ -1301,6 +1307,9 @@ impl Dashboard {
             self.device_label(strval(&r["to"]))
         ));
         root = root.child(label(self.route_label(i)));
+        if let Some(details) = route_fx::details(&graph, r) {
+            root = root.child(label(details).text_color(rgb(ACCENT)));
+        }
         let count = list(&r["from_channels"]).len();
         root = if let Some(reason) = access.channels {
             root.child(label(reason))
@@ -1497,6 +1506,9 @@ impl Dashboard {
                                     self.device_label(strval(&r["from"])),
                                     self.device_label(strval(&r["to"]))
                                 ))
+                                .when_some(route_fx::badge(r), |d, badge| {
+                                    d.child(label(badge).text_color(rgb(ACCENT)))
+                                })
                                 .child(label(format!("ch  {ch}"))),
                         );
                     }

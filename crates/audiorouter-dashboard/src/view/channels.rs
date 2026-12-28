@@ -162,11 +162,16 @@ impl Matrix {
 }
 impl Dashboard {
     pub(super) fn counts(&self, r: &Value) -> [usize; 2] {
-        [("from", "maxInputChannels"), ("to", "maxOutputChannels")].map(|(k, side)| {
-            self.device(strval(&r[k]))
-                .and_then(|d| d[side].as_u64())
-                .unwrap_or_default() as usize
-        })
+        let mut counts =
+            [("from", "maxInputChannels"), ("to", "maxOutputChannels")].map(|(k, side)| {
+                self.device(strval(&r[k]))
+                    .and_then(|d| d[side].as_u64())
+                    .unwrap_or_default() as usize
+            });
+        if !r["composite"].is_null() {
+            counts[0] = 1;
+        }
+        counts
     }
     pub(crate) fn connect(&mut self, from: String, to: String) {
         let mut r = route(&from, &to)["route"].take();
@@ -189,9 +194,10 @@ impl Dashboard {
         edit.revision != self.state.status["revision"]
             || edit.selection != self.snapshot()["selection_generation"]
             || edit.inventory != self.data()["inventory_generation"]
-            || edit
-                .index
-                .is_some_and(|i| self.route_access(i).channels.is_some())
+            || edit.index.is_some_and(|i| {
+                self.route_access(i).channels.is_some()
+                    || self.data()["graph"]["routes"][i]["composite"] != edit.route["composite"]
+            })
     }
     pub(super) fn current_editor(&self) -> Option<Editor> {
         let revision = &self.state.status["revision"];
@@ -237,7 +243,9 @@ impl Dashboard {
                 self.port = None;
                 if let Some(i) = edit.index {
                     let mut graph = self.data()["graph"].clone();
-                    graph["routes"][i] = edit.route;
+                    for side in ["from_channels", "to_channels"] {
+                        graph["routes"][i][side] = edit.route[side].take();
+                    }
                     let summary = format!(
                         "チャンネル割り当てを変更します。\n{}{}",
                         describe_route(&graph, &graph["routes"][i], &self.state.devices),

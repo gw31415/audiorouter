@@ -25,6 +25,8 @@ pub struct ResolvedDeviceRole {
 /// A route that has passed pure validation.
 #[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct ValidatedRoute {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub composite: Option<Box<crate::composite::Instance>>,
     pub from: String,
     pub to: String,
     pub from_channels: Vec<usize>,
@@ -182,6 +184,23 @@ pub fn validate_pinned_config(mut config: Config) -> Result<ValidatedConfig, Vec
         }
     }
 
+    let mut instances = HashMap::new();
+    for (i, r) in config.routes.iter().enumerate() {
+        if let Some(fx) = r.composite.as_deref() {
+            if config.engine.sample_rate != crate::composite::RATE
+                || r.from_channels.iter().any(|c| *c != 1)
+            {
+                errors.push(format!("route[{i}] needs 48 kHz mono input"));
+            }
+            if let Some((from, old)) = instances.insert(&fx.id, (&r.from, fx)) {
+                if from != &r.from || old != fx {
+                    errors.push(format!("route[{i}] conflicting instance {}", fx.id))
+                }
+            } else if let Err(err) = fx.compile() {
+                errors.push(format!("route[{i}] {err}"))
+            }
+        }
+    }
     // Return early if there are structural errors.
     if !errors.is_empty() {
         return Err(errors);
@@ -250,6 +269,7 @@ pub fn validate_pinned_config(mut config: Config) -> Result<ValidatedConfig, Vec
         .routes
         .iter()
         .map(|r| ValidatedRoute {
+            composite: r.composite.clone(),
             from: r.from.clone(),
             to: r.to.clone(),
             from_channels: r.from_channels.clone(),

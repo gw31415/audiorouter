@@ -72,6 +72,9 @@ pub struct AudioEngine {
     monitors: Vec<crate::direct_monitor::Monitor>,
     #[cfg(target_os = "macos")]
     inline: Vec<inline_monitor::Control>,
+    // Cost of the last committed edit per input, including edits still
+    // queued for the callback. HAL may report a different period after open.
+    bank_costs: HashMap<String, crate::composite::Cost>,
     input_streams: HashMap<String, Live<InputState>>,
     output_streams: HashMap<String, Live<OutputState>>,
     meter_bank: Arc<MeterBank>,
@@ -144,6 +147,7 @@ impl AudioEngine {
             monitors: Vec::new(),
             #[cfg(target_os = "macos")]
             inline: Vec::new(),
+            bank_costs: HashMap::new(),
             input_streams: HashMap::new(),
             output_streams: HashMap::new(),
             meter_bank,
@@ -452,6 +456,7 @@ impl AudioEngine {
         self.meter_bank.direct.store(false, Ordering::Relaxed);
         self.output_streams.clear();
         self.input_streams.clear();
+        self.bank_costs.clear();
     }
 
     fn try_open_streams(
@@ -486,6 +491,9 @@ impl AudioEngine {
         let mut inputs = Changes::new();
         let mut outputs = Changes::new();
         let mut remaining_samples = AUDIO_SAMPLE_BUDGET;
+        let mut voices = 4;
+        let mut input_indices: HashMap<String, Vec<usize>> = HashMap::new();
+        let mut bindings = HashMap::new();
         let mut previous = HashMap::new();
         let mut producers = HashMap::new();
         let mut consumers = HashMap::new();
@@ -497,6 +505,28 @@ impl AudioEngine {
             let input = resolved.devices[&route.from].input_config.as_ref().unwrap();
             let output = resolved.devices[&route.to].output_config.as_ref().unwrap();
             let channels = usize::from(input.config.channels());
+            if let Some(instance) = route.composite.as_deref() {
+                if channels == 0
+                    || input.config.sample_rate() != audiorouter_core::composite::RATE
+                    || output.config.sample_rate() != audiorouter_core::composite::RATE
+                    || route.from_channels.is_empty()
+                    || route.from_channels.iter().any(|&channel| channel != 1)
+                {
+                    return Err(AppError::config(format!(
+                        "route {i}: composite requires 48 kHz and input channel 1"
+                    ))
+                    .into());
+                }
+                if let Some(old) = bindings.insert(&instance.id, (&route.from, instance))
+                    && old != (&route.from, instance)
+                {
+                    return Err(AppError::config(format!(
+                        "route {i}: inconsistent composite input or definition"
+                    ))
+                    .into());
+                }
+            }
+            input_indices.entry(route.from.clone()).or_default().push(i);
             let period = requested.max(input.frames).max(output.frames);
             let capacity = route_capacity(
                 period as usize,
@@ -573,8 +603,57 @@ impl AudioEngine {
                 }),
             );
         }
+        // Reserve mandatory DSP ahead of optional monitor paths. Match the
+        // actual retained SPSC occurrences in callback order, not global
+        // route indices. A lease change or a replaced endpoint breaks reuse.
+        let mut bank_costs = HashMap::new();
+        let mut prepared_banks = HashMap::new();
+        for (alias, indices) in &input_indices {
+            if !indices.iter().any(|&i| plan.routes[i].composite.is_some()) {
+                continue;
+            }
+            let config_error =
+                |err: anyhow::Error| AppError::config(format!("input {alias}: {err}"));
+            let cost = if let Some(old) = keep_inputs.get(alias)
+                && same_input_slots(old, indices, &previous)
+                && let Some(&cost) = self.bank_costs.get(alias)
+            {
+                cost.reserve(&mut remaining_samples, &mut voices)
+                    .map_err(config_error)?;
+                cost
+            } else {
+                let settings = resolved.devices[alias].input_config.as_ref().unwrap();
+                let before = (remaining_samples, voices);
+                let bank = crate::composite::Bank::prepare(
+                    indices.iter().map(|&i| plan.routes[i].composite.as_deref()),
+                    settings.frames as usize,
+                    settings.config.channels() as usize,
+                    &mut remaining_samples,
+                    &mut voices,
+                )
+                .map_err(config_error)?
+                .ok_or_else(|| AppError::config("missing composite processor"))?;
+                prepared_banks.insert(alias.clone(), bank);
+                crate::composite::Cost::used(before, (remaining_samples, voices))
+            };
+            bank_costs.insert(alias.clone(), cost);
+        }
         #[cfg(target_os = "macos")]
-        let monitors = crate::direct_monitor::prepare(plan, resolved, &self.lease_endpoint);
+        let monitors = {
+            let mut monitors = crate::direct_monitor::prepare(plan, resolved, &self.lease_endpoint);
+            // Retained inline returns must obey the same eligibility as
+            // newly discovered ones. An alternate must never bypass DSP.
+            for (i, r) in plan.routes.iter().enumerate() {
+                if resolved.route_enabled(i) && r.composite.is_some() {
+                    for endpoint in [&r.from, &r.to] {
+                        if let Some(monitor) = monitors.get_mut(endpoint) {
+                            monitor.inline = false;
+                        }
+                    }
+                }
+            }
+            monitors
+        };
         #[cfg(target_os = "macos")]
         let retained = inline_monitor::Retained::prepare(
             &monitors,
@@ -595,16 +674,9 @@ impl AudioEngine {
         );
 
         for (alias, dev) in &resolved.devices {
-            let indices: Vec<_> = plan
-                .routes
-                .iter()
-                .enumerate()
-                .filter(|(i, r)| resolved.route_enabled(*i) && &r.from == alias)
-                .map(|(i, _)| i)
-                .collect();
-            if indices.is_empty() {
+            let Some(indices) = input_indices.remove(alias) else {
                 continue;
-            }
+            };
             let settings = dev.input_config.as_ref().unwrap();
             let channels = settings.config.channels() as usize;
             let old = keep_inputs.get(alias);
@@ -618,7 +690,16 @@ impl AudioEngine {
             let same_inline = true;
             #[cfg(target_os = "macos")]
             let same_inline = taps.unchanged;
-            if old.is_some() && preserve.contains(alias) && routes.unchanged && same_inline {
+            let mut bank = prepared_banks.remove(alias);
+            let requires_bank = bank_costs.contains_key(alias);
+            let retain_bank = requires_bank && bank.is_none();
+            let same_bank = retain_bank || (!requires_bank && !self.bank_costs.contains_key(alias));
+            if old.is_some()
+                && preserve.contains(alias)
+                && routes.unchanged
+                && same_inline
+                && same_bank
+            {
                 inputs.unchanged.insert(alias.clone(), indices);
                 continue;
             }
@@ -633,6 +714,10 @@ impl AudioEngine {
             });
             let mut edit = move |state: &mut InputState| {
                 routes.apply(&mut state.producers);
+                if !retain_bank {
+                    std::mem::swap(&mut bank, &mut state.bank);
+                }
+                state.requires_bank = requires_bank;
                 #[cfg(target_os = "macos")]
                 taps.apply(&mut state.taps);
                 if let Some(w) = writers.as_mut() {
@@ -645,6 +730,8 @@ impl AudioEngine {
                     .insert(alias.clone(), (indices, Box::new(edit)));
             } else {
                 let mut state = InputState {
+                    requires_bank: false,
+                    bank: None,
                     #[cfg(target_os = "macos")]
                     taps: vec![],
                     producers: vec![],
@@ -874,6 +961,7 @@ impl AudioEngine {
         }
         outputs.commit(&mut self.output_streams);
         inputs.commit(&mut self.input_streams);
+        self.bank_costs = bank_costs;
         self.meter_bank = meters;
         for (alias, input, requested, actual) in actual_sizes {
             let device = resolved.devices.get_mut(&alias).unwrap();
@@ -1096,7 +1184,17 @@ impl RouteProducer {
     }
 }
 
+fn same_input_slots(old: &[usize], new: &[usize], previous: &HashMap<usize, usize>) -> bool {
+    old.len() == new.len()
+        && new
+            .iter()
+            .zip(old)
+            .all(|(next, prior)| previous.get(next) == Some(prior))
+}
+
 struct InputState {
+    requires_bank: bool,
+    bank: Option<crate::composite::Bank>,
     #[cfg(target_os = "macos")]
     taps: Vec<inline_monitor::Tap>,
     producers: Vec<RouteProducer>,
@@ -1117,8 +1215,26 @@ impl InputState {
     }
 
     fn push(&mut self, samples: &[f32]) {
-        for route in &mut self.producers {
-            route.publish(samples, self.channels, &self.meters);
+        if self.requires_bank != self.bank.is_some() {
+            return;
+        }
+        if let Some(bank) = self.bank.as_mut() {
+            if !bank.matches(self.producers.len(), self.channels) || crate::daemon::blocked() {
+                return;
+            }
+            for chunk in samples.chunks(bank.block_samples) {
+                bank.render(chunk);
+                if crate::daemon::blocked() {
+                    return;
+                }
+                for (i, route) in self.producers.iter_mut().enumerate() {
+                    route.publish(bank.output(i, chunk), self.channels, &self.meters);
+                }
+            }
+        } else {
+            for route in &mut self.producers {
+                route.publish(samples, self.channels, &self.meters);
+            }
         }
         #[cfg(target_os = "macos")]
         for tap in &mut self.taps {
@@ -1729,6 +1845,8 @@ mod callback_tests {
     fn streams(count: usize) -> (InputState, Vec<OutputState>) {
         let meters = || StreamMeters::new(&MeterBank::empty(), "test", 2, 2, false);
         let mut input = InputState {
+            requires_bank: false,
+            bank: None,
             #[cfg(target_os = "macos")]
             taps: Vec::new(),
             producers: vec![],
@@ -1771,6 +1889,26 @@ mod callback_tests {
             })
             .collect();
         (input, outputs)
+    }
+
+    #[test]
+    fn processor_reuse_requires_identical_local_endpoint_order() {
+        let previous = HashMap::from([(1, 4), (5, 9)]);
+        assert!(same_input_slots(&[4, 9], &[1, 5], &previous));
+        assert!(!same_input_slots(&[4, 9], &[5, 1], &previous));
+        assert!(!same_input_slots(&[4, 9], &[1, 3], &previous));
+        assert!(!same_input_slots(&[4, 9], &[1], &previous));
+    }
+
+    #[test]
+    fn missing_processor_does_not_publish_raw_input() {
+        let (mut input, outputs) = streams(1);
+        input.requires_bank = true;
+        input.process(&[0.75; 8]);
+        assert!(outputs[0].consumers[0].consumer.is_empty());
+        input.requires_bank = false;
+        input.process(&[0.75; 8]);
+        assert_eq!(outputs[0].consumers[0].consumer.occupied_len(), 8);
     }
 
     #[cfg(target_os = "macos")]

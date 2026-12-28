@@ -85,6 +85,20 @@ pub fn evaluate(model: &Model, inventory: &Value, patch: &Value, preview: bool) 
         let Some((folder, name)) = path.split_once('/') else {
             continue;
         };
+        if folder == "composites" {
+            let def: audiorouter_core::composite::Definition = toml::from_str(src)?;
+            ensure!(
+                name == format!("{}-{}.toml", def.id, def.revision),
+                "invalid composite filename"
+            );
+            audiorouter_core::composite::Instance {
+                id: def.id.clone(),
+                definition: def,
+                values: Default::default(),
+            }
+            .compile()?;
+            continue;
+        }
         let id = valid(name.rsplit_once('.').context("invalid source path")?.0)?;
         ensure!(
             matches!(folder, "presets" | "scenes"),
@@ -244,6 +258,38 @@ pub fn evaluate(model: &Model, inventory: &Value, patch: &Value, preview: bool) 
     }
     if out["graph"]["routes"] == json!({}) {
         out["graph"]["routes"] = json!([])
+    }
+    // Bind only accepted source text. Never open a path or plug-in from a preset.
+    let mut expanded = 0usize;
+    if let Some(routes) = out["graph"].get_mut("routes").and_then(Value::as_array_mut) {
+        for route in routes {
+            let Some(fx) = route.get_mut("composite") else {
+                continue;
+            };
+            let reference = &fx["ref"];
+            let key = format!(
+                "composites/{}-{}.toml",
+                text(reference, "id")?,
+                reference["revision"].as_u64().context("invalid revision")?
+            );
+            let src = model
+                .files
+                .get(&key)
+                .context("missing composite revision")?;
+            ensure!(
+                files::hash(src) == text(reference, "digest")?,
+                "composite digest mismatch"
+            );
+            expanded += src.len();
+            ensure!(expanded <= 1024 * 1024, "composite expansion too large");
+            let def: audiorouter_core::composite::Definition = toml::from_str(src)?;
+            let values = if fx["values"] == json!([]) {
+                json!({})
+            } else {
+                fx["values"].take()
+            };
+            *fx = json!({"id":text(fx,"id")?,"definition":def,"values":values});
+        }
     }
     let mut config: Config = serde_json::from_value(out["graph"].clone())?;
     // Static graph imports and Luau builds both carry references. Never

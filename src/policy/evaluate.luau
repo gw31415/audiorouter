@@ -252,11 +252,17 @@ return function(main,presets,scenes,roles,inventory,selection,live,patch,preview
                 pitch=params.pitch or 0,formant=params.formant or 0,monitor=spec.monitor or "auto"})
             return {playback=target,capture=target}
         end
+        function methods:composite(name,ref,values)
+            assert(type(name)=="string" and type(ref)=="table" and ref.id and ref.revision and ref.digest,"expected a pinned composite")
+            local params={}
+            for k,v in pairs(values or {}) do params[k]=unpackValue(v,{},k) end
+            return {id=name,ref=ref,values=params}
+        end
         function methods:route(name,from,to,spec)
             assert(not seen[name],"duplicate route");seen[name]=true
             local a,b,bindings={},{},{}
             for i,pair in ipairs(spec.channels) do a[i]=pair[1];b[i]=pair[2] end
-            table.insert(routes,{id=name,from=from,to=to,from_channels=a,to_channels=b,bindings=bindings,
+            table.insert(routes,{id=name,from=from,to=to,composite=spec.composite,from_channels=a,to_channels=b,bindings=bindings,
                 gain_db=unpackValue(spec.gain_db,bindings,"gain_db") or 0,mute=unpackValue(spec.mute,bindings,"mute") or false})
         end
         function methods:inactive(name,reason) table.insert(inactive,{id=name,reason=reason}) end

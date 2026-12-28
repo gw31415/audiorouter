@@ -46,6 +46,17 @@ int main(int argc, char **argv) {
         [route update:state.copy main:w];
         assert(!route.removeRoute.enabled && route.channels.enabled && route.mute.enabled);
         capture(route.panel.contentView, dir, @"route-actions-required.png");
+        NSRect initial = route.panel.contentView.bounds;
+        state[@"fx"] = @"FX  voiceA　voice  rev.3\n処理遅延  88 フレーム（1.83 ms）\nKoe　Pitch +4 / Formant -3.5 半音";
+        [route update:state.copy main:w];
+        assert(route.processing && !route.processing.hidden);
+        assert([route.processingText.string isEqualToString:state[@"fx"]]);
+        assert(NSMaxY(route.slider.frame) < NSMinY(route.processing.frame));
+        assert(NSMaxY(route.processing.frame) < NSMinY(route.status.frame));
+        capture(route.panel.contentView, dir, @"route-actions-fx.png");
+        [state removeObjectForKey:@"fx"];
+        [route update:state.copy main:w];
+        assert(route.processing.hidden && NSEqualRects(initial, route.panel.contentView.bounds));
         state[@"channelsEnabled"] = @NO;
         state[@"muteEnabled"] = @NO;
         state[@"removeTitle"] = @"接続を削除（下書きあり）";

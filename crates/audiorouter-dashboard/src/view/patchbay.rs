@@ -1,6 +1,7 @@
 use super::*;
 mod cable;
 mod flow;
+mod folds;
 pub(super) fn reduced_motion() -> bool {
     flow::reduced_motion()
 }
@@ -54,6 +55,7 @@ impl<T: InteractiveElement> PatchMenu for T {}
 
 #[derive(Default)]
 pub(crate) struct Layout {
+    folds: folds::Folds,
     origin: Rc<Cell<Point<Pixels>>>,
     fit_pending: bool,
     wheel_origin: Option<Point<f32>>,
@@ -83,6 +85,9 @@ pub(crate) struct Layout {
 impl Layout {
     fn locate(&mut self, key: String) {
         self.clear_card();
+        if let Some(id) = self.folds.owner(&key) {
+            self.folds.open = Some(id);
+        }
         self.reveal = Some(key.clone());
         self.located = Some(key);
     }
@@ -149,6 +154,7 @@ impl Layout {
             })
             .collect();
         for (old, new) in &changes {
+            self.folds.bind_pin(old, new);
             if let Some(title) = self.pins.remove(old) {
                 self.pins.entry(new.clone()).or_insert(title);
             }
@@ -176,6 +182,7 @@ impl Layout {
         let pair = |v: &Value| point(coordinate(&v[0]), coordinate(&v[1]));
         let mut layout = Self {
             pins: serde_json::from_value(v["pins"].clone()).unwrap_or_default(),
+            folds: folds::Folds::decode(&v["folds"]),
             pan: pair(&v["pan"]),
             locked: v["locked"] == true,
             ..Self::default()
@@ -195,7 +202,7 @@ impl Layout {
         for (key, p) in &self.positions {
             nodes.insert(key.clone(), json!([p.x, p.y]));
         }
-        json!({"pins":self.pins,"pan":[self.pan.x,self.pan.y],"nodes":nodes,"zoom":zoom,"locked":self.locked})
+        json!({"folds":{"groups":self.folds.groups,"open":self.folds.open},"pins":self.pins,"pan":[self.pan.x,self.pan.y],"nodes":nodes,"zoom":zoom,"locked":self.locked})
     }
     pub(crate) fn store(v: Value) -> std::io::Result<()> {
         let dir = audiorouter::state_dir()?;
@@ -537,6 +544,8 @@ impl Layout {
         if cards.is_empty() {
             return cap(640., 380. + extra.y);
         }
+        let view = self.folds.project(&mut cards, links);
+        let links = view.links;
         let (nodes, triple) = place(&links, &cards, true, available.x - extra.x);
         let width = if triple {
             980.
@@ -732,7 +741,7 @@ fn route_color(panel: &str, focus: usize, index: usize, dim: bool) -> u32 {
 fn same_route(old: &Value, i: usize, new: &Value, j: usize) -> bool {
     let a = &old["graph"]["routes"][i];
     let b = &new["graph"]["routes"][j];
-    if !a.is_object() || !b.is_object() {
+    if !a.is_object() || !b.is_object() || a["composite"] != b["composite"] {
         return false;
     }
     for k in ["from", "to"] {
@@ -920,7 +929,13 @@ impl Dashboard {
             &self.state.devices,
         );
         group::include_pins(&mut cards, &self.state.devices, &self.layout.pins);
-        let (mut positions, triple) = place(&links, &cards, compact, width);
+        self.layout
+            .folds
+            .selection
+            .retain(|k| cards.contains_key(k));
+        let view = Rc::new(self.layout.folds.project(&mut cards, links));
+        let links = &view.links;
+        let (mut positions, triple) = place(links, &cards, compact, width);
         let multi = (native_canvas || triple) && positions.values().any(|p| p.y > 0.);
         let (card, lane) = dimensions(&mut positions, triple, multi, width, height, 1.);
         self.layout.fit_once(
@@ -983,10 +998,10 @@ impl Dashboard {
             *p = point(base.x * z * projection + pan.x, base.y * z + pan.y);
         }
         // Pick one side per port, shared by all fan-in/fan-out links.
-        let ports = port_routes(&links);
+        let ports = port_routes(links);
         let mut source_side = HashMap::new();
         let mut sink_side = HashMap::new();
-        for [from, to] in &links {
+        for [from, to] in links {
             let right = positions[from].x <= positions[to].x;
             source_side.entry(from.as_str()).or_insert(right);
             sink_side
@@ -1009,8 +1024,9 @@ impl Dashboard {
         let mut chips = vec![];
         let mut occupied = Vec::new();
         // Only admitted routes reach the audio engine, in graph order.
-        for (i, r) in routes.iter().enumerate() {
-            let [from, to] = &links[i];
+        for (lane, &i) in view.routes.iter().enumerate() {
+            let r = &routes[i];
+            let [from, to] = &links[lane];
             let a = positions[from];
             let b = positions[to];
             let reverse = b.x < a.x;
@@ -1078,6 +1094,44 @@ impl Dashboard {
             curves.push(([start, c1, c2, end], color));
             let above = mid.y >= 74. && (mid.y <= height * 0.5 || mid.y + 60. > height);
             let controls = self.controls(i, r, edge, Some(above), cx);
+            if let Some(badge) = route_fx::badge(r) {
+                chips.push(
+                    row()
+                        .absolute()
+                        .left(px(mid.x - 72.))
+                        .top(px(mid.y - 39.))
+                        .w(px(144.))
+                        .justify_center()
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("fx:{i}")))
+                                .truncate()
+                                .max_w(px(144.))
+                                .px_2()
+                                .rounded_md()
+                                .text_size(px(11.))
+                                .bg(rgb(ACTIVE))
+                                .text_color(rgb(ACCENT))
+                                .cursor_pointer()
+                                .block_mouse_except_scroll()
+                                .patch_menu(
+                                    &self.state.status["revision"],
+                                    cx,
+                                    show_mute,
+                                    move |_| ActionSpec::Focus(i),
+                                )
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, e: &MouseDownEvent, _, cx| {
+                                        cx.stop_propagation();
+                                        this.layout.press =
+                                            Some((e.position, ActionSpec::Focus(i)));
+                                    }),
+                                )
+                                .child(badge),
+                        ),
+                );
+            }
             let arrow = if reverse { "←" } else { "→" };
             let link = div()
                 .debug_selector(|| format!("arrow:{i}"))
@@ -1163,6 +1217,9 @@ impl Dashboard {
             },
         )
         .size_full();
+        let menu_view = view.clone();
+        let hover_view = view.clone();
+        let press_view = view.clone();
         let menu_curves = curves.clone();
         let menu_origin = origin.clone();
         let hover_curves = curves.clone();
@@ -1215,7 +1272,8 @@ impl Dashboard {
                         if e.pressed_button.is_none() {
                             let p = e.position - hover_origin.get();
                             this.set_wire_hover(
-                                hit_route(&hover_curves, point(f32::from(p.x), f32::from(p.y))),
+                                hit_route(&hover_curves, point(f32::from(p.x), f32::from(p.y)))
+                                    .map(|lane| hover_view.routes[lane]),
                                 cx,
                             );
                         }
@@ -1224,12 +1282,15 @@ impl Dashboard {
                         &self.state.status["revision"],
                         cx,
                         show_mute,
-                        move |position| wire_target(&menu_curves, position, menu_origin.get()),
+                        move |position| {
+                            menu_view.action(wire_target(&menu_curves, position, menu_origin.get()))
+                        },
                     )
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, e: &MouseDownEvent, _, _| {
-                            let action = wire_target(&curves, e.position, origin.get());
+                            let action =
+                                press_view.action(wire_target(&curves, e.position, origin.get()));
                             this.layout.begin(e.position, None, this.layout.pan, action);
                         }),
                     )
@@ -1246,6 +1307,61 @@ impl Dashboard {
             let key = name.clone();
             let info = cards.remove(&name).expect("layout keys are card keys");
             let loc = point((p.x - pan.x) / (z * projection), (p.y - pan.y) / z);
+            if let Some(summary) = view.summaries.get(&name) {
+                let mut folded = col()
+                    .debug_selector(|| name.clone())
+                    .id(SharedString::from(name.clone()))
+                    .absolute()
+                    .left(px(p.x))
+                    .top(px(p.y))
+                    .w(px(w))
+                    .h(px(h))
+                    .rounded_lg()
+                    .bg(rgb(PANEL))
+                    .border_2()
+                    .border_color(rgb(ACCENT))
+                    .p(px(10. * z))
+                    .cursor_move()
+                    .block_mouse_except_scroll()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, e: &MouseDownEvent, _, _| {
+                            this.layout.begin(
+                                e.position,
+                                Some(key.clone()),
+                                loc,
+                                ActionSpec::Port(String::new()),
+                            );
+                        }),
+                    )
+                    .child(folds::card(summary, info.title.clone(), cx, z));
+                // These are read-only anchors. Dragging a cable to the folded
+                // view must never guess a real device or channel mapping.
+                for (source, side) in [
+                    (true, source_side.get(name.as_str())),
+                    (false, sink_side.get(name.as_str())),
+                ] {
+                    if let Some(&right) = side {
+                        let color = endpoints
+                            .get(&(name.as_str(), source))
+                            .map(|(color, _)| *color)
+                            .unwrap_or(if source { ACCENT } else { 0x8daaf5 });
+                        folded = folded.child(
+                            div()
+                                .absolute()
+                                .left(px(if right { w } else { 0. } - 8.))
+                                .top(px(port_y(&name, &info, source) - 8.))
+                                .size(px(12.))
+                                .rounded_full()
+                                .bg(rgb(PANEL))
+                                .border_2()
+                                .border_color(rgb(color)),
+                        );
+                    }
+                }
+                stage = stage.child(folded);
+                continue;
+            }
             let action = info
                 .processor
                 .clone()
@@ -1319,7 +1435,13 @@ impl Dashboard {
                         .when(!running, |bar| bar.opacity(0.48)),
                     )
             };
-            let selected = active.as_ref() == Some(&key);
+            let selected = active.as_ref() == Some(&key)
+                || self.layout.folds.selection.contains(&key)
+                || self
+                    .layout
+                    .folds
+                    .open
+                    .is_some_and(|id| self.layout.folds.owner(&key) == Some(id));
             let mut port_view = |id: String, input: bool, right: bool, y: f32, channels: u64| {
                 let side = if input { 0 } else { 1 };
                 let kind = if input { "source" } else { "sink" };
@@ -1345,7 +1467,7 @@ impl Dashboard {
                     16.
                 };
                 let action = match ports.get(&(name.as_str(), side)) {
-                    Some(Some(i)) => ActionSpec::Focus(*i),
+                    Some(Some(i)) => ActionSpec::Focus(view.routes[*i]),
                     Some(None) => ActionSpec::Device(name.clone()),
                     None => ActionSpec::Port(String::new()),
                 };
@@ -1416,7 +1538,13 @@ impl Dashboard {
                 })
                 .on_mouse_down(
                     MouseButton::Left,
-                    cx.listener(move |this, e: &MouseDownEvent, _, _| {
+                    cx.listener(move |this, e: &MouseDownEvent, _, cx| {
+                        if e.modifiers.shift {
+                            this.layout.toggle_selection(key.clone());
+                            cx.stop_propagation();
+                            cx.notify();
+                            return;
+                        }
                         this.layout.begin(
                             e.position,
                             Some(key.clone()),
@@ -1461,7 +1589,7 @@ impl Dashboard {
                 .id(SharedString::from(format!("card:{name}")));
             stage = stage.child(card);
         }
-        stage.children(chips)
+        stage.children(chips).children(self.fold_bar(cx))
     }
 }
 #[cfg(test)]

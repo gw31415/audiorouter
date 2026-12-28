@@ -49,6 +49,6 @@ with tempfile.TemporaryDirectory() as stage:
     bundle(app, manifest["id"], "APPL",
            AudioRouterDeviceProviderSHA256=hashlib.sha256(data).hexdigest())
     bundle(driver, manifest["driver"], "BNDL", AudioRouterDeviceProviderID=manifest["id"])
-    run("cargo", "test", "-p", "audiorouter", "--bin", "audiorouter",
+    run("cargo", "test", "--profile", os.environ.get("AR_TEST_PROFILE", "test"), "-p", "audiorouter", "--bin", "audiorouter",
         "daemon::providers::tests::signed_helper_round_trip", "--", "--ignored",
         env={**os.environ, "DEVICE_PROVIDER_FIXTURE": str(root), "AUDIOROUTER_HOME": str(root)})

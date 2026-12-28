@@ -1,6 +1,7 @@
 mod app_capture;
 mod audio;
 mod cli;
+mod composite;
 mod daemon;
 mod dashboard;
 #[cfg(target_os = "macos")]

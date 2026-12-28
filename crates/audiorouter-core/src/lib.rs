@@ -17,3 +17,4 @@ pub use device_inventory::{AudioDeviceInfo, DevicesResponse, device_diff, list_a
 pub use error::{AppError, ErrorKind, exit_code_for};
 pub use monitor::{ConfigFileWatcher, DevicePoller};
 pub use validate::{ResolvedDeviceRole, ValidatedConfig, ValidatedRoute, validate_config};
+pub mod composite;

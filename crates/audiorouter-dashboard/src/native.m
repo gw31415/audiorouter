@@ -542,6 +542,8 @@ static void ARPlace(NSPanel *panel, NSWindow *main) {
 @interface ARRoute : NSObject <NSWindowDelegate, NSTextFieldDelegate>
 @property NSPanel *panel;
 @property NSTextField *name, *status, *value, *muteLabel, *scope;
+@property NSScrollView *processing;
+@property NSTextView *processingText;
 @property NSButton *channels, *removeRoute;
 @property NSSwitch *mute, *limiter;
 @property NSSlider *slider;
@@ -644,6 +646,37 @@ static void ARPlace(NSPanel *panel, NSWindow *main) {
         [_value setAccessibilityLabel:@"ゲイン dB"];
         [_mute setAccessibilityLabel:@"ミュート"];
         [_limiter setAccessibilityLabel:@"出力リミッター"];
+    }
+    NSString *fx = s[@"fx"] ?: @"";
+    BOOL expanded = fx.length > 0;
+    if (expanded && !_processing) {
+        _processing = [[NSScrollView alloc] initWithFrame:NSMakeRect(16, 194, 332, 84)];
+        _processing.hasVerticalScroller = YES;
+        _processing.drawsBackground = NO;
+        _processingText = [[NSTextView alloc] initWithFrame:(NSRect){NSZeroPoint, _processing.contentSize}];
+        _processingText.editable = NO;
+        _processingText.selectable = YES;
+        _processingText.drawsBackground = NO;
+        _processingText.font = [NSFont systemFontOfSize:12];
+        _processingText.textColor = NSColor.labelColor;
+        _processingText.verticallyResizable = YES;
+        _processingText.autoresizingMask = NSViewWidthSizable;
+        _processingText.textContainer.widthTracksTextView = YES;
+        _processingText.textContainer.lineFragmentPadding = 0;
+        [_processingText setAccessibilityLabel:@"接続の FX とインスタンス"];
+        _processing.documentView = _processingText;
+        [_panel.contentView addSubview:_processing];
+    }
+    if (expanded != ([_state[@"fx"] length] > 0)) {
+        CGFloat extra = expanded ? 94 : 0;
+        [_panel setContentSize:NSMakeSize(364, 252 + extra)];
+        [_name setFrameOrigin:NSMakePoint(16, 216 + extra)];
+        [_status setFrameOrigin:NSMakePoint(16, 196 + extra)];
+    }
+    _processing.hidden = !expanded;
+    if (expanded && ![_processingText.string isEqualToString:fx]) {
+        _processingText.string = fx;
+        [_processingText scrollRangeToVisible:NSMakeRange(0, 0)];
     }
     if (![_state[@"target"] isEqual:s[@"target"]] || ![_state[@"revision"] isEqual:s[@"revision"]])
         [_value abortEditing];

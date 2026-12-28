@@ -15,6 +15,8 @@
 
 static enum { EMPTY, READY, CREATED, INIT, ACTIVE, PROCESSING } phase;
 static bool fail, invalid;
+static const clap_host_t *current_host;
+static clap_process_status response = CLAP_PROCESS_CONTINUE;
 static unsigned opens, starts, resets, calls;
 static clap_plugin_descriptor_t desc = {
     .clap_version = CLAP_VERSION_INIT, .id = "dev.amas.koe.clap", .name = "Unity",
@@ -76,7 +78,7 @@ static clap_process_status process(const clap_plugin_t *p, const clap_process_t 
         assert(v->note_id == -1 && v->channel == -1 && v->port_index == -1 && v->key == -1);
     }
     calls++;
-    return fail ? CLAP_PROCESS_ERROR : CLAP_PROCESS_CONTINUE;
+    return fail ? CLAP_PROCESS_ERROR : response;
 }
 static uint32_t latency(const clap_plugin_t *p) {
     assert(pthread_main_np() && p && phase == ACTIVE);
@@ -116,6 +118,7 @@ static const clap_plugin_t *create(const clap_plugin_factory_t *f, const clap_ho
         .start_processing = start, .stop_processing = stop, .reset = reset,
         .process = process, .get_extension = extension, .destroy = destroy,
     };
+    current_host = h;
     phase = CREATED;
     return &plugin;
 }
@@ -171,6 +174,26 @@ static void *controller(void *unused) {
         float values[] = {i == 0 ? NAN : 13, 0}, block = 1;
         assert(!ar_process(p, &block, 1, values, i == 2 ? 7 : 8));
         assert(!block && calls == 481);
+        ar_close(p);
+    }
+    fail = false;
+    for (int i = 0; i < 6; i++) {
+        p = ar_open(&entry, "Unity.clap", 480, &n);
+        assert(p);
+        response = CLAP_PROCESS_CONTINUE;
+        switch (i) {
+            case 0: current_host->request_restart(current_host); break;
+            case 1: current_host->request_callback(current_host); break;
+            case 2: current_host->request_process(current_host); break;
+            case 3: response = CLAP_PROCESS_SLEEP; break;
+            case 4: response = CLAP_PROCESS_TAIL; break;
+            case 5: response = CLAP_PROCESS_CONTINUE_IF_NOT_QUIET; break;
+        }
+        float values[] = {-3.25, 2.5}, block = 1;
+        assert(!ar_process(p, &block, 1, values, sizeof(values)) && !block);
+        response = CLAP_PROCESS_CONTINUE;
+        block = 1;
+        assert(!ar_process(p, &block, 1, values, sizeof(values)) && !block);
         ar_close(p);
     }
     CFRunLoopStop(CFRunLoopGetMain());

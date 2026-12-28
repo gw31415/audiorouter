@@ -7,7 +7,7 @@ mod groups;
 pub(crate) mod providers;
 mod services;
 use crate::app_capture::{self, ServiceHost};
-use crate::virtual_devices::{self, Entry, File};
+use crate::virtual_devices::{self, Entry, File, publication};
 pub(crate) type Publication = std::collections::BTreeMap<String, String>;
 use crate::validate::{system_endpoint, validate_pinned_config};
 use crate::{audio::AudioEngine, config::Config, provider::Provider, validate::validate_config};
@@ -139,6 +139,7 @@ const METHODS: &[&str] = &[
     "virtual.list",
     "virtual.create",
     "virtual.remove",
+    "virtual.disconnect",
     "virtual.update",
     "plan.show",
     "plan.apply",
@@ -220,6 +221,9 @@ fn describe(op: &str) -> Value {
         | "processor.get" | "processor.open_ui" | "processor.reset" | "processor.show"
         | "param.get" | "route.show" | "route.explain" | "virtual.show" => "id:string",
         "virtual.remove" => "id:string uid?:string",
+        "virtual.disconnect" => {
+            "id:string uid:string inventory_generation?:integer selection_generation?:integer"
+        }
         _ => "",
     };
     let read = matches!(
@@ -312,6 +316,7 @@ impl std::error::Error for FailedControl {}
 struct Controller {
     services: services::Hosts,
     publication: Publication,
+    publication_request: Option<String>,
     virtual_devices: Vec<Value>,
     virtual_sample_rate: u32,
     #[cfg(target_os = "macos")]
@@ -630,6 +635,7 @@ impl Controller {
         let c = Self {
             services: services::Hosts::default(),
             publication: Publication::default(),
+            publication_request: None,
             virtual_devices: Vec::new(),
             virtual_sample_rate: crate::config::DEFAULT_SAMPLE_RATE,
             #[cfg(target_os = "macos")]
@@ -1064,6 +1070,17 @@ impl Controller {
         Ok((available, groups))
     }
     fn check_virtual_rate(&self, config: &Config) -> Result<()> {
+        if !self.stats["virtual_restore_error"].is_null() && publication::pending(&self.dir)? {
+            for route in &config.routes {
+                let name = binding(config, &route.to);
+                ensure!(
+                    !config.virtual_devices.iter().any(|d| d.name == name)
+                        && endpoint(&self.devices, name, false)
+                            .is_ok_and(|d| !crate::distribution::possible_loopback(d)),
+                    "conflict: unresolved virtual publication"
+                );
+            }
+        }
         if config.engine.sample_rate == self.virtual_sample_rate {
             return Ok(());
         }
@@ -1566,6 +1583,31 @@ impl Controller {
         self.publication.clear();
         self.virtual_devices.clear();
         self.virtual_sample_rate = crate::config::DEFAULT_SAMPLE_RATE;
+        // A pending intent must win over automatic restoration. Never publish
+        // a stale registry between a HAL commit and file reconciliation.
+        if let Some(mut journal) = publication::Journal::load(&self.dir, &self.root)? {
+            let (registry, plan) = journal.plan(&self.dir)?;
+            let (before, after) = journal.policy();
+            let current = publication::read(&self.dir.join("accepted.json"))?;
+            ensure!(
+                current.as_deref() == before || current.as_deref() == after,
+                "conflict: accepted policy changed"
+            );
+            let base = current.as_deref();
+            let (prepared, bytes) = self.policy.prepare_virtuals(journal.source()?, base)?;
+            ensure!(
+                bytes.as_deref() == after,
+                "conflict: recovered policy differs from intent"
+            );
+            let entries = registry.published_entries(&plan.config)?;
+            publish(&registry, &plan)?;
+            journal.finish(&self.dir, &self.root)?;
+            self.policy = prepared;
+            self.publication = virtual_devices::published_ids(&self.dir, &self.root)?;
+            self.virtual_devices = entries;
+            self.virtual_sample_rate = plan.config.engine.sample_rate;
+            return Ok(());
+        }
         let path = self.dir.join("virtual-registry.json");
         if !path.try_exists()? {
             return Ok(());
@@ -1611,11 +1653,54 @@ impl Controller {
         let result = self.edit_virtuals(op, a, |registry, plan| {
             let change = virtual_devices::begin(registry, plan)?;
             Ok(move || change.commit())
-        })?;
+        });
+        if let Err(error) = &result
+            && publication::pending(&self.dir).unwrap_or(true)
+        {
+            self.stats["virtual_restore_error"] = json!(error.to_string());
+            self.publication.clear();
+            self.stop_audio();
+        }
+        let result = result?;
         if !matches!(op, "virtual.list" | "virtual.show" | "virtual.plan") {
             self.refresh();
         }
         Ok(result)
+    }
+    // Detach only this router's sends. The normal graph transition drains
+    // retired engine callbacks; no registration or driver table is removed.
+    fn disconnect_virtual(&mut self, a: &Value) -> Result<Value> {
+        let id = a["id"].as_str().context("expected virtual id")?;
+        let uid = a["uid"].as_str().context("expected virtual UID")?;
+        ensure!(
+            self.publication.get(id).is_some_and(|u| u == uid)
+                && virtual_devices::published_ids(&self.dir, &self.root)?
+                    .get(id)
+                    .is_some_and(|u| u == uid),
+            "conflict: virtual device was replaced"
+        );
+        let config = self.config()?;
+        let outputs = self.virtual_outputs(&config);
+        let mut graph = self.graph().clone();
+        let routes = graph["routes"].as_array_mut().context("expected routes")?;
+        let before = routes.len();
+        routes.retain(|route| {
+            !route["to"]
+                .as_str()
+                .and_then(|alias| outputs.get(alias))
+                .is_some_and(|target| target == id)
+        });
+        let removed = before - routes.len();
+        if removed > 0 {
+            let mut args = json!({"graph":graph});
+            for field in ["inventory_generation", "selection_generation"] {
+                if let Some(value) = a.get(field) {
+                    args[field] = value.clone();
+                }
+            }
+            self.command("graph.apply", &args)?;
+        }
+        Ok(json!({"id":id,"uid":uid,"disconnected":removed,"registered":true}))
     }
     fn edit_virtuals<F: FnOnce()>(
         &mut self,
@@ -1638,6 +1723,10 @@ impl Controller {
                 .cloned()
                 .context("device missing");
         }
+        ensure!(
+            !publication::pending(&self.dir)?,
+            "conflict: unfinished virtual publication; resolve conflicts and restart"
+        );
         let path = self.root.join("virtual.toml");
         let regpath = self.dir.join("virtual-registry.json");
         let original = if path.try_exists()? {
@@ -1829,53 +1918,34 @@ impl Controller {
         // Pending edits to virtual.toml are never auto-published on restart.
         let mut saved = json!(registry);
         saved["published"] = json!({"root": self.root.canonicalize()?, "config":plan.config});
-        let persisted = serde_json::to_vec(&saved)?;
-        // The driver's change guard restores the previous table on any error.
-        let commit = if dsp_only {
-            None
-        } else {
-            Some(publish(&registry, &plan)?)
-        };
-        ensure!(
-            if path.try_exists()? {
-                Some(fs::read_to_string(&path)?)
-            } else {
-                None
-            } == original,
-            "conflict: virtual.toml changed"
-        );
-        if op != "virtual.publish" {
-            atomic(&path, next.as_bytes())?;
-        }
-        let mut save = || -> Result<Publication> {
-            atomic(&regpath, &persisted)?;
-            let ids = virtual_devices::published_ids(&self.dir, &self.root)?;
-            self.policy
-                .accept_virtuals(&next)
-                .map_err(anyhow::Error::msg)?;
-            Ok(ids)
-        };
-        let ids = match save() {
-            Ok(ids) => ids,
-            Err(e) => {
-                if let Some(bytes) = old_registry {
-                    atomic(&regpath, &bytes)?;
-                } else if regpath.try_exists()? {
-                    fs::remove_file(&regpath)?;
-                }
-                if op != "virtual.publish" {
-                    if let Some(s) = original {
-                        atomic(&path, s.as_bytes())?
-                    } else {
-                        fs::remove_file(&path)?
+        let accepted = publication::read(&self.dir.join("accepted.json"))?;
+        let (prepared, proposed) = self.policy.prepare_virtuals(&next, accepted.as_deref())?;
+        let mut journal = publication::Journal::prepare(
+            &self.dir,
+            &self.root,
+            self.publication_request.as_deref(),
+            dsp_only,
+            (original, next),
+            (old_registry, serde_json::to_string(&saved)?),
+            (accepted, proposed),
+        )?;
+        let (guarded, checked) = journal.plan(&self.dir)?;
+        if journal.hardware() {
+            match publish(&guarded, &checked) {
+                Ok(commit) => commit(),
+                Err(error) => {
+                    if !guarded.write_attempted.get() {
+                        journal.cancel_before_hal(&self.dir, &self.root)?;
                     }
+                    return Err(error);
                 }
-                return Err(e);
             }
-        };
-        if let Some(commit) = commit {
-            commit();
         }
+        // After HAL accepted the UUIDs, roll forward only. A rollback here
+        // would race external edits and could erase another writer's changes.
+        journal.finish(&self.dir, &self.root)?;
+        let ids = virtual_devices::published_ids(&self.dir, &self.root)?;
+        self.policy = prepared;
         self.publication = ids;
         self.virtual_devices = entries;
         self.virtual_sample_rate = file.engine.sample_rate;
@@ -1970,14 +2040,17 @@ impl Controller {
             .as_array()
             .into_iter()
             .flatten()
-            .map(|r| {
+            .enumerate()
+            .map(|(n, r)| {
                 json!([
                     r["id"],
                     r["from"],
                     r["to"],
                     r["from_channels"],
                     r["to_channels"],
-                    r["bindings"]
+                    r["bindings"],
+                    s["graph"]["routes"][n]["composite"]["id"],
+                    s["graph"]["routes"][n]["composite"]["definition"]
                 ])
             })
             .collect();
@@ -2007,10 +2080,13 @@ impl Controller {
             .as_array_mut()
             .unwrap()
         {
-            if let Some(original) = s["routes"]
+            if let Some((n, original)) = s["routes"]
                 .as_array()
-                .and_then(|list| list.iter().find(|v| v["id"] == r["id"]))
+                .and_then(|list| list.iter().enumerate().find(|(_, v)| v["id"] == r["id"]))
             {
+                if let Some(fx) = s["graph"]["routes"][n].get("composite") {
+                    r["composite"] = fx.clone();
+                }
                 for key in ["mute", "gain_db"] {
                     if original["bindings"][key].is_string() {
                         r[key] = original[key].clone();
@@ -2089,7 +2165,11 @@ impl Controller {
             && snap["graph"]["virtual_devices"]
                 .as_array()
                 .is_some_and(|v| !v.is_empty());
-        if (!managed && !references_virtual)
+        let has_composite = self.uses_policy()
+            && snap["graph"]["routes"]
+                .as_array()
+                .is_some_and(|rows| rows.iter().any(|r| r["composite"].is_object()));
+        if (!managed && !references_virtual && !has_composite)
             || (g.routes.is_empty() && (managed || g.virtual_devices.is_empty()))
         {
             return Ok(None);
@@ -2108,11 +2188,12 @@ impl Controller {
         let mut matched = BTreeSet::new();
         let routes = graph["routes"].as_array_mut().unwrap();
         for (i, r) in routes.iter_mut().enumerate() {
-            if let Some((n, orig)) = base
-                .iter()
-                .enumerate()
-                .find(|(n, o)| !matched.contains(n) && o["from"] == r["from"] && o["to"] == r["to"])
-            {
+            if let Some((n, orig)) = base.iter().enumerate().find(|(n, o)| {
+                !matched.contains(n)
+                    && o["from"] == r["from"]
+                    && o["to"] == r["to"]
+                    && r["composite"] == snap["graph"]["routes"][*n]["composite"]
+            }) {
                 matched.insert(n);
                 for field in ["mute", "gain_db"] {
                     ensure!(
@@ -2125,6 +2206,14 @@ impl Controller {
                 r["id"] = orig["id"].clone();
                 r["bindings"] = orig["bindings"].clone();
             } else {
+                ensure!(
+                    r.get("composite").is_none()
+                        && !base.iter().enumerate().any(|(n, o)| !matched.contains(&n)
+                            && o["from"] == r["from"]
+                            && o["to"] == r["to"]
+                            && o["composite"].is_object()),
+                    "conflict: composite mismatch"
+                );
                 let mut id = format!("edit:{i}");
                 while base.iter().any(|r| r["id"] == id) {
                     id.push('_');
@@ -2473,6 +2562,7 @@ impl Controller {
                 }
                 return Ok(json!({"meters":meters}));
             }
+            "virtual.disconnect" => return self.disconnect_virtual(a),
             "virtual.plan" | "virtual.rate" | "virtual.show" | "virtual.publish"
             | "virtual.list" | "virtual.create" | "virtual.update" | "virtual.remove" => {
                 return self.virtuals(op, a);
@@ -2890,7 +2980,9 @@ impl Controller {
                 );
             }
             self.services.request_id(key);
+            self.publication_request = key.map(str::to_owned);
             let result = self.command(op, args);
+            self.publication_request = None;
             self.services.request_id(None);
             let result = result?;
             Ok(
@@ -3691,6 +3783,76 @@ channels=2
     }
 
     #[test]
+    fn interrupted_virtual_create_recovers_before_auto_restore_and_disconnect_keeps_registration() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("config");
+        fs::create_dir(&root).unwrap();
+        fs::write(dir.path().join("root"), root.to_str().unwrap()).unwrap();
+        let mut c = Controller::new(dir.path().to_owned()).unwrap();
+        c.safety.paused = true;
+        c.publication_request = Some("create-voice".into());
+        let mut uid = String::new();
+        let interrupted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = c.edit_virtuals(
+                "virtual.create",
+                &json!({"id":"voice","name":"Voice","channels":1,"input_only":true}),
+                |reg, _| {
+                    uid = reg.device_uid("Voice")?;
+                    Ok(|| -> () { panic!("simulated exit after HAL") })
+                },
+            );
+        }));
+        assert!(interrupted.is_err() && !uid.is_empty());
+        assert!(!root.join("virtual.toml").exists());
+        assert!(!dir.path().join("virtual-registry.json").exists());
+        assert!(publication::pending(dir.path()).unwrap());
+        fs::write(root.join("virtual.toml"), "# external").unwrap();
+        assert!(
+            c.restore_virtuals(|_, _| panic!("refuse before HAL"))
+                .is_err()
+        );
+        assert!(c.publication.is_empty());
+        fs::remove_file(root.join("virtual.toml")).unwrap();
+        let mut calls = 0;
+        c.restore_virtuals(|reg, _| {
+            calls += 1;
+            assert_eq!(reg.device_uid("Voice")?, uid);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(calls, 1);
+        assert_eq!(c.publication["voice"], uid);
+        assert!(!publication::pending(dir.path()).unwrap());
+        let before = fs::read(dir.path().join("virtual-registry.json")).unwrap();
+        c.manual = Some(
+            json!({"virtual_devices":[{"name":"voice","channels":1,"input_only":true}],
+            "routes":[
+                {"from":"mic","to":"voice","from_channels":[1],"to_channels":[1]},
+                {"from":"mic","to":"monitor","from_channels":[1],"to_channels":[1]}
+            ]}),
+        );
+        assert!(
+            c.command("virtual.disconnect", &json!({"id":"voice","uid":"stale"}))
+                .is_err()
+        );
+        assert_eq!(c.routes().len(), 2);
+        let args = json!({"id":"voice","uid":uid});
+        assert_eq!(
+            c.command("virtual.disconnect", &args).unwrap()["disconnected"],
+            1
+        );
+        assert_eq!(
+            c.command("virtual.disconnect", &args).unwrap()["disconnected"],
+            0
+        );
+        assert_eq!(c.graph()["routes"][0]["to"], "monitor");
+        assert_eq!(c.publication["voice"], uid);
+        assert_eq!(
+            fs::read(dir.path().join("virtual-registry.json")).unwrap(),
+            before
+        );
+    }
+    #[test]
     fn virtual_registry_rejects_other_roots_before_publication() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("A");
@@ -4003,6 +4165,69 @@ channels=2
         );
         assert_eq!(c.status()["virtual_devices"], devices);
         assert!(c.status()["snapshot"]["virtual_refs"][0]["uid"].is_null());
+    }
+    #[test]
+    fn composite_policy_stays_pinned_across_cable_edits() {
+        use sha2::{Digest, Sha256};
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("config");
+        fs::create_dir_all(root.join("presets")).unwrap();
+        fs::create_dir_all(root.join("composites")).unwrap();
+        fs::write(dir.path().join("root"), root.to_str().unwrap()).unwrap();
+        let source = include_str!("../design/graph/voice.toml");
+        let hash = format!("sha256:{:x}", Sha256::digest(source.as_bytes()));
+        fs::write(root.join("composites/voice-1.toml"), source).unwrap();
+        fs::write(
+            root.join("presets/board.luau"),
+            r#"
+return {params={amount={type="number",default=3}}, build=function(ctx,p)
+ local g=ctx:graph({sample_rate=48000, buffer="auto"})
+ local voice=g:composite("talk",{id="voice",revision=1,digest="HASH"},{pitch=g:bind("amount")})
+ g:route("wet","mic","phones",{channels={{1,1}},composite=voice})
+ return g
+end}"#
+                .replace("HASH", &hash),
+        )
+        .unwrap();
+        fs::write(
+            root.join("main.luau"),
+            "return {select=function(ctx) return ctx:preset('board') end}",
+        )
+        .unwrap();
+        let mut c = Controller::new(dir.path().to_owned()).unwrap();
+        c.safety.paused = true;
+        c.update_inventory(json!({"all":[],"inputs":[],"outputs":[]}), false);
+        c.command("config.reload", &json!({})).unwrap();
+        c.command("preset.apply", &json!({"id":"board"})).unwrap();
+        let mut legacy = c.graph().clone();
+        legacy["routes"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("composite")
+            .unwrap();
+        assert!(c.command("graph.apply", &json!({"graph":legacy})).is_err());
+        c.command(
+            "route.draft_add",
+            &json!({"route":{"from":"mic","to":"id:extra","from_channels":[1],"to_channels":[1]}}),
+        )
+        .unwrap();
+        c.command("route.set", &json!({"id":"wet","set":{"mute":true}}))
+            .unwrap();
+        c.command("param.set", &json!({"set":{"amount":4}}))
+            .unwrap();
+        c.command("draft.apply", &json!({})).unwrap();
+        assert!(c.uses_policy());
+        assert_eq!(c.routes()[0]["id"], "wet");
+        assert_eq!(c.graph()["routes"][0]["mute"], true);
+        assert_eq!(
+            c.config().unwrap().routes[0]
+                .composite
+                .as_ref()
+                .unwrap()
+                .values["pitch"],
+            4.
+        );
+        assert_eq!(c.routes().len(), 2);
     }
     #[test]
     fn managed_scene_saves_only_applied_routes_and_preserves_bindings() {

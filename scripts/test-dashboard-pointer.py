@@ -12,7 +12,7 @@ ROOT = Path(__file__).resolve().parent.parent
 def stage(dest):
     for file in ("Cargo.toml", "Cargo.lock", "build.rs"):
         shutil.copy(ROOT / file, dest)
-    for tree in ("src", "crates"):
+    for tree in ("src", "crates", "vendor", "design"):
         shutil.copytree(ROOT / tree, dest / tree, ignore=shutil.ignore_patterns("target", ".git", "node_modules", "dashboard"))
     dashboard = dest / "crates/audiorouter-dashboard"
     with (dashboard / "Cargo.toml").open("a") as f:

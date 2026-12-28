@@ -8,11 +8,14 @@
 #include <math.h>
 #include <pthread.h>
 #include <stdlib.h>
+#include <stdatomic.h>
 #include <string.h>
 
 #define PLUGIN_ID "dev.amas.koe.clap"
 
 struct ar_effect {
+    clap_host_t host;
+    atomic_bool unsupported;
     const clap_plugin_entry_t *entry;
     const clap_plugin_t *plugin;
     uint32_t max_frames, latency;
@@ -26,12 +29,15 @@ static const void *extension(const clap_host_t *h, const char *id) {
     (void)id;
     return NULL;
 }
-static void noop(const clap_host_t *h) { (void)h; }
+static void unsupported_request(const clap_host_t *h) {
+    ar_effect *e = h->host_data;
+    atomic_store_explicit(&e->unsupported, true, memory_order_release);
+}
 static const clap_host_t host = {
     .clap_version = CLAP_VERSION_INIT, .name = "AudioRouter", .vendor = "amas",
     .version = "1", .url = "https://github.com/gw31415/audiorouter",
-    .get_extension = extension, .request_restart = noop, .request_process = noop,
-    .request_callback = noop,
+    .get_extension = extension, .request_restart = unsupported_request, .request_process = unsupported_request,
+    .request_callback = unsupported_request,
 };
 
 static void on_main(dispatch_function_t fn, void *arg) {
@@ -79,7 +85,7 @@ static void activate(void *arg) {
     const clap_plugin_factory_t *f = entry->get_factory(CLAP_PLUGIN_FACTORY_ID);
     if (!f || !f->get_plugin_count || !f->get_plugin_descriptor || !f->create_plugin ||
         f->get_plugin_count(f) != 1 || !matches(f->get_plugin_descriptor(f, 0))) return;
-    const clap_plugin_t *p = e->plugin = f->create_plugin(f, &host, PLUGIN_ID);
+    const clap_plugin_t *p = e->plugin = f->create_plugin(f, &e->host, PLUGIN_ID);
     if (!p || !matches(p->desc) || !p->destroy || !p->init || !p->get_extension ||
         !p->activate || !p->deactivate || !p->start_processing || !p->stop_processing ||
         !p->process || !p->reset || !p->init(p) || !profile(p)) return;
@@ -103,11 +109,14 @@ ar_effect *ar_open(const clap_plugin_entry_t *entry, const char *path,
     if (!entry || !path || !max_frames || max_frames > INT32_MAX || !latency) return NULL;
     ar_effect *e = calloc(1, sizeof(*e));
     if (!e) return NULL;
+    e->host = host;
+    e->host.host_data = e;
+    atomic_init(&e->unsupported, false);
     e->entry = entry;
     e->max_frames = max_frames;
     activation a = {e, path, false};
     on_main(activate, &a);
-    if (!a.ready) {
+    if (!a.ready || atomic_load(&e->unsupported)) {
         ar_close(e);
         return NULL;
     }
@@ -147,7 +156,7 @@ static bool reject(const clap_output_events_t *list, const clap_event_header_t *
 bool ar_process(ar_effect *e, float *data, uint32_t n, const void *bytes, size_t size) {
     const clap_plugin_t *p = e->plugin;
     float values[2];
-    if (e->failed || !n || n > e->max_frames || size != sizeof(values) || !bytes) goto fail;
+    if (atomic_load(&e->unsupported) || e->failed || !n || n > e->max_frames || size != sizeof(values) || !bytes) goto fail;
     memcpy(values, bytes, sizeof(values)); // macOS is little endian; ac01 may be unaligned.
     clap_event_param_value_t events[2];
     for (uint32_t i = 0; i < 2; i++) {
@@ -172,7 +181,7 @@ bool ar_process(ar_effect *e, float *data, uint32_t n, const void *bytes, size_t
         .in_events = &input, .out_events = &output,
     };
     const clap_process_status status = p->process(p, &block);
-    if (status < CLAP_PROCESS_CONTINUE || status > CLAP_PROCESS_SLEEP) goto fail;
+    if (status != CLAP_PROCESS_CONTINUE || atomic_load(&e->unsupported)) goto fail;
     for (uint32_t i = 0; i < n; i++) if (!isfinite(data[i])) goto fail;
     return true;
 fail:

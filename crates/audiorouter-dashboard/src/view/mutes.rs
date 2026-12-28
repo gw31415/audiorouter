@@ -44,6 +44,7 @@ fn target(status: &Value, id: &str) -> Option<Value> {
         endpoints,
         route["from_channels"],
         route["to_channels"],
+        route["composite"],
         snapshot["routes"][i]["bindings"]["mute"]
     ]))
 }
@@ -168,6 +169,7 @@ mod tests {
             "selection",
             "inventory",
             "channels",
+            "composite",
         ] {
             let (tx, rx) = mpsc::sync_channel(4);
             let mut queue = Mutes::default();
@@ -184,6 +186,9 @@ mod tests {
                 "route" => after["data"]["snapshot"]["routes"][1]["id"] = json!("c"),
                 "selection" => after["data"]["snapshot"]["selection_generation"] = json!(3),
                 "inventory" => after["data"]["inventory_generation"] = json!(5),
+                "composite" => {
+                    after["data"]["graph"]["routes"][1]["composite"] = json!({"id":"fx"})
+                }
                 "channels" => after["data"]["graph"]["routes"][1]["to_channels"] = json!([1]),
                 _ => {}
             }
