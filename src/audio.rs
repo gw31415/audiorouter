@@ -1391,13 +1391,41 @@ impl OutputState {
                 complete = false;
                 continue;
             }
-            // Revocation can race with selection on an independent sink.
-            let expired = route.discard_expired();
-            if expired > 0 {
-                self.meters.trimmed(expired);
-            }
-            route.fade_fresh(data.len() / self.channels);
+            // Never wait or reorder sources. An empty route can become
+            // readable while preparing its silence fallback. Fetch the
+            // cursor once more after doing that work, before mixing.
+            let frames = data.len() / self.channels;
             let (first, second) = route.consumer.as_slices();
+            let retry = first.is_empty() && second.is_empty();
+            if retry && !initialized {
+                data.fill(0.);
+                initialized = true;
+            }
+            // Revocation can race with selection on an independent sink.
+            let (first, second) = if retry
+                || route.fade_in
+                || route.input_frames.expired_end.load(Ordering::Acquire) != 0
+            {
+                let expired = route.discard_expired();
+                if expired > 0 {
+                    self.meters.trimmed(expired);
+                }
+                route.fade_fresh(frames);
+                let (a, b) = route.consumer.as_slices();
+                #[cfg(feature = "route-profile")]
+                if retry {
+                    let recovered = ((a.len() + b.len()) / route.channels).min(frames);
+                    if recovered != 0 {
+                        route
+                            .input_frames
+                            .recovered
+                            .fetch_add(recovered, Ordering::Relaxed);
+                    }
+                }
+                (a, b)
+            } else {
+                (first, second)
+            };
             #[cfg(feature = "route-profile")]
             route.input_frames.read(
                 &route.consumer,

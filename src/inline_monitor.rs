@@ -399,6 +399,8 @@ impl Control {
         }
         // A process may disappear between the list and its properties.
         // Retry a torn inventory once before handing over to the HAL feed.
+        #[cfg(feature = "route-profile")]
+        let _timer = route_profile::timer("owner_params");
         let exclusive = exclusive_writer(self.id).or_else(|| exclusive_writer(self.id));
         let data = if exclusive == Some(true) {
             if self.selector == 0 {

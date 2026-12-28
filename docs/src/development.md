@@ -68,3 +68,47 @@ These timings measure callback work and exclude the device path.
 
 Use `scripts/clap-timing.py FILE...` to summarize one or more run logs,
 keeping the initial second separate from steady operation.
+
+### Passive route diagnostics at 48 kHz
+
+Build the service with `--features route-profile` and sign the app in the
+usual way. This feature is off by default. It adds `data.route_profile`
+to `audiorouter metrics --json` when the running service includes it.
+Collect snapshots at intervals of a few seconds. Audio callbacks write
+preallocated counters, histograms and timestamps. No PCM is exported.
+All profile counters reset when the corresponding route is replaced.
+
+Match by source, destination, Inline flag and route occurrence. Separate
+startup, changes, standby, long callback gaps and normal operation.
+Compare deltas only for continuous streams. Service totals update on a
+slower tick, so their sampling windows can differ slightly.
+
+- `starved`, `quiet`, `excess` and `drop_active` count frames on the
+  selected path. `drop_idle` counts failed writes to standby. `recovered`
+  reports frames published while the consumer was preparing for silence.
+  Missing frames still count even when another route supplies audio.
+- `standby_skipped` and `takeover_skipped` count intentional timeline
+  selection. `discarded` counts expired audio, including `expired_idle`
+  on standby. Selected expired frames contribute to service trims.
+- `period`, `queue` and `idle` use frame bins capped at 512, 120 and
+  120. `gap_10us` saturates at 2 ms and `cost_us` at 400 µs. `late`
+  compares elapsed callback work with the block duration at 48 kHz.
+  Control-stage histograms use millisecond bins capped at one second.
+- `latency_10us` estimates capture-to-playback time from the two device
+  timestamps at the first consumed frame. Add the processor's intrinsic
+  latency for Inline. `active_10us` includes any nonzero source channel
+  before mapping and gain. Both saturate at 20 ms. Exclude mixed-period,
+  saturated, unstamped and interrupted windows from latency comparisons.
+  Use an isolated physical loopback to check acoustic delay.
+- `short_after_quiet_10ms` groups shortages by time since the last quiet
+  splice. The last bin includes all intervals of at least one second.
+  Proximity alone cannot establish causation.
+
+Replay synthetic jitter, drift, silence and sink stalls without opening
+a device. Run both commands and compare PCM checksums and frame counts.
+The wall-clock percentiles include the synthetic input and output work.
+
+```sh
+cargo test --release --locked --bin audiorouter period_replay -- --ignored --nocapture
+cargo test --release --locked --bin audiorouter --features route-profile period_replay -- --ignored --nocapture
+```

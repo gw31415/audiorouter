@@ -740,11 +740,19 @@ impl Controller {
         self.change("device.change");
     }
     fn inventory(&mut self) -> Result<Value> {
-        let devices = audiorouter_core::list_audio_devices()?;
+        let devices = {
+            #[cfg(feature = "route-profile")]
+            let _timer = crate::audio::route_profile::timer("inventory");
+            audiorouter_core::list_audio_devices()?
+        };
         #[cfg(target_os = "macos")]
         let devices = {
             let mut devices = devices;
-            crate::headphones::enrich(&mut devices);
+            {
+                #[cfg(feature = "route-profile")]
+                let _timer = crate::audio::route_profile::timer("headphones");
+                crate::headphones::enrich(&mut devices)
+            };
             devices
         };
         let mut inventory = serde_json::to_value(devices)?;
@@ -1275,6 +1283,8 @@ impl Controller {
         Ok(reduced)
     }
     fn tick(&mut self, slow: bool) {
+        #[cfg(feature = "route-profile")]
+        let _timer = crate::audio::route_profile::timer("tick");
         for host in self.services.selections() {
             host.renew_due();
         }
@@ -1302,7 +1312,11 @@ impl Controller {
             }
             if slow {
                 #[cfg(target_os = "macos")]
-                engine.poll_monitors();
+                {
+                    #[cfg(feature = "route-profile")]
+                    let _timer = crate::audio::route_profile::timer("monitors");
+                    engine.poll_monitors()
+                };
                 let bank = engine.meter_bank();
                 let (input, output) = bank.take_xruns();
                 let (dropped, starved, trimmed) = bank.take_route_counts();
@@ -1348,14 +1362,22 @@ impl Controller {
             };
             #[cfg(target_os = "macos")]
             check(self);
-            services::reconcile(self);
+            {
+                #[cfg(feature = "route-profile")]
+                let _timer = crate::audio::route_profile::timer("services");
+                services::reconcile(self)
+            };
             #[cfg(target_os = "macos")]
             check(self);
             self.refresh();
             #[cfg(target_os = "macos")]
             {
                 check(self);
-                self.sync_control(true);
+                {
+                    #[cfg(feature = "route-profile")]
+                    let _timer = crate::audio::route_profile::timer("sync");
+                    self.sync_control(true)
+                };
                 check(self);
             }
         }

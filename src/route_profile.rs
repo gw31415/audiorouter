@@ -114,6 +114,7 @@ pub(super) struct Profile {
     pub(super) standby_skipped: AtomicUsize,
     pub(super) takeover_skipped: AtomicUsize,
     pub(super) expired_idle: AtomicUsize,
+    pub(super) recovered: AtomicUsize,
     pub(super) discarded: AtomicUsize,
 }
 impl std::ops::Deref for Profile {
@@ -246,12 +247,63 @@ impl Profile {
             "switches":self.switches.load(Relaxed),"short_after_quiet_10ms":self.after_quiet.read(),"short_age_10us":self.short_age.read(),
             "last_quiet_ns":self.last_quiet_t.load(Relaxed),"last_short_ns":self.last_short.load(Relaxed),
             "short_offset_10us":self.short_gap.read(),"last_short_input_ns":self.last_short_input.load(Relaxed),
-            "standby_skipped":self.standby_skipped.load(Relaxed),"takeover_skipped":self.takeover_skipped.load(Relaxed),"expired_idle":self.expired_idle.load(Relaxed),"discarded":self.discarded.load(Relaxed)})
+            "recovered":self.recovered.load(Relaxed),"standby_skipped":self.standby_skipped.load(Relaxed),"takeover_skipped":self.takeover_skipped.load(Relaxed),"expired_idle":self.expired_idle.load(Relaxed),"discarded":self.discarded.load(Relaxed)})
     }
+}
+// Only the control loop runs these timers. The bins saturate at one
+// second. Keep the exact maximum and timestamp for longer HAL stalls.
+#[derive(Default)]
+struct Timing {
+    ms: Hist<1001>,
+    worst_us: AtomicUsize,
+    worst_at: AtomicUsize,
+    last_end: AtomicUsize,
+    gap_ms: Hist<1001>,
+}
+const STAGES: [&str; 7] = [
+    "owner_params",
+    "inventory",
+    "headphones",
+    "services",
+    "monitors",
+    "sync",
+    "tick",
+];
+static CONTROL: OnceLock<[Timing; STAGES.len()]> = OnceLock::new();
+pub(crate) struct Timer(&'static Timing, Instant);
+pub(crate) fn timer(name: &str) -> Timer {
+    let index = STAGES.iter().position(|&n| n == name).unwrap();
+    Timer(
+        &CONTROL.get_or_init(Default::default)[index],
+        Instant::now(),
+    )
+}
+impl Drop for Timer {
+    fn drop(&mut self) {
+        let elapsed = self.1.elapsed().as_micros() as usize;
+        let at = now();
+        self.0.ms.add(elapsed / 1000);
+        if elapsed > self.0.worst_us.fetch_max(elapsed, Relaxed) {
+            self.0.worst_at.store(at, Relaxed);
+        }
+        let last = self.0.last_end.swap(at, Relaxed);
+        if last != 0 {
+            self.0.gap_ms.add(at.saturating_sub(last) / 1_000_000);
+        }
+    }
+}
+fn control_snapshot() -> Value {
+    let mut v = json!({});
+    if let Some(control) = CONTROL.get() {
+        for (name, t) in STAGES.iter().zip(control) {
+            v[*name] = json!({"ms":t.ms.read(),"worst_us":t.worst_us.load(Relaxed),"worst_at":t.worst_at.load(Relaxed),"gap_ms":t.gap_ms.read()});
+        }
+    }
+    v
 }
 pub(crate) fn snapshot() -> Value {
     let routes = ROUTES.lock().unwrap();
-    json!({"mono_ns":now(),"expired":EXPIRIES.load(Relaxed),"revoked":REVOKED.load(Relaxed),"unknown":OWNER_UNKNOWN.load(Relaxed),"other":OWNER_OTHER.load(Relaxed),"missing":PARAM_MISSING.load(Relaxed),"stalled":STALLED.load(Relaxed),"routes":routes.iter().filter_map(Weak::upgrade).map(|p|p.snapshot()).collect::<Vec<_>>()})
+    json!({"mono_ns":now(),"control":control_snapshot(),"expired":EXPIRIES.load(Relaxed),"revoked":REVOKED.load(Relaxed),"unknown":OWNER_UNKNOWN.load(Relaxed),"other":OWNER_OTHER.load(Relaxed),"missing":PARAM_MISSING.load(Relaxed),"stalled":STALLED.load(Relaxed),"routes":routes.iter().filter_map(Weak::upgrade).map(|p|p.snapshot()).collect::<Vec<_>>()})
 }
 impl InputState {
     pub(super) fn profiled(&mut self, n: usize, device: usize, run: impl FnOnce(&mut Self)) {

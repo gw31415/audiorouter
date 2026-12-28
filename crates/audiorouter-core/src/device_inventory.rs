@@ -5,6 +5,7 @@ use std::collections::{HashMap, HashSet};
 use cpal::traits::{DeviceTrait, HostTrait};
 use serde::Serialize;
 
+#[cfg(not(target_os = "macos"))]
 use crate::devices::{collect_devices, max_channels, preferred_channels};
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -34,12 +35,69 @@ pub struct DevicesResponse {
     pub all: Vec<AudioDeviceInfo>,
 }
 
+#[cfg(target_os = "macos")]
+fn logical_output(uid: &str, input: Option<u16>, output: Option<u16>) -> Option<u16> {
+    output.or_else(|| input.filter(|_| crate::devices::mix_namespace(uid)))
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn only_microphone_mixes_mirror_input_width() {
+    let token = "1234567890abcdef1234567890abcdef";
+    for prefix in ["dev.amas.virtualmix.", "dev.amas.audiorouter."] {
+        let uid = format!("{prefix}{token}");
+        assert_eq!(logical_output(&uid, Some(2), None), Some(2));
+        assert_eq!(logical_output(&uid, Some(2), Some(4)), Some(4));
+        assert_eq!(logical_output(&uid, None, None), None);
+    }
+    assert_eq!(logical_output("ordinary", Some(2), None), None);
+    assert_eq!(logical_output("ordinary", None, Some(1)), Some(1));
+}
+
 /// Enumerate currently visible system audio devices without reading audiorouter config.
 pub fn list_audio_devices() -> anyhow::Result<DevicesResponse> {
     let host = cpal::default_host();
     let default_input = host.default_input_device().and_then(|d| d.id().ok());
     let default_output = host.default_output_device().and_then(|d| d.id().ok());
     let mut endpoints = std::collections::BTreeMap::new();
+    // CPAL implements supports_input/output by querying the complete format
+    // list. Do not enumerate inputs twice for microphone-only mixes or query
+    // formats again to determine the maximum. Nothing survives this snapshot.
+    #[cfg(target_os = "macos")]
+    for device in host.devices()? {
+        let Ok(id) = device.id() else { continue };
+        let input = device
+            .supported_input_configs()
+            .ok()
+            .and_then(|c| c.map(|v| v.channels()).max());
+        let native_output = device
+            .supported_output_configs()
+            .ok()
+            .and_then(|c| c.map(|v| v.channels()).max());
+        let output = logical_output(id.id(), input, native_output);
+        if input.is_none() && output.is_none() {
+            continue;
+        }
+        let pair = endpoints.entry(id.to_string()).or_insert((None, None));
+        let input_width = if let Some(max) = input {
+            let width = device.default_input_config().map_or(0, |c| c.channels());
+            pair.0 = Some((device.clone(), max, width));
+            width
+        } else {
+            0
+        };
+        if let Some(max) = output {
+            // A hidden writer shares the public microphone format. Reuse
+            // that exact snapshot, including its default channel count.
+            let width = if native_output.is_some() {
+                device.default_output_config().map_or(0, |c| c.channels())
+            } else {
+                input_width
+            };
+            pair.1 = Some((device, max, width));
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
     for input in [true, false] {
         for device in collect_devices(&host, input)? {
             // A device can retire between enumeration and the property read.
@@ -55,8 +113,20 @@ pub fn list_audio_devices() -> anyhow::Result<DevicesResponse> {
     }
     let mut all = Vec::new();
     for (id, (input, output)) in &endpoints {
-        let input = input.as_ref();
-        let output = output.as_ref();
+        #[cfg(target_os = "macos")]
+        let (preferred_input_channels, preferred_output_channels) = (
+            input.as_ref().map_or(0, |v| v.2),
+            output.as_ref().map_or(0, |v| v.2),
+        );
+        #[cfg(target_os = "macos")]
+        let (input, output, max_input_channels, max_output_channels) = (
+            input.as_ref().map(|v| &v.0),
+            output.as_ref().map(|v| &v.0),
+            input.as_ref().map_or(0, |v| v.1),
+            output.as_ref().map_or(0, |v| v.1),
+        );
+        #[cfg(not(target_os = "macos"))]
+        let (input, output) = (input.as_ref(), output.as_ref());
         let device = input.or(output).unwrap();
         // CPAL's macOS Display calls description() again, returning fmt::Error
         // on removal. Calling to_string() in that case would panic.
@@ -106,9 +176,21 @@ pub fn list_audio_devices() -> anyhow::Result<DevicesResponse> {
                 "headphones_not_verified"
             }
             .into(),
+            #[cfg(target_os = "macos")]
+            max_input_channels,
+            #[cfg(target_os = "macos")]
+            max_output_channels,
+            #[cfg(not(target_os = "macos"))]
             max_input_channels: input.and_then(|d| max_channels(d, true)).unwrap_or(0),
+            #[cfg(not(target_os = "macos"))]
             max_output_channels: output.and_then(|d| max_channels(d, false)).unwrap_or(0),
+            #[cfg(target_os = "macos")]
+            preferred_input_channels,
+            #[cfg(target_os = "macos")]
+            preferred_output_channels,
+            #[cfg(not(target_os = "macos"))]
             preferred_input_channels: input.map(|d| preferred_channels(d, true)).unwrap_or(0),
+            #[cfg(not(target_os = "macos"))]
             preferred_output_channels: output.map(|d| preferred_channels(d, false)).unwrap_or(0),
             is_default_input: default_input.as_ref() == Some(&endpoint),
             is_default_output: default_output.as_ref() == Some(&endpoint),
