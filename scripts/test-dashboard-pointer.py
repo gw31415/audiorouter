@@ -10,6 +10,8 @@ ROOT = Path(__file__).resolve().parent.parent
 
 
 def stage(dest):
+    (dest / "scripts").mkdir(exist_ok=True)
+    shutil.copy(ROOT / "scripts/build-denoise.sh", dest / "scripts")
     for file in ("Cargo.toml", "Cargo.lock", "build.rs"):
         shutil.copy(ROOT / file, dest)
     for tree in ("src", "crates", "vendor", "design"):

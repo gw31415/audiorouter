@@ -25,7 +25,7 @@ impl Wiring {
     }
     pub fn y(&self, key: &str, source: bool, index: usize, h: f32) -> Option<f32> {
         let ports = self.ports.get(&(key.into(), source))?;
-        Some(h * (0.27 + 0.67 * (index as f32 + 0.5) / ports.len().max(1) as f32))
+        Some(control_port_y(h, index, ports.len()))
     }
     pub fn wire_y(&self, i: usize, key: &str, source: bool, h: f32) -> Option<f32> {
         let ports = self.ports.get(&(key.into(), source))?;
@@ -57,31 +57,35 @@ impl Wiring {
                     }
                 }
             }
+            for v in p.outlets.values() {
+                if let Some(uid) = v["uid"].as_str() {
+                    cards.remove(&format!("device:coreaudio:{uid}"));
+                }
+            }
             w.links.clear();
             w.pending = s.edit.dirty() || p.pending;
             for n in &d.nodes {
                 let key = format!("node:{}", n.id);
-                let title = if n.plugin.is_some() {
-                    "Koe".into()
-                } else if n.gain_db.is_some() {
-                    "Gain".into()
-                } else if let Some(c) = &n.composite {
-                    c.id.clone()
-                } else {
-                    "Mix".into()
-                };
+                let class = s.node_class(n);
+                let title = this.node_title(n);
                 let rows = s.edit.settings(&n.id);
                 let val = |i: usize| {
                     rows.get(i)
                         .and_then(|r| r["value"].as_f64())
                         .unwrap_or_default()
                 };
-                let detail = if n.gain_db.is_some() {
+                let detail = if class.kind == "denoise" {
+                    format!("低減量 {:.1} dB", val(0))
+                } else if n.gain_db.is_some() {
                     format!("{:+.1} dB", val(0))
                 } else if n.plugin.is_some() {
                     format!("{:+.1} / {:+.1} 半音", val(0), val(1))
                 } else if n.composite.is_some() {
-                    "複合デバイス  ›".into()
+                    format!(
+                        "{} → {}",
+                        n.composite.as_ref().unwrap().inputs.len(),
+                        n.composite.as_ref().unwrap().outputs.len()
+                    )
                 } else {
                     format!(
                         "{} 入力",
@@ -90,6 +94,10 @@ impl Wiring {
                 };
                 let mut card = group::Card {
                     online: true,
+                    symbol: class.symbol,
+                    effect: class.has("Effect"),
+                    virtual_device: class.has("Virtual"),
+                    public: Some(class.has("Published")),
                     title,
                     subtitle: Some(detail),
                     ..Default::default()
@@ -121,6 +129,9 @@ impl Wiring {
                 cards.insert(key, card);
             }
             for e in &d.edges {
+                if e.to[0] == "$out" && p.outlets.contains_key(&format!("$out:{}", e.to[1])) {
+                    continue;
+                }
                 let resolve = |pin: &[String; 2]| -> Option<String> {
                     if !pin[0].starts_with('$') {
                         return Some(format!("node:{}", pin[0]));
@@ -210,7 +221,7 @@ pub(super) fn arrange_nodes(
         cols[i].push(key.clone());
     }
     let card = ((width - 48. - last as f32 * 74.) / (last + 1) as f32).clamp(138., 190.);
-    let pitch = ((width - 64. - card) / last as f32).clamp(card + 52., card + 150.);
+    let pitch = ((width - 100. - card) / last as f32).clamp(card + 52., card + 150.);
     let mut out = Positions::new();
     for (x, col) in cols.iter_mut().enumerate() {
         col.sort_by_key(|n| {

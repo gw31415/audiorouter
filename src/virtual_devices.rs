@@ -197,6 +197,7 @@ impl Registry {
     pub fn describe(&self, id: &str, d: &crate::config::VirtualDeviceConfig) -> Value {
         let mut v = json!(d);
         v["input_only"] = json!(d.input_only);
+        v["published"] = json!(d.published);
         v["low_latency"] = json!(d.low_latency);
         v["id"] = json!(id);
         v["limiter"] = json!(self.entries.get(id).is_some_and(|e| e.limiter));
@@ -297,8 +298,11 @@ mod mac {
                     0
                 };
             record[12..16].copy_from_slice(
-                &(u32::from(dev.channels) | flags | if dev.input_only { INPUT_ONLY } else { 0 })
-                    .to_le_bytes(),
+                &(u32::from(dev.channels)
+                    | flags
+                    | if dev.published { 0 } else { 0x1000_0000 }
+                    | if dev.input_only { INPUT_ONLY } else { 0 })
+                .to_le_bytes(),
             );
             record[16..16 + dev.name.len()].copy_from_slice(dev.name.as_bytes());
             record[144..].copy_from_slice(

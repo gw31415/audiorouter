@@ -471,6 +471,7 @@ mod tests {
                 name: format!("Bus {i}"),
                 low_latency: true,
                 input_only: false,
+                published: true,
                 channels: 1,
             })
             .collect();
@@ -480,6 +481,7 @@ mod tests {
             name: "extra".into(),
             low_latency: true,
             input_only: false,
+            published: true,
             channels: 2,
         });
         assert!(validate_config(config.clone()).is_err());

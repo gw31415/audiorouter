@@ -64,7 +64,11 @@ pub fn list_audio_devices() -> anyhow::Result<DevicesResponse> {
     // list. Do not enumerate inputs twice for microphone-only mixes or query
     // formats again to determine the maximum. Nothing survives this snapshot.
     #[cfg(target_os = "macos")]
-    for device in host.devices()? {
+    let mut visible: Vec<_> = host.devices()?.collect();
+    #[cfg(target_os = "macos")]
+    crate::devices::append_private(&mut visible, None);
+    #[cfg(target_os = "macos")]
+    for device in visible {
         let Ok(id) = device.id() else { continue };
         let input = device
             .supported_input_configs()

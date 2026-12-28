@@ -35,6 +35,13 @@ menu="$app/Contents/Helpers/AudioRouterMenu.app"
 mkdir -p "$menu/Contents/MacOS" "$menu/Contents/Resources"
 cp "$bin/audiorouter" "$menu/Contents/MacOS/AudioRouterMenu"
 cp "$root/assets/AppIcon.icns" "$menu/Contents/Resources/"
+mkdir -p "$app/Contents/Frameworks" "$menu/Contents/Frameworks"
+dylib="$app/Contents/Frameworks/libspecbleach.dylib"
+sh "$root/scripts/build-denoise.sh" "$dylib"
+codesign --force --options runtime --timestamp=none --sign "${CODE_SIGN_IDENTITY:--}" "$dylib"
+cp "$dylib" "$menu/Contents/Frameworks/"
+cp "$root/vendor/libspecbleach/LICENSE" "$app/Contents/Resources/libspecbleach-LICENSE.txt"
+cp "$root/vendor/libspecbleach/thirdparty/pffft/LICENSE.txt" "$app/Contents/Resources/pffft-LICENSE.txt"
 cat > "$menu/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <plist version="1.0"><dict>

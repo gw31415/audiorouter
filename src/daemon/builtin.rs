@@ -16,7 +16,7 @@ fn device(d: &Value, rev: u64, rate: u32) -> Value {
     row["inputs"] = d["channels"].clone();
     row["outputs"] = d["channels"].clone();
     row["rate"] = json!(rate);
-    row["values"] = json!({"name":d["name"],"channels":d["channels"],"input_only":d["input_only"]==true,"low_latency":d["low_latency"],"limiter":d["limiter"]});
+    row["values"] = json!({"name":d["name"],"channels":d["channels"],"input_only":d["input_only"]==true,"published":d["published"]!=false,"low_latency":d["low_latency"],"limiter":d["limiter"]});
     row
 }
 

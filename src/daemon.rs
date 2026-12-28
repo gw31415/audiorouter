@@ -146,6 +146,7 @@ const METHODS: &[&str] = &[
     "virtual.create",
     "virtual.remove",
     "virtual.disconnect",
+    "device.publish",
     "virtual.update",
     "plan.show",
     "plan.apply",
@@ -220,11 +221,12 @@ fn describe(op: &str) -> Value {
         }
         "provider.remove" => "provider:string uid:string revision:integer owner_epoch?:string",
         "provider.stop" => "provider:string uid:string",
+        "device.publish" => "uid:string published:boolean",
         "virtual.rate" => "sample_rate:integer",
         "virtual.publish" => "hash?:string",
         "scene.param_clear" => "id:string scene:string selection_generation:integer",
         "virtual.create" | "virtual.update" => {
-            "id:string name?:string channels?:integer input_only?:boolean low_latency?:boolean limiter?:boolean uid?:string"
+            "id:string name?:string channels?:integer input_only?:boolean published?:boolean low_latency?:boolean limiter?:boolean uid?:string"
         }
         "source.put" => "id:string source:string hash?:string",
         "source.delete" => "id:string hash:string",
@@ -813,6 +815,18 @@ impl Controller {
             devices
         };
         let mut inventory = serde_json::to_value(devices)?;
+        #[cfg(target_os = "macos")]
+        if let Some(ds) = inventory["all"].as_array_mut() {
+            for d in ds {
+                if let Some((_, visible)) = d["uid"]
+                    .as_str()
+                    .and_then(crate::direct_monitor::publication)
+                {
+                    d["published"] = json!(visible);
+                    d["managed"] = json!(true);
+                }
+            }
+        }
 
         self.services
             .heartbeat(self.engine.as_ref().is_none_or(AudioEngine::edits_applied));
@@ -1605,6 +1619,18 @@ impl Controller {
         }
         Ok(())
     }
+    fn sync_private_buses(&self) {
+        #[cfg(target_os = "macos")]
+        crate::devices::private_buses(
+            self.virtual_devices
+                .iter()
+                .filter(|d| d["published"] == false)
+                .filter_map(|d| d["uid"].as_str().map(str::to_owned))
+                .chain(crate::direct_monitor::managed_uids())
+                .collect(),
+            crate::direct_monitor::device_id,
+        );
+    }
     fn restore_virtuals(
         &mut self,
         publish: impl FnOnce(
@@ -1614,6 +1640,7 @@ impl Controller {
     ) -> Result<()> {
         self.publication.clear();
         self.virtual_devices.clear();
+        self.sync_private_buses();
         self.virtual_sample_rate = crate::config::DEFAULT_SAMPLE_RATE;
         // A pending intent must win over automatic restoration. Never publish
         // a stale registry between a HAL commit and file reconciliation.
@@ -1637,6 +1664,7 @@ impl Controller {
             self.policy = prepared;
             self.publication = virtual_devices::published_ids(&self.dir, &self.root)?;
             self.virtual_devices = entries;
+            self.sync_private_buses();
             self.virtual_sample_rate = plan.config.engine.sample_rate;
             return Ok(());
         }
@@ -1656,6 +1684,7 @@ impl Controller {
         let registry = virtual_devices::Registry::read(&self.dir, saved)?;
         let plan = validate_config(config).map_err(|e| anyhow::anyhow!(e.join("; ")))?;
         self.virtual_devices = registry.published_entries(&plan.config)?;
+        self.sync_private_buses();
         self.virtual_sample_rate = plan.config.engine.sample_rate;
         let ids = virtual_devices::published_ids(&self.dir, &self.root)?;
         // Restore only accepted channel counts and IDs. The on-disk source
@@ -1841,6 +1870,7 @@ impl Controller {
                         channels: 2,
                         low_latency: true,
                         input_only: false,
+                        published: true,
                     },
                 })
             }
@@ -1871,6 +1901,9 @@ impl Controller {
                 }
                 if let Some(v) = a.get("name") {
                     d.name = v.as_str().context("expected name")?.into()
+                }
+                if let Some(v) = a.get("published") {
+                    d.published = v.as_bool().context("expected published")?;
                 }
                 if let Some(v) = a.get("input_only") {
                     d.input_only = v.as_bool().context("expected input_only")?
@@ -1914,9 +1947,17 @@ impl Controller {
                 .iter()
                 .zip(&self.virtual_devices)
                 .all(|(next, old)| {
-                    ["id", "uid", "name", "channels", "low_latency", "input_only"]
-                        .iter()
-                        .all(|&k| next[k] == old[k])
+                    [
+                        "id",
+                        "uid",
+                        "name",
+                        "channels",
+                        "low_latency",
+                        "input_only",
+                        "published",
+                    ]
+                    .iter()
+                    .all(|&k| next[k] == old[k])
                 });
         // Republishing HAL can invalidate endpoint identities through an inventory
         // change. Refuse before writing files, including when previewing a plan.
@@ -1981,6 +2022,7 @@ impl Controller {
         self.policy = prepared;
         self.publication = ids;
         self.virtual_devices = entries;
+        self.sync_private_buses();
         self.virtual_sample_rate = file.engine.sample_rate;
         self.stats["virtual_restore_error"] = Value::Null;
         if !dsp_only {
@@ -2666,6 +2708,15 @@ impl Controller {
                 self.stop_audio();
                 self.safety.paused = true;
             }
+            #[cfg(target_os = "macos")]
+            "device.publish" => {
+                let uid = a["uid"].as_str().context("uid")?;
+                let on = a["published"].as_bool().context("published")?;
+                self.sync_private_buses();
+                crate::direct_monitor::publish(uid, on)?;
+                self.change(op);
+                return Ok(json!({"uid":uid,"published":on}));
+            }
             "device.list" => return Ok(self.devices.clone()),
             "device.show" => {
                 return Ok(self.devices["all"]
@@ -2686,6 +2737,19 @@ impl Controller {
                 if op == "provider.list" {
                     let (providers, discovering) = providers::list(self);
                     status["providers"] = Value::Array(providers);
+                    #[cfg(target_os = "macos")]
+                    for p in status["providers"].as_array_mut().unwrap() {
+                        if let Some(ds) = p["devices"].as_array_mut() {
+                            for d in ds {
+                                if let Some((_, visible)) = d["uid"]
+                                    .as_str()
+                                    .and_then(crate::direct_monitor::publication)
+                                {
+                                    d["published"] = json!(visible);
+                                }
+                            }
+                        }
+                    }
                     status["discovering"] = json!(discovering);
                 }
                 return Ok(status);

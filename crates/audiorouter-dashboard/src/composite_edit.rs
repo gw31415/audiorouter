@@ -1,5 +1,7 @@
 //! Drafts can have loose cables. Only a complete root can be compiled.
-use audiorouter::composite::{Control, Definition, Edge, Instance, KOE, Node, Target};
+#[cfg(test)]
+use audiorouter::composite::Instance;
+use audiorouter::composite::{Control, Definition, Edge, KOE, Node, Target};
 use serde_json::{Value, json};
 use std::collections::HashSet;
 
@@ -67,6 +69,7 @@ impl Editor {
     pub fn can_redo(&self) -> bool {
         !self.redo.is_empty()
     }
+    #[cfg(test)]
     pub fn validate(&self) -> Result<usize, String> {
         validate(&self.root)
     }
@@ -95,7 +98,7 @@ impl Editor {
                     .iter()
                     .any(|n| n.id == id && n.composite.is_some())
                 {
-                    return Err("複合ノードを選択してください。".into());
+                    return Err("複合デバイスを選択してください。".into());
                 }
                 self.path.push(id.into());
                 return Ok(());
@@ -117,6 +120,20 @@ impl Editor {
                 .ok_or("階層が見つかりません。")?;
         }
         match op {
+            "parameters" => {
+                let values = e["values"]
+                    .as_object()
+                    .filter(|v| !v.is_empty())
+                    .ok_or("変更がありません。")?;
+                for (key, value) in values {
+                    set(
+                        d,
+                        id,
+                        key,
+                        value.as_f64().ok_or("数値を指定してください。")? as f32,
+                    )?;
+                }
+            }
             "group" => groups::group(d, e, self.patch)?,
             "expand" => groups::expand(d, id, false)?,
             "connect" => connect(d, &e["from"], &e["to"], self.patch && self.path.is_empty())?,
@@ -155,6 +172,31 @@ impl Editor {
                 }
                 ports.push(port);
             }
+            "insert" if e["bridge"].is_object() && self.patch && self.path.is_empty() => {
+                let input: audiorouter::composite::Port =
+                    serde_json::from_value(e["bridge"]["input"].clone())
+                        .map_err(|_| "入力端子が不正です。")?;
+                let output: audiorouter::composite::Port =
+                    serde_json::from_value(e["bridge"]["output"].clone())
+                        .map_err(|_| "出力端子が不正です。")?;
+                if d.inputs.iter().any(|v| v.id == output.id)
+                    || d.outputs.iter().any(|v| v.id == input.id)
+                {
+                    return Err("使用中の端子です。".into());
+                }
+                let wire = d
+                    .edges
+                    .iter_mut()
+                    .find(|w| w.id == e["edge"])
+                    .ok_or("接続が変更されました。")?;
+                let src = wire.from.clone();
+                wire.from = ["$in".into(), output.id.clone()];
+                wire.id = format!("bridge_{}", wire.id);
+                let sink = json!(["$out", input.id]);
+                d.inputs.push(output);
+                d.outputs.push(input);
+                connect(d, &json!(src), &sink, true)?;
+            }
             "insert" => {
                 let index = d
                     .edges
@@ -162,11 +204,40 @@ impl Editor {
                     .position(|edge| edge.id == e["edge"])
                     .ok_or("接続が変更されました。")?;
                 let src = d.edges[index].from.clone();
-                add(d, e)?;
-                let n = d.nodes.last().unwrap();
-                let input = port(d, &json!(n.id), false)?;
-                let output = port(d, &json!(n.id), true)?;
-                d.edges[index].from = output;
+                let id = if let Some(id) = e["existing"].as_str() {
+                    if !d.nodes.iter().any(|n| n.id == id) {
+                        return Err("デバイスがありません。".into());
+                    }
+                    id.to_owned()
+                } else {
+                    add(d, e)?;
+                    d.nodes.last().unwrap().id.clone()
+                };
+                let endpoint = |key: &str| {
+                    if e[key].is_string() {
+                        json!([id, e[key]])
+                    } else {
+                        json!(id)
+                    }
+                };
+                let input = port(d, &endpoint("input"), false)?;
+                let output = port(d, &endpoint("output"), true)?;
+                let destination = d.edges[index].to.clone();
+                if src[0] == id || destination[0] == id {
+                    return Err("接続元と接続先は挿入できません。".into());
+                }
+                // Validate both halves with the same cycle and occupancy rules as dragging.
+                // Retain the downstream edge identity for gain, mute and channel bindings.
+                let old = d.edges.remove(index);
+                connect(
+                    d,
+                    &json!(output),
+                    &json!(destination),
+                    self.patch && self.path.is_empty(),
+                )?;
+                let mut downstream = d.edges.pop().unwrap();
+                downstream.id = old.id;
+                d.edges.insert(index, downstream);
                 connect(
                     d,
                     &json!(src),
@@ -199,15 +270,95 @@ impl Editor {
         Ok(())
     }
 
+    pub fn insertion_candidates(&self, edge: &str, catalog: &Value) -> Vec<(String, Value)> {
+        use audiorouter::device::Device;
+        let d = self.current();
+        let Some(wire) = d.edges.iter().find(|w| w.id == edge) else {
+            return vec![];
+        };
+        let mut choices = Vec::new();
+        let mut append = |label: String, mut spec: Value, child: Option<&Definition>| {
+            spec["edge"] = json!(edge);
+            spec["op"] = json!("insert");
+            if let Some(c) = child {
+                for i in &c.inputs {
+                    for o in &c.outputs {
+                        if d.edges
+                            .iter()
+                            .any(|e| e.to[0] == spec["existing"] && e.to[1] == i.id)
+                        {
+                            continue;
+                        }
+                        spec["input"] = json!(i.id);
+                        spec["output"] = json!(o.id);
+                        let title = if c.inputs.len() * c.outputs.len() > 1 {
+                            format!("{label}（{} → {}）", i.id, o.id)
+                        } else {
+                            label.clone()
+                        };
+                        choices.push((title, spec.clone()));
+                    }
+                }
+            } else {
+                choices.push((label, spec))
+            }
+        };
+        for class in Device::PROCESSING
+            .into_iter()
+            .filter_map(Device::processing)
+            .filter(|c| c.can_insert() && !c.has("Composite"))
+        {
+            append(class.title.into(), json!({"kind":class.kind}), None);
+        }
+        if let Some(map) = catalog.as_object() {
+            for (label, value) in map {
+                if let Ok(c) = serde_json::from_value::<Definition>(value.clone()) {
+                    append(
+                        format!("複合デバイス　{label}"),
+                        json!({"kind":"nested","library":label}),
+                        Some(&c),
+                    )
+                }
+            }
+        }
+        for n in &d.nodes {
+            let class = Device::node(n);
+            if !class.can_insert() || n.id == wire.from[0] || n.id == wire.to[0] {
+                continue;
+            }
+            if n.composite.is_none()
+                && !class.has("Mixer")
+                && d.edges.iter().any(|w| w.to[0] == n.id)
+            {
+                continue;
+            }
+            append(
+                format!("既存　{}（{}）", class.title, n.id),
+                json!({"existing":n.id}),
+                n.composite.as_deref(),
+            );
+        }
+        choices
+    }
     pub fn settings(&self, id: &str) -> Vec<Value> {
         let d = self.current();
-        ["gain","pitch","formant"].into_iter().filter_map(|key|{
+        let Some(node) = d.nodes.iter().find(|n| n.id == id) else {
+            return vec![];
+        };
+        if let Some(inner) = &node.composite {
+            return inner.controls.iter().map(|control|json!({
+                "key":format!("control:{}",control.id),"label":control.id,"min":control.min,"max":control.max,
+                "unit":if control.unit=="semitone"{"半音"}else{&control.unit},"value":control.default
+            })).collect();
+        }
+        audiorouter::device::Device::node(node).quick_settings().iter().copied().filter_map(|key|{
             let s=setting(d,id,key)?;
-            Some(json!({"key":key,"label":s.label,"min":s.min,"max":s.max,"value":s.value,"unit":if key=="gain" {"dB"} else {"半音"}}))
+            Some(json!({"key":key,"label":s.label,"min":s.min,"max":s.max,"value":s.value,"unit":if matches!(key,"gain"|"reduction") {"dB"} else {"半音"}}))
         }).collect()
     }
 }
 
+#[cfg(test)]
 fn validate(d: &Definition) -> Result<usize, String> {
     Instance {
         id: d.id.clone(),
@@ -332,10 +483,10 @@ fn add(d: &mut Definition, e: &Value) -> Result<(), String> {
         "nested" => {
             let child: Definition = serde_json::from_value(e["graph"].clone())
                 .map_err(|_| "複合定義を読み込めません。")?;
-            validate(&child)?;
+            audiorouter::library::validate_device(&child).map_err(|e| e.to_string())?;
             Some(Box::new(child))
         }
-        "gain" | "koe" | "mix" => None,
+        "gain" | "koe" | "denoise" | "mix" => None,
         _ => return Err("ノードの種類を選択してください。".into()),
     };
     let id = (1..)
@@ -347,7 +498,7 @@ fn add(d: &mut Definition, e: &Value) -> Result<(), String> {
     let gain = kind == "gain";
     d.nodes.push(Node {
         id: id.clone(),
-        builtin: matches!(kind, "gain" | "mix").then(|| kind.into()),
+        builtin: matches!(kind, "gain" | "mix" | "denoise").then(|| kind.into()),
         plugin: (kind == "koe").then(|| KOE.into()),
         gain_db: gain.then_some(0.),
         parameters: Default::default(),
@@ -390,6 +541,13 @@ struct Setting {
 fn setting(d: &Definition, id: &str, key: &str) -> Option<Setting> {
     let n = d.nodes.iter().find(|n| n.id == id)?;
     let (label, param, min, max, value) = match key {
+        "reduction" if n.builtin.as_deref() == Some("denoise") => (
+            "低減量",
+            1,
+            0.,
+            24.,
+            n.parameters.get("1").copied().unwrap_or(9.),
+        ),
         "gain" => ("Gain", 1, -120., 24., n.gain_db?),
         "pitch" | "formant" if n.plugin.as_deref() == Some(KOE) => {
             let (label, p) = if key == "pitch" {
@@ -439,6 +597,20 @@ fn setting(d: &Definition, id: &str, key: &str) -> Option<Setting> {
 }
 
 fn set(d: &mut Definition, id: &str, key: &str, value: f32) -> Result<(), String> {
+    if let Some(k) = key.strip_prefix("control:") {
+        let control = d
+            .nodes
+            .iter_mut()
+            .find(|n| n.id == id)
+            .and_then(|n| n.composite.as_deref_mut())
+            .and_then(|inner| inner.controls.iter_mut().find(|c| c.id == k))
+            .ok_or("設定がありません。")?;
+        if !value.is_finite() || !(control.min..=control.max).contains(&value) {
+            return Err("設定範囲を確認してください。".into());
+        }
+        control.default = value;
+        return Ok(());
+    }
     let s = setting(d, id, key).ok_or("設定がありません。")?;
     if !value.is_finite() || !(s.min..=s.max).contains(&value) {
         return Err(format!(
@@ -544,6 +716,27 @@ mod tests {
             std::fs::write(&path, graph).unwrap();
             std::fs::write(path.with_extension("toml"), source).unwrap();
         }
+    }
+    #[test]
+    fn two_koe_instances_have_independent_atomic_controls() {
+        let mut d = example();
+        d.nodes.clear();
+        d.edges.clear();
+        d.controls.clear();
+        let mut ed = Editor::new_patch(d);
+        for _ in 0..2 {
+            ed.action(&json!({"op":"add","kind":"koe"})).unwrap();
+        }
+        let before = ed.root().clone();
+        let update = |pitch: f64| json!({"op":"parameters","id":"koe2","values":{"formant":2.5,"pitch":pitch}});
+        assert!(ed.action(&update(90.)).is_err());
+        assert_eq!(ed.root(), &before);
+        ed.action(&update(-3.)).unwrap();
+        assert_eq!(ed.settings("koe1")[0]["value"], json!(0.0));
+        assert_eq!(ed.settings("koe2")[0]["value"], json!(-3.0));
+        assert_eq!(ed.settings("koe2")[1]["value"], json!(2.5));
+        ed.action(&json!({"op":"undo"})).unwrap();
+        assert_eq!(ed.root(), &before);
     }
     #[test]
     fn rebuild_parallel_mix_and_guard_connections() {

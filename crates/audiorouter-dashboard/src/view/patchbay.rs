@@ -5,6 +5,9 @@ mod folds;
 #[cfg(native_forms)]
 mod internal;
 mod processing;
+#[cfg(native_forms)]
+mod quick;
+mod symbol;
 pub(super) fn reduced_motion() -> bool {
     flow::reduced_motion()
 }
@@ -12,7 +15,13 @@ use cable::{Cable, Port};
 use std::{cell::Cell, collections::BTreeMap, rc::Rc};
 
 // Keep the same anchor for the meter, hit target and both ends of every cable.
+fn control_port_y(height: f32, index: usize, count: usize) -> f32 {
+    height * (0.27 + 0.67 * (index as f32 + 0.5) / count.max(1) as f32)
+}
 fn port_offset(card: &group::Card, first: bool, height: f32) -> f32 {
+    if card.processor.is_some() || card.symbol == "fx" {
+        return control_port_y(height, 0, 1);
+    }
     let detail = card.subtitle.is_some();
     let single = card.input.handle.is_some() != card.output.handle.is_some();
     height
@@ -78,6 +87,7 @@ pub(crate) struct Layout {
     hover: Option<usize>,
     pub(super) context_open: bool,
     pub(crate) flowing: bool,
+    pub(crate) names: BTreeMap<String, String>,
     pub(crate) pins: BTreeMap<String, String>,
     reveal: Option<String>,
     located: Option<String>,
@@ -96,7 +106,7 @@ pub(crate) struct Layout {
     pub(crate) locked: bool,
 }
 impl Layout {
-    pub(super) fn locate(&mut self, key: String) {
+    pub(crate) fn locate(&mut self, key: String) {
         self.clear_card();
         if let Some(id) = self.folds.owner(&key) {
             self.folds.open = Some(id);
@@ -118,7 +128,7 @@ impl Layout {
     pub(crate) fn close_card(&mut self) {
         self.editing = None;
     }
-    fn active_card(&self) -> Option<&str> {
+    pub(in crate::view) fn active_card(&self) -> Option<&str> {
         self.drag
             .as_ref()
             .and_then(|(key, _, _)| key.as_deref())
@@ -194,6 +204,7 @@ impl Layout {
         let coordinate = |v: &Value| v.as_f64().unwrap_or_default().clamp(-1e5, 1e5) as f32;
         let pair = |v: &Value| point(coordinate(&v[0]), coordinate(&v[1]));
         let mut layout = Self {
+            names: serde_json::from_value(v["names"].clone()).unwrap_or_default(),
             pins: serde_json::from_value(v["pins"].clone()).unwrap_or_default(),
             folds: folds::Folds::decode(&v["folds"]),
             pan: pair(&v["pan"]),
@@ -215,7 +226,7 @@ impl Layout {
         for (key, p) in &self.positions {
             nodes.insert(key.clone(), json!([p.x, p.y]));
         }
-        json!({"folds":{"groups":self.folds.groups,"open":self.folds.open},"pins":self.pins,"pan":[self.pan.x,self.pan.y],"nodes":nodes,"zoom":zoom,"locked":self.locked})
+        json!({"folds":{"groups":self.folds.groups,"open":self.folds.open},"names":self.names,"pins":self.pins,"pan":[self.pan.x,self.pan.y],"nodes":nodes,"zoom":zoom,"locked":self.locked})
     }
     pub(crate) fn store(v: Value) -> std::io::Result<()> {
         let dir = audiorouter::state_dir()?;
@@ -881,6 +892,12 @@ impl Dashboard {
         self.save_layout();
     }
     pub(super) fn card_name(&self, key: &str, fallback: &str) -> String {
+        if let Some(name) = key
+            .strip_prefix("device:coreaudio:")
+            .and_then(|uid| self.endpoint_name(uid))
+        {
+            return name.clone();
+        }
         key.strip_prefix("device:")
             .and_then(|id| {
                 list(&self.state.devices["all"])
@@ -926,15 +943,12 @@ impl Dashboard {
         }
         body
     }
-    fn node_selected(&self, _name: &str) -> bool {
+    pub(crate) fn clear_nodes(&mut self) {
+        self.layout.folds.selection.clear();
         #[cfg(native_forms)]
-        if let Some(id) = _name.strip_prefix("node:") {
-            return self
-                .internal
-                .as_ref()
-                .is_some_and(|s| s.layout.draft_selection.contains(id));
+        if let Some(s) = self.internal.as_mut().filter(|s| s.inline()) {
+            s.layout.draft_selection.clear();
         }
-        false
     }
     fn inline_canvas(&self) -> bool {
         #[cfg(native_forms)]
@@ -977,12 +991,19 @@ impl Dashboard {
             &self.state.devices,
         );
         group::include_pins(&mut cards, &self.state.devices, &self.layout.pins);
+        let wiring = processing::Wiring::project(self, &mut cards, links);
         self.layout
             .folds
             .selection
             .retain(|k| cards.contains_key(k));
-        let wiring = processing::Wiring::project(self, &mut cards, links);
-        let view = self.layout.folds.project(&mut cards, wiring.links.clone());
+        let mut view = self.layout.folds.project(&mut cards, wiring.links.clone());
+        #[cfg(native_forms)]
+        for summary in view.summaries.values_mut() {
+            summary.public = self
+                .boundary_publications(summary.id)
+                .iter()
+                .any(|r| r["publication"]["published"] == true);
+        }
         let has_nodes = cards.keys().any(|k| k.starts_with("node:"));
         let wiring = Rc::new(wiring);
         let view = Rc::new(view);
@@ -1067,6 +1088,17 @@ impl Dashboard {
             sink_side
                 .entry(to.as_str())
                 .or_insert(if from == to { right } else { !right });
+        }
+        // Dials and processing nodes have no per-side meter rows. Keep
+        // opposite directions on opposite sides even when cables double back.
+        for (name, card) in &cards {
+            if card.processor.is_some() || card.symbol == "fx" || name.starts_with("node:") {
+                if let Some((key, right)) = source_side.get_key_value(name.as_str()) {
+                    sink_side.insert(*key, !*right);
+                } else if let Some((key, right)) = sink_side.get_key_value(name.as_str()) {
+                    source_side.insert(*key, !*right);
+                }
+            }
         }
         let port_y = |name: &str, card: &group::Card, source: bool| {
             let input_first = source_side
@@ -1229,13 +1261,6 @@ impl Dashboard {
                                         {
                                             return;
                                         }
-                                        #[cfg(native_forms)]
-                                        {
-                                            let _ = w;
-                                            this.open_composite(Some(i));
-                                            cx.notify();
-                                        }
-                                        #[cfg(not(native_forms))]
                                         this.act(ActionSpec::Focus(i), w, cx);
                                     })
                                 })
@@ -1374,6 +1399,16 @@ impl Dashboard {
                     .absolute()
                     .size_full()
                     .id("wire-plane")
+                    .on_mouse_down_out(cx.listener(|this, e: &MouseDownEvent, _, cx| {
+                        if e.button == MouseButton::Left
+                            && !e.modifiers.shift
+                            && !e.modifiers.platform
+                        {
+                            this.clear_nodes();
+                            this.layout.clear_card();
+                            cx.notify();
+                        }
+                    }))
                     .cursor(if self.layout.hover.is_some() {
                         CursorStyle::PointingHand
                     } else {
@@ -1408,7 +1443,10 @@ impl Dashboard {
                     )
                     .on_mouse_down(
                         MouseButton::Left,
-                        cx.listener(move |this, e: &MouseDownEvent, _, _| {
+                        cx.listener(move |this, e: &MouseDownEvent, _, cx| {
+                            this.clear_nodes();
+                            this.layout.clear_card();
+                            cx.notify();
                             let action = press_view.action(remap(
                                 wire_target(&curves, e.position, origin.get()),
                                 &lanes,
@@ -1460,7 +1498,19 @@ impl Dashboard {
                             );
                         }),
                     )
-                    .child(folds::card(summary, info.title.clone(), cx, z));
+                    .patch_menu(&self.state.status["revision"], cx, false, {
+                        let id = summary.id;
+                        move |_| ActionSpec::Device(format!("fold:{id}"))
+                    })
+                    .child(folds::card(
+                        summary,
+                        self.internal
+                            .as_ref()
+                            .and_then(|_| self.layout.names.get(&self.node_scope(&name)))
+                            .cloned()
+                            .unwrap_or_else(|| info.title.clone()),
+                        z,
+                    ));
                 // These are read-only anchors. Dragging a cable to the folded
                 // view must never guess a real device or channel mapping.
                 for (source, side) in [
@@ -1495,7 +1545,15 @@ impl Dashboard {
                 .unwrap_or_else(|| ActionSpec::Device(key.clone()));
             let source_y = port_y(&name, &info, true);
             let sink_y = port_y(&name, &info, false);
-            let title = if info.subtitle.is_none()
+            let local_name = info.processor.as_ref().and_then(|id| {
+                let p = list(&self.snapshot()["processors"])
+                    .iter()
+                    .find(|p| p["id"] == *id)?;
+                self.endpoint_name(strval(&p["uid"]))
+            });
+            let title = if let Some(name) = local_name {
+                name.clone()
+            } else if info.subtitle.is_none()
                 && (self.snapshot()["static_graph"] == true
                     || self.snapshot()["selection"]["manual"] == true)
                 && let Some(alias) = info.alias()
@@ -1510,7 +1568,14 @@ impl Dashboard {
             } else {
                 self.card_name(&name, &info.title)
             };
+            let kind = if info.processor.is_some() {
+                "fx"
+            } else {
+                info.symbol
+            };
             let head = row()
+                .gap(px(4. * z))
+                .child(symbol::device_symbol(&name, kind, info.effect, z))
                 .when(
                     native_canvas && !info.online && info.subtitle.is_some(),
                     |r| r.text_color(rgb(MUTED)),
@@ -1520,28 +1585,34 @@ impl Dashboard {
                     div()
                         .flex_1()
                         .min_w_0()
-                        .text_size(px(14. * z))
+                        .text_size(px(if title.chars().count() >= 15 {
+                            12. * z
+                        } else {
+                            14. * z
+                        }))
                         .truncate()
                         .child(title),
                 )
                 .when(!info.online && info.subtitle.is_none(), |r| {
                     r.child(label("未接続"))
                 })
-                .when(info.limiter, |r| r.child(label("LIM")));
+                .when(info.limiter, |r| r.child(symbol::symbol(&name, "lim", z)))
+                .when_some(info.public, |r, p| {
+                    r.child(symbol::symbol(
+                        &name,
+                        if p { "public" } else { "private" },
+                        z,
+                    ))
+                });
             let sink_right = sink_side.get(name.as_str()).copied().unwrap_or(false);
             let source_right = source_side.get(name.as_str()).copied().unwrap_or(true);
             let source = info.input.handle.clone();
             let target = info.output.handle.clone();
-            let gain = name
-                .strip_prefix("node:gain_")
-                .and_then(|id| {
-                    list(&self.snapshot()["routes"])
-                        .iter()
-                        .position(|r| r["id"] == id)
-                })
-                .filter(|&i| i < routes.len() && !wiring.pending);
-            let gain_control =
-                gain.map(|i| self.controls(i, &routes[i], &Value::Null, Some(true), cx));
+            #[cfg(native_forms)]
+            let quick = self.quick_controls(&name, info.processor.as_deref(), h, z, cx);
+            #[cfg(not(native_forms))]
+            let quick: Option<Div> = None;
+            let has_quick = quick.is_some();
             let line = |side: &group::Side, input: bool, y: f32| {
                 let (caption, id) = if input {
                     ("入力", "input")
@@ -1572,14 +1643,7 @@ impl Dashboard {
                     )
             };
             let node = name.starts_with("node:");
-            let selected = self.node_selected(&name)
-                || active.as_ref() == Some(&key)
-                || self.layout.folds.selection.contains(&key)
-                || self
-                    .layout
-                    .folds
-                    .open
-                    .is_some_and(|id| self.layout.folds.owner(&key) == Some(id));
+            let selected = active.as_ref() == Some(&key) || self.layout.selected().contains(&key);
             let mut port_view = |id: String, input: bool, right: bool, y: f32, channels: u64| {
                 let side = if input { 0 } else { 1 };
                 let kind = if input { "source" } else { "sink" };
@@ -1621,7 +1685,8 @@ impl Dashboard {
                     .top(px(y - diameter * 0.5 - 1.))
                     .left(px(if right { w } else { 0. } - diameter * 0.5 - 1.))
                     .size(px(diameter))
-                    .rounded_full()
+                    .when(info.effect, |d| d.rounded(px(3. * z)))
+                    .when(!info.effect, |d| d.rounded_full())
                     .bg(rgb(color))
                     .when(invalid, |d| d.opacity(0.36))
                     .when(allowed || highlight.is_some(), |d| {
@@ -1658,6 +1723,32 @@ impl Dashboard {
                         }),
                     )
             };
+            let contour = if info.symbol == "group" {
+                0x698bb9
+            } else if info.effect {
+                0x8675ae
+            } else if info.virtual_device {
+                0x486a79
+            } else {
+                LINE
+            };
+            let radius = if info.virtual_device { 15. } else { 4. } * z;
+            if info.symbol == "group" {
+                for offset in [8., 4.] {
+                    stage = stage.child(
+                        div()
+                            .absolute()
+                            .left(px(p.x + offset * z))
+                            .top(px(p.y - offset * z))
+                            .w(px(w))
+                            .h(px(h))
+                            .rounded(px(radius))
+                            .border_1()
+                            .border_color(rgb(contour))
+                            .bg(rgb(PANEL)),
+                    );
+                }
+            }
             let card = col()
                 .debug_selector(|| name.clone())
                 .gap(px(4. * z))
@@ -1667,9 +1758,9 @@ impl Dashboard {
                 .w(px(w))
                 .h(px(h))
                 .p(px(10. * z))
-                .rounded_lg()
+                .rounded(px(radius))
                 .border_1()
-                .border_color(rgb(if selected { 0x00beff } else { LINE }))
+                .border_color(rgb(if selected { 0x00beff } else { contour }))
                 .when(selected, |d| d.border_2().shadow(flow::glow(0x00beff)))
                 .when(!selected, |d| d.hover(|x| x.border_color(rgb(0x6699b6))))
                 .bg(rgb(if selected { 0x15394f } else { PANEL }))
@@ -1682,44 +1773,19 @@ impl Dashboard {
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, e: &MouseDownEvent, _, cx| {
-                        #[cfg(native_forms)]
-                        if let Some(id) = key.strip_prefix("node:") {
-                            if let Some(s) = this.internal.as_mut() {
-                                let sel = &mut s.layout.draft_selection;
-                                if e.modifiers.shift || e.modifiers.platform {
-                                    if !sel.remove(id) {
-                                        sel.insert(id.into());
-                                    }
-                                    cx.stop_propagation();
-                                    cx.notify();
-                                    return;
-                                }
-                                if !sel.contains(id) {
-                                    sel.clear();
-                                    sel.insert(id.into());
-                                }
-                            }
-                            this.layout.begin(
-                                e.position,
-                                Some(key.clone()),
-                                loc,
-                                ActionSpec::Item("node-edit", id.into()),
-                            );
-                            cx.notify();
-                            return;
-                        }
-                        if e.modifiers.shift {
+                        if e.modifiers.shift || e.modifiers.platform {
                             this.layout.toggle_selection(key.clone());
                             cx.stop_propagation();
                             cx.notify();
                             return;
                         }
-                        this.layout.begin(
-                            e.position,
-                            Some(key.clone()),
-                            loc,
-                            ActionSpec::Card(key.clone()),
-                        );
+                        this.clear_nodes();
+                        let action = match key.strip_prefix("node:") {
+                            Some(id) => ActionSpec::Item("node-edit", id.into()),
+                            None => ActionSpec::Card(key.clone()),
+                        };
+                        this.layout
+                            .begin(e.position, Some(key.clone()), loc, action);
                     }),
                 )
                 .when(
@@ -1727,17 +1793,8 @@ impl Dashboard {
                     |card| card.opacity(0.6),
                 )
                 .child(head)
-                .when_some(gain_control, |card, control| {
-                    card.child(
-                        div()
-                            .absolute()
-                            .left(px(0.))
-                            .right(px(0.))
-                            .top(px(h * 0.58 - 14.))
-                            .child(control),
-                    )
-                })
-                .when_some(info.subtitle.filter(|_| gain.is_none()), |card, actual| {
+                .children(quick)
+                .when_some(info.subtitle.filter(|_| !has_quick), |card, actual| {
                     card.child(
                         div()
                             .text_size(px(12. * z))
@@ -1774,10 +1831,10 @@ impl Dashboard {
                     }
                     card
                 })
-                .when(source.is_some() && !node, |card| {
+                .when(source.is_some() && !node && kind != "fx", |card| {
                     card.child(line(&info.input, true, source_y))
                 })
-                .when(target.is_some() && !node, |card| {
+                .when(target.is_some() && !node && kind != "fx", |card| {
                     card.child(line(&info.output, false, sink_y))
                 })
                 .when_some(target.filter(|_| !node), |card, to| {
@@ -1795,7 +1852,7 @@ impl Dashboard {
                 .id(SharedString::from(format!("card:{name}")));
             stage = stage.child(card);
         }
-        stage.children(chips).children(self.fold_bar(cx))
+        stage.children(chips)
     }
 }
 #[cfg(test)]
@@ -1829,6 +1886,13 @@ mod tests {
     }
     #[::core::prelude::v1::test]
     fn detail_has_space_above_meter_at_all_zoom_levels() {
+        let voice = group::Card {
+            processor: Some("voice".into()),
+            ..Default::default()
+        };
+        for first in [true, false] {
+            assert_eq!(port_offset(&voice, first, 150.), control_port_y(150., 0, 1));
+        }
         let mut card = group::Card::default();
         card.input.handle = Some("in".into());
         assert!((port_offset(&card, true, 150.) - 63.).abs() < 0.001);

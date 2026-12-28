@@ -7,15 +7,6 @@ fn item(op: &str, title: &str, enabled: bool) -> Value {
 
 fn background(empty: bool, adjust: bool, zoom: f32, layout: &patchbay::Layout) -> Vec<Value> {
     let mut items = vec![item("add", "デバイスを追加…", true)];
-    #[cfg(native_forms)]
-    items.extend([
-        item("node-gain", "Gain を追加", true),
-        item("node-mix", "Mix を追加", true),
-        item("node-koe", "Koe を追加", true),
-        item("node-nested", "保存した複合デバイスを追加…", true),
-    ]);
-    items.push(item("composite", "複合デバイスを新規作成…", true));
-    items.push(item("library", "複合デバイスのライブラリ…", true));
     if empty {
         if adjust {
             items.push(item("preset", "現在のプリセットを調整…", true));
@@ -43,17 +34,41 @@ fn route_items(
     show_mute: bool,
     draft: bool,
 ) -> Vec<Value> {
-    let access = route_access::access(s, i, draft);
+    path_items(
+        heading,
+        state["mute"] == true,
+        show_mute,
+        draft,
+        Some(route_access::access(s, i, draft)),
+    )
+}
+
+pub(super) fn path_items(
+    heading: &str,
+    muted: bool,
+    show_mute: bool,
+    draft: bool,
+    route: Option<route_access::Access>,
+) -> Vec<Value> {
+    let mapped = route.is_some();
+    let reason = Some("この区間に対応する接続を一意に特定できません。");
+    let access = route.unwrap_or(route_access::Access {
+        channels: reason,
+        remove: None,
+        remove_title: "接続を削除",
+        mute: reason,
+        gain: reason,
+    });
     let mut items = vec![
         json!({"title":heading,"enabled":false}),
-        item("inspect", "接続設定を開く", true),
+        item("inspect", "接続設定を開く", mapped),
         item("channels", "チャンネル割り当て…", access.channels.is_none()),
     ];
     if let Some(reason) = access.channels {
         items[2]["reason"] = json!(reason);
     }
     if show_mute {
-        let title = if state["mute"] == true {
+        let title = if muted {
             "ミュートを解除"
         } else {
             "ミュート"
@@ -64,23 +79,19 @@ fn route_items(
         }
         items.extend([Value::Null, mute]);
     }
-    let mut remove = item("remove", access.remove_title, access.remove.is_none());
+    let mut remove = item(
+        if mapped { "remove" } else { "disconnect" },
+        access.remove_title,
+        access.remove.is_none(),
+    );
     if let Some(reason) = access.remove {
         remove["reason"] = json!(reason);
     }
-    items.extend([
-        Value::Null,
-        remove,
-        item("composite", "複合デバイスを作成・編集…", true),
-        item("library", "保存した FX を選択…", true),
-    ]);
     #[cfg(native_forms)]
     if !draft {
-        items.extend([
-            item("node-gain", "Gain を挿入", true),
-            item("node-koe", "Koe を挿入", true),
-        ]);
+        items.insert(3, item("insert-device", "デバイスを挿入…", true));
     }
+    items.extend([Value::Null, remove]);
     items
 }
 
@@ -263,6 +274,23 @@ fn card_items(
         }
         items.extend(shortcuts);
     }
+    if target["port"] != true
+        && let Some(uid) = key.strip_prefix("device:coreaudio:")
+    {
+        if let Some(v) = list(&devices["virtual"]).iter().find(|v| v["uid"] == uid) {
+            target["publication"] =
+                json!({"uid":uid,"id":v["id"],"published":v["published"]!=false});
+        } else if let Some(p) = group::provider(devices, uid)
+            && let Some(v) = list(&p["devices"])
+                .iter()
+                .find(|v| v["uid"] == uid && v["published"].is_boolean())
+        {
+            target["publication"] = json!({"uid":uid,"published":v["published"]});
+        }
+        if let Some(on) = target["publication"]["published"].as_bool() {
+            items.insert(items.len().min(1),json!({"op":"publish","title":"他のアプリに公開","enabled":draft_graph.is_none(),"checked":on}));
+        }
+    }
     if target["port"] != true && !cards.contains_key(key) {
         let pending = draft_graph.is_some_and(|d| {
             d.is_null()
@@ -323,6 +351,31 @@ impl Dashboard {
                 let heading = describe_route(graph, &routes[*i], &self.state.devices);
                 route_items(s, *i, &state, &heading, show_mute, draft)
             }
+            ActionSpec::Device(key) if self.layout.fold_actions(key).0.is_some() => {
+                target["key"] = json!(key);
+                target["layout"] = json!(self.layout.layout_epoch);
+                let mut rows = vec![
+                    item("fold-settings", "デバイスの設定…", self.internal.is_some()),
+                    item("fold-open", "内部を開く", true),
+                    item("fold-register", "複合デバイスとして登録…", true),
+                    item("fold-remove", "複合デバイスを展開", true),
+                ];
+                #[cfg(native_forms)]
+                {
+                    let choices =
+                        self.boundary_publications(self.layout.fold_actions(key).0.unwrap());
+                    for (i, r) in choices.iter().enumerate() {
+                        let title = if choices.len() == 1 {
+                            "他のアプリに公開".into()
+                        } else {
+                            format!("他のアプリに公開（{}）", strval(&r["label"]))
+                        };
+                        rows.insert(1+i,json!({"title":title,"op":format!("boundary:{i}"),"enabled":!draft,"checked":r["publication"]["published"]==true}));
+                    }
+                    target["boundary"] = json!(choices);
+                }
+                return json!({"target":target,"items":rows});
+            }
             ActionSpec::Device(_) | ActionSpec::Port(_) | ActionSpec::Processor(_) => card_items(
                 action,
                 &mut target,
@@ -346,11 +399,28 @@ impl Dashboard {
                     if selected {
                         "選択から外す"
                     } else {
-                        "グループ用に選択  ⇧クリック"
+                        "複数選択"
                     },
                     true,
                 ),
             ]);
+        }
+        let (_, open, n) = self.layout.fold_actions("");
+        if (open.is_some() || n > 0) && target["port"] != true && target["index"].is_null() {
+            target["layout"] = json!(self.layout.layout_epoch);
+            items.push(Value::Null);
+            if n >= 2 {
+                items.push(item("fold-combine", "複合デバイスにまとめる", true));
+            }
+            if n > 0 {
+                items.push(item("fold-clear", "選択解除", true));
+            }
+            if open.is_some() {
+                items.extend([
+                    item("fold-close", "内部を閉じる", true),
+                    item("fold-remove", "複合デバイスを展開", true),
+                ]);
+            }
         }
         json!({"target":target,"items":items})
     }
@@ -369,19 +439,107 @@ impl Dashboard {
         } else {
             ActionSpec::Device(key.clone())
         };
+        #[cfg(native_forms)]
+        let current = if let Some(edge) = t["segment"].as_str() {
+            self.segment_menu(edge, t["showMute"] == true)
+        } else {
+            self.context_menu(&source, t["showMute"] == true)
+        };
+        #[cfg(not(native_forms))]
+        let current = self.context_menu(&source, t["showMute"] == true);
         // Rebuild permissions too. The daemon can recycle numeric route IDs.
-        if !allowed(&self.context_menu(&source, t["showMute"] == true), e) {
+        if !allowed(&current, e) {
             return;
         }
+        #[cfg(native_forms)]
+        match strval(&e["op"]) {
+            op if op.starts_with("boundary:") => {
+                let Ok(i) = op[9..].parse::<usize>() else {
+                    return;
+                };
+                let Some(row) = list(&t["boundary"]).get(i) else {
+                    return;
+                };
+                if let Err(m) = self.request_publication(
+                    row,
+                    &json!({"port":row["port"],"published":row["publication"]["published"]!=true}),
+                    0,
+                ) {
+                    crate::failure::report(None, &m);
+                }
+                return;
+            }
+            "publish" => {
+                let mut args = t["publication"].clone();
+                args["published"] = json!(args["published"] != true);
+                self.send(
+                    if args["id"].is_string() {
+                        "virtual.update"
+                    } else {
+                        "device.publish"
+                    }
+                    .into(),
+                    args,
+                    t["revision"].clone(),
+                );
+                return;
+            }
+            "fold-combine" => {
+                self.combine_selection(cx);
+                return;
+            }
+            "fold-settings" => {
+                self.open_device_settings(key.clone(), key, cx);
+                return;
+            }
+            "fold-register" => {
+                if let Some(id) = self.layout.fold_actions(&key).0 {
+                    self.register_members(id)
+                }
+                return;
+            }
+            "fold-clear" => {
+                self.clear_nodes();
+                cx.notify();
+                return;
+            }
+            _ => (),
+        }
         let action = match strval(&e["op"]) {
+            op @ ("fold-open" | "fold-close" | "fold-remove" | "fold-combine" | "fold-clear") => {
+                if op == "fold-remove" && self.internal.is_some() {
+                    if let Some(id) = self
+                        .layout
+                        .fold_actions(&key)
+                        .0
+                        .or(self.layout.fold_actions("").1)
+                    {
+                        let scope = self.node_scope(&format!("fold:{id}"));
+                        self.layout.names.remove(&scope);
+                    }
+                }
+                self.layout.apply_fold(&key, op);
+                self.save_layout();
+                cx.notify();
+                return;
+            }
             "fold-select" => {
                 self.layout.toggle_selection(key);
                 cx.notify();
                 return;
             }
             #[cfg(native_forms)]
+            "insert-device" => {
+                if let Some(edge) = t["segment"].as_str() {
+                    self.choose_insert(edge, cx)
+                } else if let Some(i) = t["index"].as_u64() {
+                    self.choose_insert(&format!("route_{i}"), cx)
+                }
+                return;
+            }
+            #[cfg(native_forms)]
             op if op.starts_with("node-") => {
-                self.add_processing(&op[5..], t["index"].as_u64().map(|i| i as usize), cx);
+                self.add_processing(&op[5..], t["index"].as_u64().map(|i| i as usize), "", cx);
                 return;
             }
             "add" => ActionSpec::Panel("virtuals"),
@@ -397,14 +555,6 @@ impl Dashboard {
                     return;
                 };
                 action
-            }
-            "composite" => {
-                self.open_composite(t["index"].as_u64().map(|i| i as usize));
-                return;
-            }
-            "library" => {
-                self.open_library(t["index"].as_u64().map(|i| i as usize));
-                return;
             }
             "inspect" => source,
             "unpin" => {
@@ -450,17 +600,7 @@ mod tests {
         let items = route_items(&s, 0, &state, "A → B", true, true);
         assert_eq!(
             ops(&items),
-            [
-                "heading",
-                "inspect",
-                "channels",
-                "|",
-                "mute",
-                "|",
-                "remove",
-                "composite",
-                "library"
-            ]
+            ["heading", "inspect", "channels", "|", "mute", "|", "remove"]
         );
         assert_eq!(items[0]["enabled"], false);
         assert_eq!(items[2]["enabled"], false);
@@ -468,11 +608,11 @@ mod tests {
         assert_eq!(items[4]["enabled"], true);
         assert_eq!(items[6]["enabled"], false);
         assert_eq!(
-            route_items(&s, 0, &state, "", true, false)[6]["enabled"],
+            route_items(&s, 0, &state, "", true, false).last().unwrap()["enabled"],
             false
         );
         assert_eq!(
-            route_items(&s, 1, &state, "", true, false)[6]["enabled"],
+            route_items(&s, 1, &state, "", true, false).last().unwrap()["enabled"],
             true
         );
         assert_eq!(
@@ -481,28 +621,25 @@ mod tests {
                 "heading",
                 "inspect",
                 "channels",
+                "insert-device",
                 "|",
-                "remove",
-                "composite",
-                "library",
-                "node-gain",
-                "node-koe"
+                "remove"
             ]
         );
         s["form"][0]["locked"] = json!(true);
         assert_eq!(
-            route_items(&s, 0, &state, "", true, false)[4]["enabled"],
+            route_items(&s, 0, &state, "", true, false)[5]["enabled"],
             false
         );
         s["form"][0]["locked"] = json!(false);
         s["routes"][1]["bindings"] = json!({"mute":"m"});
         assert_eq!(
-            route_items(&s, 0, &state, "", true, false)[4]["enabled"],
+            route_items(&s, 0, &state, "", true, false)[5]["enabled"],
             false
         );
         s["routes"][1]["id"] = json!("a");
         assert_eq!(
-            route_items(&s, 1, &state, "", true, false)[6]["enabled"],
+            route_items(&s, 1, &state, "", true, false).last().unwrap()["enabled"],
             false
         );
     }
@@ -510,55 +647,18 @@ mod tests {
     #[::core::prelude::v1::test]
     fn empty_and_locked_background() {
         let mut layout = patchbay::Layout::default();
-        assert_eq!(
-            ops(&background(true, false, 1., &layout)),
-            [
-                "add",
-                "node-gain",
-                "node-mix",
-                "node-koe",
-                "node-nested",
-                "composite",
-                "library"
-            ]
-        );
-        assert_eq!(
-            ops(&background(true, true, 1., &layout)),
-            [
-                "add",
-                "node-gain",
-                "node-mix",
-                "node-koe",
-                "node-nested",
-                "composite",
-                "library",
-                "preset"
-            ]
-        );
+        assert_eq!(ops(&background(true, false, 1., &layout)), ["add"]);
+        assert_eq!(ops(&background(true, true, 1., &layout)), ["add", "preset"]);
         layout.locked = true;
         let items = background(false, true, 1., &layout);
         assert_eq!(
             ops(&items),
-            [
-                "add",
-                "node-gain",
-                "node-mix",
-                "node-koe",
-                "node-nested",
-                "composite",
-                "library",
-                "|",
-                "align",
-                "lock",
-                "|",
-                "center",
-                "zoom"
-            ]
+            ["add", "|", "align", "lock", "|", "center", "zoom"]
         );
-        assert_eq!(items[8]["enabled"], false);
-        assert_eq!(items[12]["enabled"], false);
-        assert_eq!(items[8]["title"], "機器を整列");
-        assert_eq!(items[9]["checked"], true);
+        assert_eq!(items[2]["enabled"], false);
+        assert_eq!(items[6]["enabled"], false);
+        assert_eq!(items[2]["title"], "機器を整列");
+        assert_eq!(items[3]["checked"], true);
     }
 
     #[::core::prelude::v1::test]
@@ -665,7 +765,7 @@ mod tests {
                 &pins,
                 None,
             );
-            assert_eq!(ops(&items), ["limiter", "|", "unpin"]);
+            assert_eq!(ops(&items), ["limiter", "publish", "|", "unpin"]);
             assert_eq!(items[0]["checked"], active);
             let Some(ActionSpec::Call(op, args)) = limit_action(&data, &t) else {
                 panic!()

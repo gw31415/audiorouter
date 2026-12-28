@@ -1,5 +1,21 @@
 fn main() {
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
+        for input in [
+            "src/denoise.c",
+            "scripts/build-denoise.sh",
+            "vendor/libspecbleach",
+        ] {
+            println!("cargo:rerun-if-changed={input}");
+        }
+        let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+        assert!(
+            std::process::Command::new("sh")
+                .arg("scripts/build-denoise.sh")
+                .arg(out.join("libspecbleach.dylib"))
+                .status()
+                .unwrap()
+                .success()
+        );
         for path in ["src/clap_host.c", "src/clap_host.h", "vendor/clap/include"] {
             println!("cargo:rerun-if-changed={path}");
         }

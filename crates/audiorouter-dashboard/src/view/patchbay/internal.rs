@@ -271,12 +271,28 @@ impl Layout {
 
 impl Dashboard {
     pub(crate) fn internal_patchbay(&mut self, cx: &mut Context<Self>) -> Div {
+        let titles: HashMap<_, _> = self
+            .internal
+            .as_ref()
+            .unwrap()
+            .edit
+            .current()
+            .nodes
+            .iter()
+            .map(|n| (n.id.clone(), self.node_title(n)))
+            .collect();
+        let zoom = self.internal.as_ref().unwrap().zoom;
+        let zoom = if zoom > 0. { zoom } else { 1. };
+        let mut controls: HashMap<_, _> = titles
+            .keys()
+            .filter_map(|id| {
+                let name = format!("node:{id}");
+                self.quick_controls(&name, None, H * zoom, zoom, cx)
+                    .map(|v| (id.clone(), v))
+            })
+            .collect();
         let editor = self.internal.as_mut().unwrap();
-        let viewport = if editor.on_patchbay() {
-            self.viewport
-        } else {
-            point(self.viewport.x, (self.viewport.y - 136.).max(1.))
-        };
+        let viewport = self.viewport;
         let d = editor.edit.current();
         let layout = &mut editor.layout;
         let live = editor
@@ -473,6 +489,10 @@ impl Dashboard {
         let origin = layout.origin.clone();
         let preview = layout.preview();
         let motion = cx.listener(|this, e: &MouseMoveEvent, _, cx| {
+            if this.gesture.is_some() {
+                this.drag(e.position, false, cx);
+                return;
+            }
             if let Some(i) = &mut this.internal
                 && i.layout.busy()
                 && i.layout.update(e.position, i.zoom, false)
@@ -481,6 +501,10 @@ impl Dashboard {
             }
         });
         let up = cx.listener(|this, e: &MouseUpEvent, _, cx| {
+            if this.gesture.is_some() {
+                this.drag(e.position, true, cx);
+                return;
+            }
             let Some(i) = &mut this.internal else { return };
             if i.layout.busy() {
                 if let Some(action) = i.layout.finish_draft(e.position, i.zoom) {
@@ -618,6 +642,12 @@ impl Dashboard {
             let (kind, detail) = if let Some(n) = node {
                 if let Some(child) = &n.composite {
                     ("複合ノード", format!("{}  ›", child.id))
+                } else if n.builtin.as_deref() == Some("denoise") {
+                    let rows = editor.edit.settings(&name);
+                    (
+                        "ノイズ除去",
+                        format!("{:.1} dB", rows[0]["value"].as_f64().unwrap_or_default()),
+                    )
                 } else if n.gain_db.is_some() || n.plugin.is_some() {
                     // Use the same resolved macro values as the settings
                     // dialog, including linked targets, scale and offset.
@@ -669,6 +699,8 @@ impl Dashboard {
                 )
             };
             let editable = node.is_some();
+            let quick = controls.remove(&name);
+            let inline = quick.is_some();
             let tip = if editable {
                 format!("{name} · {detail}")
             } else {
@@ -693,7 +725,7 @@ impl Dashboard {
                 .gap(px(3. * z))
                 .p(px(10. * z))
                 .line_height(px(18. * z))
-                .justify_center()
+                .when(!inline, |v| v.justify_center())
                 .rounded_lg()
                 .border_1()
                 .border_color(rgb(if selected { 0x00beff } else { LINE }))
@@ -749,49 +781,41 @@ impl Dashboard {
                         this.internal_action(menu, cx);
                     }),
                 )
-                .child(
-                    div()
-                        .text_size(px(12. * z))
-                        .text_color(rgb(ACCENT))
-                        .child(kind),
-                )
-                .when(editable, |c| {
-                    c.child(div().truncate().text_size(px(15. * z)).child(name.clone()))
+                .when_some(node, |c, n| {
+                    let class = audiorouter::device::Device::node(n);
+                    c.child(
+                        row()
+                            .gap(px(4. * z))
+                            .child(symbol::device_symbol(&name, class.symbol, class.has("Effect"), z))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(px(13. * z))
+                                    .child(titles[&name].clone()),
+                            )
+                            .child(symbol::symbol(&name, "private", z)),
+                    )
                 })
-                .child(
-                    div()
-                        .truncate()
-                        .text_color(rgb(MUTED))
-                        .text_size(px(12. * z))
-                        .when(editable, |d| {
-                            let key = name.clone();
-                            d.cursor_pointer()
-                                .hover(|s| s.text_color(rgb(ACCENT)))
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(move |this, e: &MouseDownEvent, _, cx| {
-                                        if e.modifiers.shift || e.modifiers.platform {
-                                            return;
-                                        }
-                                        cx.stop_propagation();
-                                        let Some(i) = &mut this.internal else { return };
-                                        i.layout.cancel_drag();
-                                        i.layout.draft_edge = None;
-                                        i.layout.draft_selection.clear();
-                                        i.layout.draft_selection.insert(key.clone());
-                                        i.layout.located = Some(key.clone());
-                                        i.layout.begin(
-                                            e.position,
-                                            Some(key.clone()),
-                                            loc,
-                                            ActionSpec::Item("edit", key.clone()),
-                                        );
-                                        cx.notify();
-                                    }),
-                                )
-                        })
-                        .child(detail),
-                );
+                .when(!editable, |c| {
+                    c.child(
+                        div()
+                            .text_size(px(12. * z))
+                            .text_color(rgb(ACCENT))
+                            .child(kind),
+                    )
+                })
+                .when(!inline, |c| {
+                    c.child(
+                        div()
+                            .truncate()
+                            .text_color(rgb(MUTED))
+                            .text_size(px(12. * z))
+                            .child(detail),
+                    )
+                })
+                .children(quick);
             for source in [false, true] {
                 if (source && name.starts_with("$out"))
                     || (!source && name.starts_with("$in") && sink.is_none())

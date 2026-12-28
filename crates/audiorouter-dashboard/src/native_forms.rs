@@ -175,6 +175,18 @@ impl Dashboard {
         });
     }
 
+    pub(crate) fn open_device_settings(
+        &mut self,
+        key: String,
+        uid: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.layout.edit_card(key);
+        self.options_uid = uid;
+        self.matrix = None;
+        self.panel = "";
+        self.forms_tool("device_settings", cx);
+    }
     pub(crate) fn forms_tool(&mut self, page: &'static str, cx: &mut Context<Self>) -> bool {
         let Some(window) = home(page) else {
             return false;
@@ -184,6 +196,13 @@ impl Dashboard {
             return false;
         }
         self.popup = "";
+        if window == "device_settings" {
+            self.clear_nodes();
+            if let Some(s) = self.internal.as_mut().filter(|s| !s.inline()) {
+                s.layout.draft_selection.clear();
+                s.layout.clear_card();
+            }
+        }
         WINDOWS.with_borrow_mut(|forms| {
             if window == "device_settings" {
                 let target = if page == "card_settings" {
@@ -269,6 +288,11 @@ impl Dashboard {
                 .get(key)
                 .is_none_or(|(seq, _)| e["serial"] != *seq)
             {
+                return false;
+            }
+            if key == "device_settings" && op == "blur" {
+                self.layout.close_card();
+                cx.notify();
                 return false;
             }
             if op == "close" {

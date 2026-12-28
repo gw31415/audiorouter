@@ -145,7 +145,12 @@ pub fn import(s: &Value) -> Result<(Definition, Bindings), String> {
             }
         }
         let gain = r["gain_db"].as_f64().unwrap_or(0.) as f32;
-        if gain != 0. {
+        // A preset declares the control independently of the current signal level.
+        // Legacy routes without a declaration keep their non-unity trims.
+        let declared = s["form"].as_array().into_iter().flatten().any(|f| {
+            f["widget"] == "gain" && f["id"].is_string() && f["id"] == r["bindings"]["gain_db"]
+        });
+        if declared || gain != 0. {
             let mut id = format!("gain_{}", r["id"].as_str().unwrap_or(""));
             if id.len() > 64
                 || !id
@@ -162,10 +167,27 @@ pub fn import(s: &Value) -> Result<(Definition, Bindings), String> {
         if let Some(p) = outputs.get(to) {
             dst = Pin::clone(p)
         } else if let Some(v) = s["graph"]["output_fx"].get(to) {
+            let output = instance(v)?;
+            // A single built-in on one incoming cable has no user-created
+            // mixer or container. Keep its controls on the card itself.
+            if output.definition.controls.is_empty()
+                && let [node] = output.definition.nodes.as_slice()
+                && node.builtin.as_deref() == Some("denoise")
+                && routes(s)?.iter().filter(|row| row["to"] == to).count() == 1
+            {
+                let mut node = node.clone();
+                node.id = format!("outputfx_{i}");
+                let (a, z) = ports(&node)?;
+                d.nodes.push(node);
+                wire(&mut d, z, dst, format!("output_{i}"));
+                outputs.insert(to, a.clone());
+                wire(&mut d, src, a, format!("route_{i}"));
+                continue;
+            }
             let (a, z) = append(
                 &mut d,
                 format!("outputfx_{i}"),
-                Some(effective(&instance(v)?)),
+                Some(effective(&output)),
                 None,
             )?;
             wire(&mut d, z, dst, format!("output_{i}"));
@@ -476,11 +498,25 @@ pub fn export(graph: &Definition, b: &Bindings, s: &Value) -> Result<Routes, Str
                 .id
                 .strip_prefix("route_")
                 .and_then(|x| x.parse::<usize>().ok());
+            // Split a route through an existing HAL device. Keep controls
+            // on the destination half while the new send uses unity trim.
+            let bridge = edge
+                .id
+                .strip_prefix("bridge_route_")
+                .and_then(|x| x.parse::<usize>().ok());
             let old = original
                 .iter()
                 .enumerate()
                 .filter(|(i, r)| !result.contains_key(i) && r["from"] == *from && r["to"] == *to)
-                .min_by_key(|(i, _)| Some(*i) != hint);
+                .min_by_key(|(i, _)| Some(*i) != hint)
+                .or_else(|| {
+                    bridge.and_then(|i| {
+                        original
+                            .get(i)
+                            .filter(|r| !result.contains_key(&i) && r["to"] == *to)
+                            .map(|r| (i, r))
+                    })
+                });
             let (index, mut r) = if let Some((i, r)) = old {
                 (i, r.clone())
             } else {
@@ -494,6 +530,20 @@ pub fn export(graph: &Definition, b: &Bindings, s: &Value) -> Result<Routes, Str
                     json!({"id":format!("patch_{i}"),"from":from,"to":to,"from_channels":channels(input.channels,output.channels),"to_channels":channels(output.channels,input.channels),"gain_db":0,"mute":false,"bindings":{}}),
                 )
             };
+            if bridge == Some(index) && r["from"] != *from {
+                r["from"] = json!(from);
+                if r["from_channels"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_u64)
+                    .max()
+                    .unwrap_or(1)
+                    > u64::from(input.channels)
+                {
+                    return Err("中継先のチャンネル数が足りません。".into());
+                }
+            }
             // Route gain runs after input FX. Peel only an uncontrolled final
             // gain, never commute it across nonlinear processing.
             let mut end = *edge;
@@ -530,7 +580,10 @@ pub fn export(graph: &Definition, b: &Bindings, s: &Value) -> Result<Routes, Str
                     cache.insert(end.from.clone(), fx.clone());
                     fx
                 };
-                if stereo {
+                let denoise = matches!(fx.definition.nodes.as_slice(), [n] if n.builtin.as_deref()==Some("denoise"));
+                if stereo
+                    || (denoise && branches.len() == 1 && gain == 0. && !outputs.contains_key(to))
+                {
                     if branches.len() != 1 || outputs.contains_key(to) || gain != 0. {
                         return Err("ステレオの FX は出力の Mix 後に接続してください".into());
                     }
@@ -579,6 +632,46 @@ mod tests {
         pair
     }
     #[test]
+    fn denoise_after_stereo_sum_roundtrips_as_one_card() {
+        let mut s = snapshot();
+        s["routes"][1]["to"] = json!("coreaudio:Koe_UID");
+        s["routes"][1]["from_channels"] = json!([1, 2]);
+        s["routes"][1]["to_channels"] = json!([1, 1]);
+        let (d, b) = import(&s).unwrap();
+        let mut ed = crate::composite_edit::Editor::new_patch(d);
+        ed.action(&json!({"op":"insert","edge":"route_1","kind":"denoise"}))
+            .unwrap();
+        ed.action(&json!({"op":"set","id":"denoise1","key":"reduction","value":7.5}))
+            .unwrap();
+        let (routes, outputs) = export(ed.root(), &b, &s).unwrap();
+        assert_eq!(json!(routes), s["routes"]);
+        assert_eq!(outputs["coreaudio:Koe_UID"].compile().unwrap().latency, 128);
+        s["graph"] = json!({"routes":routes,"output_fx":outputs});
+        let (d, b) = import(&s).unwrap();
+        assert_eq!(d.nodes.len(), 2);
+        let n = d
+            .nodes
+            .iter()
+            .find(|n| n.builtin.as_deref() == Some("denoise"))
+            .unwrap();
+        assert_eq!(n.parameters["1"], 7.5);
+        assert!(export(&d, &b, &s).is_ok());
+    }
+    #[test]
+    fn declared_unity_stage_survives_reimport_without_adding_other_controls() {
+        let mut s = snapshot();
+        s["form"] = json!([{"id":"monitor_db","widget":"gain"},{"id":"send_db"}]);
+        s["routes"][1]["bindings"] = json!({"gain_db":"send_db"});
+        for db in [10.5, 0.0, -6.5, 0.0] {
+            s["routes"][0]["gain_db"] = json!(db);
+            let (d, b) = import(&s).unwrap();
+            assert_eq!(d.nodes.len(), 1);
+            assert_eq!(d.nodes[0].id, "gain_return");
+            assert_eq!(d.nodes[0].gain_db, Some(db as f32));
+            assert_eq!(json!(export(&d, &b, &s).unwrap().0), s["routes"]);
+        }
+    }
+    #[test]
     fn monitor_gain_round_trips_without_a_processor() {
         let mut s = snapshot();
         let (mut d, b) = import(&s).unwrap();
@@ -591,6 +684,74 @@ mod tests {
         assert!(out.is_empty());
         d.edges.retain(|e| e.id != "trim_0");
         assert!(export(&d, &b, &s).is_err());
+    }
+    #[test]
+    fn insert_through_devices_is_atomic_and_keeps_route_bindings() {
+        use crate::composite_edit::Editor;
+        let s = snapshot();
+        let (d, b) = import(&s).unwrap();
+        let child = audiorouter::library::parse(audiorouter::library::EXAMPLE).unwrap();
+        let catalog = json!({"monitor":child});
+        let mut ed = Editor::new_patch(d.clone());
+        let choices = ed.insertion_candidates("route_1", &catalog);
+        for k in ["mix", "gain", "koe", "nested"] {
+            let mut request = choices
+                .iter()
+                .find(|(_, e)| e["kind"] == k)
+                .unwrap()
+                .1
+                .clone();
+            if k == "nested" {
+                request["graph"] = json!(child)
+            }
+            ed.action(&request).unwrap();
+            let (rows, _) = export(ed.root(), &b, &s).unwrap();
+            for (i, r) in rows.iter().enumerate() {
+                for key in [
+                    "from",
+                    "to",
+                    "from_channels",
+                    "to_channels",
+                    "mute",
+                    "bindings",
+                    "gain_db",
+                ] {
+                    assert_eq!(r[key], s["routes"][i][key], "{k} {key}");
+                }
+            }
+            ed.action(&json!({"op":"undo"})).unwrap();
+            assert_eq!(ed.root(), &d);
+        }
+        ed.action(&json!({"op":"add","kind":"mix"})).unwrap();
+        let request = ed
+            .insertion_candidates("route_1", &catalog)
+            .into_iter()
+            .find(|(_, e)| e["existing"] == "mix1")
+            .unwrap()
+            .1;
+        ed.action(&request).unwrap();
+        let before = ed.root().clone();
+        assert!(ed.action(&request).is_err());
+        assert_eq!(ed.root(), &before);
+    }
+
+    #[test]
+    fn existing_bridge_keeps_the_downstream_channel_map() {
+        let mut s = snapshot();
+        s["routes"][1]["mute"] = json!(true);
+        let (d, mut b) = import(&s).unwrap();
+        b.insert("$out:play".into(), "id:virtualmix".into());
+        b.insert("$in:read".into(), "id:virtualmix".into());
+        let mut ed = crate::composite_edit::Editor::new_patch(d.clone());
+        ed.action(&json!({"op":"insert","edge":"route_1","bridge":{"input":{"id":"play","channels":2},"output":{"id":"read","channels":2}}})).unwrap();
+        let (rows, _) = export(ed.root(), &b, &s).unwrap();
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[1]["from"], "id:virtualmix");
+        assert_eq!(rows[1]["mute"], true);
+        assert_eq!(rows[1]["to_channels"], s["routes"][1]["to_channels"]);
+        assert_eq!(rows[2]["to"], "id:virtualmix");
+        ed.action(&json!({"op":"undo"})).unwrap();
+        assert_eq!(ed.root(), &d);
     }
     #[test]
     fn consecutive_sums_preserve_native_cables() {

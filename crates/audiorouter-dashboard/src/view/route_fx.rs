@@ -75,6 +75,7 @@ fn summary(fx: &Value, badge: &str, count: usize, output: bool) -> String {
             Operation::Koe([pitch, formant]) => {
                 format!("Koe　Pitch {pitch:+} / Formant {formant:+} 半音")
             }
+            Operation::Denoise(db) => format!("ノイズ除去 {db:.1} dB"),
             Operation::Gain(gain) => format!("ゲイン {:+.2} dB", 20. * gain.log10()),
             Operation::Mix => format!("ミックス（{} 入力）", step.sources.len()),
         };

@@ -10,6 +10,8 @@ ROOT = Path(__file__).resolve().parent.parent
 
 
 def stage(dest):
+    (dest / "scripts").mkdir(exist_ok=True)
+    shutil.copy(ROOT / "scripts/build-denoise.sh", dest / "scripts")
     for file in ("Cargo.toml", "Cargo.lock", "build.rs"):
         shutil.copy(ROOT / file, dest)
     for tree in ("src", "crates", "vendor", "design", "protocol", "tests/fixtures"):
@@ -22,6 +24,22 @@ def stage(dest):
     shutil.copy(ROOT / "scripts/composite_pointer.rs", src / "view/composite_pointer.rs")
     with (src / "view.rs").open("a") as f:
         f.write("\n#[cfg(test)] mod composite_pointer;\n")
+    with (src / "view/internal.rs").open("a") as f:
+        f.write("""
+#[cfg(test)]
+impl Dashboard {
+    pub(super) fn setup_test_graph(&mut self, d: Definition, w: &mut Window, cx: &mut Context<Self>) {
+        self.internal = Some(Session {
+            live: None, edit: Editor::new(d), layout: Default::default(), zoom: 0.,
+            layouts: Default::default(), catalog: Value::Null, menu: None,
+            message: String::new(), confirm: false,
+        });
+        w.activate_window();
+        self.keyboard.focus(w);
+        cx.notify();
+    }
+}
+""")
     canvas = src / "view/patchbay/internal.rs"
     code = canvas.read_text()
     for key in ("draft-card:{name}", "draft-port:{source}:{name}"):
@@ -29,11 +47,6 @@ def stage(dest):
         assert code.count(marker) == 1, marker
         code = code.replace(marker, f'.debug_selector(|| format!("{key}"))' + marker)
     canvas.write_text(code)
-    buttons = src / "view/internal.rs"
-    code = buttons.read_text()
-    marker = ".child(title.to_owned())"
-    assert code.count(marker) == 1
-    buttons.write_text(code.replace(marker, ".debug_selector(|| title.to_owned())" + marker))
 
 
 def main():

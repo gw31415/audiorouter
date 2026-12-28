@@ -27,7 +27,7 @@ pub(super) fn group(d: &mut Definition, e: &Value, patch: bool) -> Result<(), St
     let ids: HashSet<String> =
         serde_json::from_value(e["ids"].clone()).map_err(|_| "ノードを選択してください。")?;
     if ids.is_empty() || ids.len() != d.nodes.iter().filter(|n| ids.contains(&n.id)).count() {
-        return Err("グループにする処理ノードを選択してください。".into());
+        return Err("複合デバイスにまとめる処理ノードを選択してください。".into());
     }
     let id = (1..)
         .map(|i| format!("nested{i}"))
@@ -175,7 +175,7 @@ pub(super) fn expand(d: &mut Definition, id: &str, strict: bool) -> Result<(), S
         .nodes
         .iter()
         .position(|n| n.id == id && n.composite.is_some())
-        .ok_or("展開する複合ノードを選択してください。")?;
+        .ok_or("展開する複合デバイスを選択してください。")?;
     let mut child = *d.nodes.remove(i).composite.unwrap();
     let mut used: HashSet<_> = d.nodes.iter().map(|n| n.id.clone()).collect();
     let mut names = HashMap::new();
@@ -238,7 +238,7 @@ pub(super) fn expand(d: &mut Definition, id: &str, strict: bool) -> Result<(), S
         }
     }
     if strict && inputs.keys().any(|key| !used_inputs.contains(key)) {
-        return Err("複合ノードの内部入力を接続してください。".into());
+        return Err("複合デバイスの内部入力を接続してください。".into());
     }
     for mut edge in outgoing {
         if let Some(pin) = outputs.get(&edge.from[1]) {
@@ -246,7 +246,7 @@ pub(super) fn expand(d: &mut Definition, id: &str, strict: bool) -> Result<(), S
             edge.id = unique(&edge.id, &mut wires);
             d.edges.push(edge);
         } else if strict {
-            return Err("複合ノードの内部出力を接続してください。".into());
+            return Err("複合デバイスの内部出力を接続してください。".into());
         }
     }
     Ok(())
@@ -355,6 +355,14 @@ mod tests {
         let grouped = ed.root().clone();
         let child = grouped.nodes[0].composite.as_ref().unwrap();
         assert_eq!((child.inputs.len(), child.outputs.len()), (2, 2));
+        let source = toml::to_string_pretty(child).unwrap();
+        let registered = audiorouter::library::parse_device(&source).unwrap();
+        assert_eq!(&registered, child.as_ref());
+        assert!(audiorouter::library::parse(&source).is_err());
+        let mut reused = patch();
+        reused
+            .action(&json!({"op":"add","kind":"nested","graph":registered}))
+            .unwrap();
         assert_eq!(grouped.edges.len(), 5);
         assert_eq!(
             connections(&flatten(&grouped).unwrap()),

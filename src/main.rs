@@ -2,6 +2,7 @@ mod app_capture;
 mod audio;
 mod cli;
 mod composite;
+mod denoise;
 mod daemon;
 mod dashboard;
 #[cfg(target_os = "macos")]

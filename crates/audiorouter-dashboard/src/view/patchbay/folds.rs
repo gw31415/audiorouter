@@ -17,6 +17,7 @@ pub(super) struct Projection {
 pub(super) struct Summary {
     pub id: u32,
     pub members: String,
+    pub public: bool,
     pub internal: usize,
 }
 
@@ -42,7 +43,10 @@ impl Folds {
             if *id == 0
                 || members.len() < 2
                 || members.iter().any(|k| {
-                    !(k.starts_with("device:") || k.starts_with("missing:")) || seen.contains(k)
+                    !(k.starts_with("device:")
+                        || k.starts_with("missing:")
+                        || k.starts_with("node:"))
+                        || seen.contains(k)
                 })
             {
                 return false;
@@ -111,8 +115,10 @@ impl Folds {
             }
             let folded = key(id);
             let mut titles = vec![];
+            let mut public = false;
             for name in members {
                 if let Some(card) = cards.remove(name) {
+                    public |= card.public == Some(true);
                     titles.push(card.title);
                     replace.insert(name, folded.clone());
                 }
@@ -120,7 +126,7 @@ impl Folds {
             if titles.is_empty() {
                 continue;
             }
-            let title = format!("グループ {id}  ·  {} 台", titles.len());
+            let title = format!("複合デバイス {id}  ·  {} 台", titles.len());
             cards.insert(
                 folded.clone(),
                 group::Card {
@@ -132,6 +138,7 @@ impl Folds {
                 folded,
                 Summary {
                     id,
+                    public,
                     members: titles.join("・"),
                     internal: 0,
                 },
@@ -193,6 +200,15 @@ impl Layout {
         self.hover = None;
         self.changed();
     }
+    pub(crate) fn select_all_visible(&mut self) {
+        self.folds.selection = self
+            .visible
+            .iter()
+            .filter(|k| !k.starts_with("fold:") && self.folds.owner(k).is_none())
+            .cloned()
+            .collect();
+        self.changed();
+    }
     pub(in crate::view) fn selectable(&self, name: &str) -> Option<bool> {
         self.folds
             .owner(name)
@@ -205,76 +221,58 @@ impl Layout {
     }
 }
 
-fn control(title: &'static str, edit: Edit, cx: &Context<Dashboard>) -> Stateful<Div> {
-    div()
-        .id(title)
-        .debug_selector(|| title.to_owned())
-        .rounded_md()
-        .px_2()
-        .py_1()
-        .bg(rgb(ACTIVE))
-        .text_color(rgb(ACCENT))
-        .text_size(px(12.))
-        .cursor_pointer()
-        .hover(|d| d.bg(rgb(0x325a59)))
-        .on_mouse_down(
-            MouseButton::Left,
-            cx.listener(|_, _, _, cx| cx.stop_propagation()),
-        )
-        .on_click(cx.listener(move |this, _, _, cx| {
-            this.layout.edit_fold(edit);
-            if !matches!(edit, Edit::Clear) {
-                this.save_layout();
-            }
-            cx.notify();
-        }))
-        .child(title)
-}
-
-impl Dashboard {
-    pub(super) fn fold_bar(&self, cx: &Context<Self>) -> Option<Div> {
-        let folds = &self.layout.folds;
-        let bar = row()
-            .absolute()
-            .top(px(8.))
-            .left(px(10.))
-            .px_2()
-            .py_1()
-            .rounded_lg()
-            .bg(rgb(PANEL))
-            .border_1()
-            .border_color(rgb(LINE))
-            .block_mouse_except_scroll();
-        let n = folds.selection.len();
-        if n > 0 {
-            Some(
-                bar.child(label(format!("{n} 台を選択")))
-                    .when(n == 1, |b| b.child(label("⇧クリックで追加")))
-                    .when(n >= 2, |b| b.child(control("まとめる", Edit::Combine, cx)))
-                    .child(control("選択解除", Edit::Clear, cx)),
-            )
-        } else {
-            folds.open.map(|id| {
-                bar.child(control("配線図", Edit::Close, cx))
-                    .child(label(format!("›  グループ {id}")))
-                    .child(control("折り畳む", Edit::Close, cx))
-                    .child(control("グループ解除", Edit::Remove(id), cx))
-            })
-        }
+impl Layout {
+    pub(crate) fn composites(&self) -> &BTreeMap<u32, BTreeSet<String>> {
+        &self.folds.groups
+    }
+    pub(in crate::view) fn members(&self, id: u32) -> Option<&BTreeSet<String>> {
+        self.folds.groups.get(&id)
+    }
+    pub(in crate::view) fn selected(&self) -> &BTreeSet<String> {
+        &self.folds.selection
+    }
+    pub(in crate::view) fn fold_actions(&self, key: &str) -> (Option<u32>, Option<u32>, usize) {
+        let id = key
+            .strip_prefix("fold:")
+            .and_then(|v| v.parse().ok())
+            .filter(|i| self.folds.groups.contains_key(i));
+        (id, self.folds.open, self.folds.selection.len())
+    }
+    pub(crate) fn apply_fold(&mut self, key: &str, op: &str) {
+        let (id, open, _) = self.fold_actions(key);
+        self.edit_fold(match op {
+            "fold-clear" => Edit::Clear,
+            "fold-combine" => Edit::Combine,
+            "fold-open" => Edit::Open(id.unwrap()),
+            "fold-close" => Edit::Close,
+            "fold-remove" => Edit::Remove(id.or(open).unwrap()),
+            _ => return,
+        })
     }
 }
 
-pub(super) fn card(info: &Summary, title: String, cx: &Context<Dashboard>, z: f32) -> Div {
+pub(super) fn card(info: &Summary, title: String, z: f32) -> Div {
     col()
         .gap_0()
         .justify_between()
         .size_full()
         .child(
-            div()
-                .truncate()
-                .text_size(px(14. * z))
-                .text_color(rgb(ACCENT))
-                .child(title),
+            row()
+                .gap(px(3. * z))
+                .child(symbol::symbol("composite", "group", z))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(px(12. * z))
+                        .child(title),
+                )
+                .child(symbol::symbol(
+                    "composite",
+                    if info.public { "public" } else { "private" },
+                    z,
+                )),
         )
         .child(
             div()
@@ -283,7 +281,6 @@ pub(super) fn card(info: &Summary, title: String, cx: &Context<Dashboard>, z: f3
                 .child(info.members.clone()),
         )
         .child(label(format!("内部 {} 本", info.internal)).text_size(px(11. * z)))
-        .child(row().child(control("内部を開く", Edit::Open(info.id), cx)))
 }
 
 #[cfg(test)]

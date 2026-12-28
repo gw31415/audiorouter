@@ -164,7 +164,7 @@ pub fn evaluate(model: &Model, inventory: &Value, patch: &Value, preview: bool) 
     let mut virtual_devices = Vec::new();
     for entry in published.virtual_devices {
         virtual_devices
-            .push(json!({"id":entry.id,"name":entry.device.name,"channels":entry.device.channels}));
+            .push(json!({"id":entry.id,"name":entry.device.name,"channels":entry.device.channels,"published":entry.device.published,"input_only":entry.device.input_only}));
         names.set(entry.id.as_str(), entry.device.name.as_str())?;
         ensure!(
             devices
@@ -185,6 +185,7 @@ pub fn evaluate(model: &Model, inventory: &Value, patch: &Value, preview: bool) 
         preview,
         names,
         lua.to_value(&virtual_devices)?,
+        lua.to_value(&crate::device::Device::classes())?,
     ))?;
     let mut out = export(&lua, result)?;
     ensure!(out.is_object(), "invalid result");
@@ -304,6 +305,7 @@ pub fn evaluate(model: &Model, inventory: &Value, patch: &Value, preview: bool) 
                 channels: 16,
                 low_latency: true,
                 input_only: false,
+                published: true,
             }
         };
         device.name = id.into();
@@ -450,4 +452,41 @@ pub(super) fn retain_static_fx(old: &str, new: &str) -> Result<()> {
         matched.insert(index);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod device_tests {
+    use super::*;
+    #[test]
+    fn luau_device_mixins_and_settings_are_composable() {
+        let lua = sandbox().unwrap();
+        let f: Function = lua.load(include_str!("evaluate.luau")).eval().unwrap();
+        lua.globals().set("policy", f).unwrap();
+        lua.globals()
+            .set(
+                "classes",
+                lua.to_value(&crate::device::Device::classes()).unwrap(),
+            )
+            .unwrap();
+        lua.load(r#"
+            local main={select=function(ctx)
+                assert(ctx:device("mic"):has("Physical"))
+                assert(ctx.virtualDevices[1]:has("Internal"))
+                local device=ctx:describeDevice("nested",{id="mix"},{"Effect","Published"})
+                assert(device:has("Device") and device:has("Virtual") and device:has("Composite"))
+                assert(device:has("Published") and device:has("Effect") and not device:has("Internal"))
+                assert(table.concat(ctx:describeDevice("koe",{id="voice2"}):quickSettingsUI(),",")=="pitch,formant")
+                assert(ctx:describeDevice("provider",{quick={"trim"}},{"Effect"}):quickSettingsUI()[1]=="trim")
+                assert(ctx:describeDevice("gain",{id="trim"}):quickSettingsUI()[1]=="gain")
+                assert(table.find(device:settingsUI(),"patchbay") and table.find(device:settingsUI(),"parameters"))
+                return ctx:preset("check")
+            end}
+            policy(main,{check={build=function(ctx)
+                local g=ctx:graph({sample_rate=48000})
+                local fx=g:composite("bus",{id="a",revision=1,digest="test"},{})
+                assert(fx:has("Composite") and fx:has("Internal") and rawget(fx,"traits")==nil)
+                return g
+            end}}, {}, {}, {all={{id="mic",physical=true}}}, {}, {}, {},false,{},{{id="bus",published=false}},classes)
+        "#).exec().unwrap();
+    }
 }

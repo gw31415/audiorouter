@@ -413,3 +413,126 @@ mod tests {
         );
     }
 }
+
+// APV1 device extension. Verify the HAL owner before interpreting any CF pointers.
+const PUBLICATION: u32 = u32::from_be_bytes(*b"apv1");
+pub(crate) fn publication(uid: &str) -> Option<(u32, bool)> {
+    let owner = if uid == "Koe_UID" {
+        "dev.amas.koe.driver"
+    } else if uid.starts_with("dev.amas.appcapture.") {
+        "dev.amas.appcapture.driver"
+    } else {
+        return None;
+    };
+    let id = device_id(uid)?;
+    if !advertises(id, PUBLICATION) || crate::audio::inline_monitor::provider(id)? != owner {
+        return None;
+    }
+    let state = data_property(id, PUBLICATION, 5)?;
+    match state.as_slice() {
+        b"APV1\x01" => Some((id, true)),
+        b"APV1\0" => Some((id, false)),
+        _ => None,
+    }
+}
+pub(crate) fn publish(uid: &str, visible: bool) -> anyhow::Result<()> {
+    let (id, old) = publication(uid)
+        .ok_or_else(|| anyhow::anyhow!("公開設定に対応するドライバーが必要です。"))?;
+    if old == visible {
+        return Ok(());
+    }
+    let packet = CFData::from_bytes(&[b'A', b'P', b'V', b'1', visible as u8]);
+    let ptr = CFRetained::as_ptr(&packet);
+    // SAFETY: APV1 takes one retained CFDataRef for the duration of the property write.
+    let err = unsafe {
+        AudioObjectSetPropertyData(
+            id,
+            NonNull::from(&address(PUBLICATION)),
+            0,
+            null(),
+            PTR_SIZE,
+            NonNull::from(&ptr).cast(),
+        )
+    };
+    anyhow::ensure!(err == 0, "公開設定を変更できませんでした ({err})");
+    if publication(uid) != Some((id, visible)) {
+        let restore = CFData::from_bytes(&[b'A', b'P', b'V', b'1', old as u8]);
+        let previous = CFRetained::as_ptr(&restore);
+        // SAFETY: same device and descriptor, checked again after the change.
+        if device_id(uid) == Some(id) && advertises(id, PUBLICATION) {
+            unsafe {
+                AudioObjectSetPropertyData(
+                    id,
+                    NonNull::from(&address(PUBLICATION)),
+                    0,
+                    null(),
+                    PTR_SIZE,
+                    NonNull::from(&previous).cast(),
+                );
+            }
+        }
+        anyhow::bail!("公開設定を確認できませんでした。現在の状態を確認してください。")
+    }
+    Ok(())
+}
+
+// Hidden devices are absent from both public lists. The driver's aci1
+// registry contains ACInputRecord[32] at most, with no writer secrets.
+pub(crate) fn managed_uids() -> Vec<String> {
+    let mut result = vec!["Koe_UID".to_owned()];
+    let aci = u32::from_be_bytes(*b"aci1");
+    if let Some(plugin) = plugin_id("dev.amas.appcapture.driver")
+        && advertises(plugin, aci)
+        && let Some(records) = data_property(plugin, aci, 160 * 32)
+        && records.len().is_multiple_of(160)
+    {
+        for row in records.chunks_exact(160) {
+            let uuid = u128::from_be_bytes(row[144..160].try_into().unwrap());
+            result.push(format!("dev.amas.appcapture.{uuid:032x}"));
+        }
+    }
+    result
+}
+
+fn plugin_id(owner: &str) -> Option<u32> {
+    translated_device(
+        kAudioObjectSystemObject as u32,
+        objc2_core_audio::kAudioHardwarePropertyTranslateBundleIDToPlugIn,
+        owner,
+    )
+}
+pub(crate) fn managed_owner(id: u32) -> Option<String> {
+    let mut ptr: *mut CFString = null_mut();
+    let mut size = PTR_SIZE;
+    // SAFETY: device UID returns a retained CFStringRef.
+    if unsafe {
+        AudioObjectGetPropertyData(
+            id,
+            NonNull::from(&address(objc2_core_audio::kAudioDevicePropertyDeviceUID)),
+            0,
+            null(),
+            NonNull::from(&mut size),
+            NonNull::from(&mut ptr).cast(),
+        )
+    } != 0
+        || size != PTR_SIZE
+    {
+        return None;
+    }
+    let uid = unsafe { CFRetained::from_raw(NonNull::new(ptr)?) }.to_string();
+    let owner = if uid == "Koe_UID" {
+        "dev.amas.koe.driver"
+    } else if uid.starts_with("dev.amas.appcapture.") {
+        "dev.amas.appcapture.driver"
+    } else {
+        return None;
+    };
+    let plugin = plugin_id(owner)?;
+    (device_id(&uid) == Some(id)
+        && translated_device(
+            plugin,
+            objc2_core_audio::kAudioPlugInPropertyTranslateUIDToDevice,
+            &uid,
+        ) == Some(id))
+    .then(|| owner.into())
+}

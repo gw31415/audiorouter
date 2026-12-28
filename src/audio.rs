@@ -734,6 +734,7 @@ impl AudioEngine {
             for alias in output_costs.keys() {
                 if let Some(monitor) = monitors.get_mut(alias)
                     && monitor.inline
+                    && !inline_monitor::supports_premix(&plan.config.output_fx[alias])
                 {
                     resolved.connect_warnings.push(format!(
                         "output {alias}: output FX requires the HAL return; Inline disabled for this bridge"

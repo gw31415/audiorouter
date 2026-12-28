@@ -10,7 +10,7 @@ fn main() {
     println!("cargo:rerun-if-changed=src/patch_canvas.h");
     println!("cargo:rerun-if-changed=src/draft_settings.h");
     let mut objects = Vec::new();
-    for name in ["native", "native_forms", "native_preset", "native_library"] {
+    for name in ["native", "native_forms", "native_preset"] {
         let source = format!("src/{name}.m");
         println!("cargo:rerun-if-changed={source}");
         let obj = out.join(format!("{name}.o"));

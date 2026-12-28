@@ -313,8 +313,19 @@ impl Dashboard {
         };
         self.device_title(d)
     }
+    // Fixed endpoints have no provider rename operation. Keep their local
+    // labels separate from both HAL names and per-scene processing nodes.
+    pub(crate) fn endpoint_scope(&self, uid: &str) -> Option<String> {
+        let p = group::provider(&self.state.devices, uid)?;
+        (p["transport"] == "fixed").then(|| json!(["endpoint", p["id"], uid]).to_string())
+    }
+    pub(crate) fn endpoint_name(&self, uid: &str) -> Option<&String> {
+        self.layout.names.get(&self.endpoint_scope(uid)?)
+    }
     pub(crate) fn device_title(&self, d: &Value) -> String {
-        inventory_title(&self.state.devices, d)
+        self.endpoint_name(strval(&d["uid"]))
+            .cloned()
+            .unwrap_or_else(|| inventory_title(&self.state.devices, d))
     }
     fn route_id(&self, i: usize, r: &Value) -> String {
         self.snapshot()["routes"][i]["id"]
@@ -427,7 +438,9 @@ impl Dashboard {
         if !done {
             if drag.motion(p) {
                 self.tool_epoch = self.tool_epoch.wrapping_add(1);
-                self.live_value(&mut drag, cx);
+                if drag.field["node"].is_null() {
+                    self.live_value(&mut drag, cx);
+                }
                 cx.notify();
             }
             self.gesture = Some(drag);
@@ -442,6 +455,23 @@ impl Dashboard {
         let Some((key, val)) = drag.release(p) else {
             return;
         };
+        #[cfg(native_forms)]
+        if let Some(id) = drag.field["node"].as_str() {
+            if drag.revision == self.state.status["revision"]
+                && drag.generation == self.snapshot()["selection_generation"]
+                && self.internal.as_ref().is_some_and(|s| {
+                    drag.field["scope"] == self.node_scope(id)
+                        && s.edit.settings(id).iter().any(|f| {
+                            f["key"] == drag.field["key"] && f["value"] == drag.field["value"]
+                        })
+                })
+            {
+                if let Err(msg) = self.update_node(id, &json!({(strval(&drag.field["key"])):val})) {
+                    crate::failure::report(None, &msg);
+                }
+            }
+            return;
+        }
         if let Some(id) = drag.route {
             self.send(
                 "route.set".into(),
@@ -1667,6 +1697,9 @@ impl Render for Dashboard {
                 window.viewport_size().width.into(),
                 window.viewport_size().height.into(),
             );
+            if !cfg!(test) {
+                self.native_sync(window, cx);
+            }
             return self.internal_view(window, cx).into_any_element();
         }
         let connected = self.state.status["ok"] == true;
@@ -1840,6 +1873,7 @@ impl Render for Dashboard {
                         cx.notify();
                         return;
                     }
+                    this.clear_nodes();
                     this.layout.clear_card();
                     this.panel = "";
                     this.act(ActionSpec::Cancel, w, cx);

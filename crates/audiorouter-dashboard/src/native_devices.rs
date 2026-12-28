@@ -155,6 +155,10 @@ fn inventory(devices: &Value, visible: impl Fn(&str) -> bool) -> Value {
                     row["nameBytes"] = json!(limit);
                     row["republish"] = json!(p["transport"] == "builtin");
                 }
+                if p["transport"] == "fixed" && rename.is_none() && d["revision"].is_u64() {
+                    row["renameOp"] = json!("node.rename");
+                    row["nameBytes"] = json!(127);
+                }
                 if row["panel"] == true {
                     row["panelSize"] = json!(crate::signed_ui::dimensions(p));
                     row["prepare"] = json!(
@@ -167,6 +171,7 @@ fn inventory(devices: &Value, visible: impl Fn(&str) -> bool) -> Value {
                         row["managerSize"] = json!(size);
                     }
                 }
+                row["published"] = d["published"].clone();
                 row["declarationHash"] = p["declarationHash"].clone();
                 row["removeBlocked"] = d["removeBlocked"].clone();
                 if let Some(epoch) = p["owner_epoch"].as_str() {
@@ -258,7 +263,7 @@ impl Dashboard {
         }
         vec![row]
     }
-    pub(super) fn device_inventory(&self) -> Value {
+    pub(crate) fn device_inventory(&self) -> Value {
         let (cards, links) = view::group::displayed_cards(self.data(), &self.state.devices);
         let mut catalog = inventory(&self.state.devices, |id| {
             cards.contains_key(id)
@@ -270,6 +275,9 @@ impl Dashboard {
         });
         bind_missing_cards(&mut catalog, self.data(), &self.state.devices, &cards);
         for row in catalog["rows"].as_array_mut().unwrap() {
+            if let Some(name) = self.endpoint_name(strval(&row["uid"])) {
+                row["name"] = json!(name);
+            }
             if row["republish"] == true && self.data()["has_draft"] == true {
                 row["renameOp"] = Value::Null;
             }
@@ -293,6 +301,86 @@ impl Dashboard {
                     &key,
                     &links,
                 );
+            }
+        }
+        use audiorouter::device::Device;
+        for entry in catalog["rows"].as_array_mut().unwrap() {
+            let class = Device::provided(
+                strval(&entry["key"][0]),
+                strval(&entry["uid"]),
+                &entry["values"],
+            );
+            entry["device"] = if let Some(on) = entry["published"].as_bool() {
+                class.visibility(on)
+            } else {
+                class
+            }
+            .descriptor();
+        }
+        if let Some(s) = self.internal.as_ref() {
+            for class in Device::PROCESSING
+                .into_iter()
+                .filter_map(Device::processing)
+            {
+                let mut kind = json!({"key":["local",class.kind],"source":"AudioRouter","title":class.title,"id":class.kind,"node":true,"device":class.descriptor(),"createFields":[],"notice":if class.kind=="nested"{"登録済みの複合デバイスを選びます。"}else{"端子をドラッグして配線できます。"}});
+                if class.kind != "mix" {
+                    kind["create"] = json!("processing");
+                    kind["createFields"] = json!([{"key":"name","type":"text","title":"名前","required":false,"maxBytes":127,"placeholder":"空欄の場合は自動で命名"}]);
+                }
+                catalog["kinds"].as_array_mut().unwrap().push(kind);
+            }
+            for n in &s.edit.current().nodes {
+                let class = s.node_class(n);
+                let uid = format!(
+                    "node:{}",
+                    s.edit
+                        .path()
+                        .iter()
+                        .map(String::as_str)
+                        .chain([n.id.as_str()])
+                        .collect::<Vec<_>>()
+                        .join("/")
+                );
+                let name = self.node_title(n);
+                let fields = self.node_fields(&n.id);
+                let mut values = json!({});
+                for f in &fields {
+                    values[strval(&f["key"])] = f["value"].clone();
+                }
+                let publication = s.publication(n);
+                let revision = json!([
+                    self.node_scope(&n.id),
+                    values,
+                    name,
+                    class.kind,
+                    publication
+                ])
+                .to_string();
+                let editor = if class.settings().contains(&"patchbay") {
+                    "内部配線を開く"
+                } else if class.settings().contains(&"parameters") {
+                    "設定を開く…"
+                } else {
+                    "配線図で表示"
+                };
+                catalog["rows"].as_array_mut().unwrap().push(json!({"uid":uid,"pin":uid,"node":n.id,"name":name,"shown":true,"key":["local",class.kind],"source":"AudioRouter","title":class.title,"hasSettings":true,"status":n.id,"device":class.descriptor(),"editor":editor,"publication":publication,"values":values,"parameters":fields,"revision":revision,"renameOp":"node.rename","nameBytes":127,"busy":false}));
+            }
+            if s.inline() {
+                for (id, members) in self.layout.composites() {
+                    let uid = format!("fold:{id}");
+                    let scope = self.node_scope(&uid);
+                    let name =
+                        self.layout.names.get(&scope).cloned().unwrap_or_else(|| {
+                            format!("複合デバイス {id}  ·  {} 台", members.len())
+                        });
+                    let public = self
+                        .boundary_publications(*id)
+                        .iter()
+                        .any(|v| v["publication"]["published"] == true);
+                    let class = Device::processing("nested").unwrap().visibility(public);
+                    let revision = json!([scope, members, name, public]).to_string();
+                    catalog["rows"].as_array_mut().unwrap().push(json!({"uid":uid,"pin":uid,"node":uid,"name":name,"shown":true,"key":["local",class.kind],"source":"AudioRouter","title":class.title,"hasSettings":true,"status":class.title,"device":class.descriptor(),"editor":"内部配線を開く","values":{},"parameters":[],"revision":revision,"renameOp":"node.rename","nameBytes":127,"busy":false}));
+                }
             }
         }
         catalog
@@ -548,6 +636,76 @@ impl Dashboard {
                     Ok(action) => self.act(action, w, cx),
                     Err(error) => reply(serial, Some(error.into())),
                 }
+                return;
+            }
+            "node.rename" | "node.update" => {
+                let Some(d) = row.filter(|d| {
+                    d["revision"] == v["revision"]
+                        && (d["node"].is_string() || (op == "node.rename" && d["renameOp"] == op))
+                }) else {
+                    return conflict();
+                };
+                let id = strval(&d["node"]);
+                if op == "node.rename" {
+                    let name = strval(&v["values"]["name"]).trim();
+                    if d["name"] != v["_previous"]
+                        || name.is_empty()
+                        || name.len() > 127
+                        || name.chars().any(char::is_control)
+                    {
+                        return conflict();
+                    }
+                    let scope = if d["node"].is_string() {
+                        self.node_scope(id)
+                    } else {
+                        if d["key"][0] != v["provider"]
+                            || d["key"][1] != v["_kind"]
+                            || d["declarationHash"] != v["_declaration"]
+                        {
+                            return conflict();
+                        }
+                        let Some(scope) = self.endpoint_scope(strval(&d["uid"])) else {
+                            return conflict();
+                        };
+                        scope
+                    };
+                    self.layout.names.insert(scope, name.into());
+                    self.save_layout();
+                    reply(serial, None);
+                } else {
+                    reply(serial, self.update_node(id, &v["values"]).err());
+                }
+                return;
+            }
+            "processing" | "pin"
+                if op == "processing" || row.is_some_and(|d| d["node"].is_string()) =>
+            {
+                if !self.internal.as_ref().is_some_and(|s| s.inline()) {
+                    return conflict();
+                }
+                crate::activation::show(w);
+                self.keyboard.focus(w);
+                if let Some(d) = row.filter(|d| d["node"].is_string()) {
+                    self.layout.locate(strval(&d["pin"]).into());
+                    if op == "processing" && strval(&d["uid"]).starts_with("fold:") {
+                        self.layout.apply_fold(strval(&d["uid"]), "fold-open");
+                        cx.notify();
+                    } else if op == "processing" && d["device"]["kind"] != "mix" {
+                        self.internal_action(json!({"op":"edit","id":d["node"]}), cx);
+                    }
+                } else if let Some(kind) = v["kind"]
+                    .as_str()
+                    .filter(|k| matches!(*k, "gain" | "koe" | "denoise" | "nested"))
+                {
+                    let name = strval(&v["values"]["name"]).trim();
+                    if name.len() > 127 || name.chars().any(char::is_control) {
+                        return conflict();
+                    }
+                    self.add_processing(kind, None, name, cx);
+                } else {
+                    return conflict();
+                }
+                reply(serial, None);
                 return;
             }
             "pin" => {

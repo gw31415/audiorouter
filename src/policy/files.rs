@@ -135,7 +135,7 @@ pub fn put(root: &Path, name: &str, src: &str, expected: Option<&str>) -> Result
     let p = path(root, name)?;
     ensure!(src.len() <= 512 * 1024, "file too large");
     if name.starts_with("composites/") {
-        let d = crate::library::parse(src)?;
+        let d = crate::library::parse_device(src)?;
         ensure!(
             crate::library::path(&d) == name,
             "composite filename must match ID and revision"

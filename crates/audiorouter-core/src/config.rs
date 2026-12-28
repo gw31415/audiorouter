@@ -35,6 +35,9 @@ pub struct VirtualDeviceConfig {
     /// Expose only the microphone to ordinary Core Audio clients.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub input_only: bool,
+    /// Visible in the ordinary macOS device list. Private buses retain their UID.
+    #[serde(default = "default_low_latency", skip_serializing_if = "is_true")]
+    pub published: bool,
 }
 
 fn default_low_latency() -> bool {

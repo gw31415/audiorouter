@@ -13,8 +13,6 @@ mod input;
 
 #[cfg(native_forms)]
 mod native_forms;
-#[cfg(native_forms)]
-mod native_library;
 #[cfg(target_os = "macos")]
 mod signed_ui;
 mod view;
@@ -129,11 +127,11 @@ enum Update {
     Levels(Value),
     Flow,
     #[cfg(native_forms)]
-    Library(Value),
-    #[cfg(native_forms)]
     PatchCatalog(Result<Value, String>),
     #[cfg(native_forms)]
     PatchApplied(Result<Value, String>),
+    #[cfg(native_forms)]
+    Registered(Value, Result<Value, String>),
     Message(String),
     DeviceCreated(String, String),
     #[cfg(target_os = "macos")]
@@ -472,22 +470,36 @@ fn worker(
                 continue;
             }
             #[cfg(native_forms)]
-            Ok((op, _, _)) if op == "local.patch_catalog" => {
-                let _ = tx.send_blocking(Update::PatchCatalog(native_library::patch_open(
-                    audiorouter::library::EXAMPLE,
+            Ok((op, args, _)) if op == "local.patch_catalog" => {
+                let _ = tx.send_blocking(Update::PatchCatalog(registered_devices().map(
+                    |mut value| {
+                        value["request"] = args;
+                        value
+                    },
                 )));
                 continue;
+            }
+            #[cfg(native_forms)]
+            Ok((op, args, rev)) if op == "local.publish" => {
+                let result = view::internal::publish(&args, rev, rpc);
+                device_reply = Some(Update::FormReply(
+                    args["serial"].as_u64().unwrap(),
+                    result,
+                    op,
+                    json!({"provider":"AudioRouter"}),
+                ));
+                true
+            }
+            #[cfg(native_forms)]
+            Ok((op, args, rev)) if op == "local.register" => {
+                let result = rpc("source.put", args["file"].clone(), rev);
+                let _ = tx.send_blocking(Update::Registered(args["action"].clone(), result));
+                true
             }
             #[cfg(native_forms)]
             Ok((op, args, rev)) if op == "local.patch_apply" => {
                 let result = rpc("graph.apply", args, rev);
                 let _ = tx.send_blocking(Update::PatchApplied(result));
-                true
-            }
-            #[cfg(native_forms)]
-            Ok((op, args, rev)) if op == "local.library" => {
-                let reply = native_library::execute(args, rev);
-                device_reply = Some(Update::Library(reply));
                 true
             }
             Ok((op, request, _)) if op == "refresh" => {
@@ -956,9 +968,24 @@ impl Dashboard {
                                 this.flush_deferred();
                             }
                             #[cfg(native_forms)]
-                            Update::Library(reply) => native_library::present(&reply),
-                            #[cfg(native_forms)]
                             Update::PatchCatalog(reply) => this.patch_catalog(reply, cx),
+                            #[cfg(native_forms)]
+                            Update::Registered(action, reply) => match reply {
+                                Err(m) => crate::failure::report(None, &m),
+                                Ok(_)
+                                    if action["op"] == "group"
+                                        && this.internal.as_ref().is_some_and(|s| {
+                                            s.inline()
+                                                && action["digest"]
+                                                    == audiorouter::library::digest(
+                                                        &json!(s.edit.root()).to_string(),
+                                                    )
+                                        }) =>
+                                {
+                                    this.internal_action(action, cx)
+                                }
+                                Ok(_) => cx.notify(),
+                            },
                             #[cfg(native_forms)]
                             Update::PatchApplied(reply) => this.patch_applied(reply, cx),
                             #[cfg(native_forms)]
@@ -975,7 +1002,13 @@ impl Dashboard {
                             }
                             #[cfg(native_forms)]
                             Update::FormReply(serial, reply, op, args) => {
-                                this.receive_form_reply(serial, reply, &op, &args)
+                                if serial == 0 && op == "local.publish" {
+                                    if let Err(m) = reply {
+                                        crate::failure::report(None, &m);
+                                    }
+                                } else {
+                                    this.receive_form_reply(serial, reply, &op, &args)
+                                }
                             }
                             Update::DeviceCreated(id, name) => {
                                 this.pin_device(id, name);
@@ -1207,11 +1240,7 @@ impl Dashboard {
                                 .map(|d| format!("device:{}", view::group::key(d)))
                                 .unwrap_or_else(|| format!("device:coreaudio:{id}"))
                         });
-                        self.layout.edit_card(key);
-                        self.options_uid = id;
-                        self.matrix = None;
-                        self.panel = "";
-                        self.forms_tool("device_settings", cx);
+                        self.open_device_settings(key, id, cx);
                     }
                 }
                 #[cfg(not(target_os = "macos"))]
@@ -1506,4 +1535,28 @@ fn main() {
         })
         .detach();
     });
+}
+
+#[cfg(native_forms)]
+fn registered_devices() -> Result<Value, String> {
+    use audiorouter::library;
+    let result = rpc("source.list", json!({}), Value::Null)?;
+    let mut catalog = serde_json::Map::new();
+    let mut skipped = 0;
+    for path in list(&result["data"])
+        .iter()
+        .filter_map(Value::as_str)
+        .filter(|s| s.starts_with("composites/") && s.ends_with(".toml"))
+    {
+        let item = rpc("source.read", json!({"id":path}), Value::Null)
+            .ok()
+            .and_then(|r| library::parse_device(strval(&r["data"]["source"])).ok())
+            .filter(|d| library::path(d) == path);
+        if let Some(d) = item {
+            catalog.insert(format!("{}-{}", d.id, d.revision), json!(d));
+        } else {
+            skipped += 1;
+        }
+    }
+    Ok(json!({"catalog":catalog,"skipped":skipped}))
 }

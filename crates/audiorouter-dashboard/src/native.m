@@ -641,8 +641,7 @@ static void ARPlace(NSPanel *panel, NSWindow *main) {
         put(_channels, 10, 52, 344, 32);
         _removeRoute = button(@"接続を削除…", @"remove");
         _removeRoute.contentTintColor = NSColor.systemRedColor;
-        put(_removeRoute, 10, 10, 196, 32);
-        put(button(@"FX ライブラリ…", @"library"), 212, 10, 142, 32);
+        put(_removeRoute, 10, 10, 344, 32);
         [_slider setAccessibilityLabel:@"ゲイン"];
         [_value setAccessibilityLabel:@"ゲイン dB"];
         [_mute setAccessibilityLabel:@"ミュート"];
@@ -817,6 +816,59 @@ static void ARPlace(NSPanel *panel, NSWindow *main) {
 extern void ARPresetSync(NSDictionary *, NSWindow *);
 extern void ARFormsSync(NSDictionary *, NSWindow *);
 #endif
+// Keep AppKit's responder search out of GPUI's non-reentrant action validator.
+// Native field editors get their own commands, the canvas gets queued events.
+@interface ARCanvasEdit : NSObject <NSMenuItemValidation>
+@property(copy) NSDictionary *state;
+@end
+@implementation ARCanvasEdit
+- (BOOL)validateMenuItem:(NSMenuItem *)item {
+    NSWindow *window=NSApp.keyWindow;
+    if(!window || window.attachedSheet) return NO;
+    NSResponder *r=window.firstResponder;
+    NSString *op=item.representedObject;
+    if([r isKindOfClass:NSTextView.class]) {
+        NSTextView *v=(NSTextView *)r;
+        if([op isEqual:@"undo"]) return v.undoManager.canUndo;
+        if([op isEqual:@"redo"]) return v.undoManager.canRedo;
+        if([op isEqual:@"selectAll"]) return v.selectable && v.string.length>0;
+        if([op isEqual:@"paste"]) return v.editable && [NSPasteboard.generalPasteboard availableTypeFromArray:@[NSPasteboardTypeString]]!=nil;
+        return v.selectedRange.length && (v.editable || [op isEqual:@"copy"]);
+    }
+    if([r isKindOfClass:NSTableView.class])
+        return [op isEqual:@"selectAll"] && [(NSTableView *)r allowsMultipleSelection];
+    return window==ARMainWindow && [self.state[op] boolValue];
+}
+- (void)edit:(NSMenuItem *)item {
+    if(![self validateMenuItem:item]) return;
+    NSResponder *r=NSApp.keyWindow.firstResponder;
+    NSString *op=item.representedObject;
+    if([r isKindOfClass:NSTextView.class] || [r isKindOfClass:NSTableView.class]) {
+        if([op isEqual:@"undo"]) [r.undoManager undo];
+        else if([op isEqual:@"redo"]) [r.undoManager redo];
+        else [NSApp sendAction:NSSelectorFromString([op stringByAppendingString:@":"]) to:r from:item];
+        return;
+    }
+    AREmit(@{@"canvasEdit":op});
+}
+@end
+static void ARSyncEdit(NSDictionary *state) {
+    static ARCanvasEdit *target;
+    if(!target) target=[ARCanvasEdit new];
+    target.state=[state isKindOfClass:NSDictionary.class]?state:nil;
+    NSMenu *menu=[NSApp.mainMenu itemWithTitle:@"編集"].submenu;
+    if(!menu || menu.itemArray.firstObject.target==target) return;
+    NSDictionary *commands=@{@"z":@"undo",@"Z":@"redo",@"x":@"cut",@"c":@"copy",@"v":@"paste",@"a":@"selectAll"};
+    for(NSMenuItem *it in menu.itemArray) {
+        NSString *op=commands[it.keyEquivalent];
+        if(!op) continue;
+        it.target=target;
+        it.action=@selector(edit:);
+        it.representedObject=op;
+    }
+    menu.autoenablesItems=YES;
+}
+
 void ARSync(void *view, const char *json) {
     NSWindow *main = ((__bridge NSView *)view).window;
     NSDictionary *data = [NSJSONSerialization JSONObjectWithData:[NSData dataWithBytes:json
@@ -824,6 +876,7 @@ void ARSync(void *view, const char *json) {
                                                          options:0
                                                            error:NULL];
     ARMainWindow = main;
+    ARSyncEdit(data[@"canvasEdit"]);
     ARUpdateResume((__bridge NSView *)view, data[@"resume"]);
     static ARRoute *route;
     if (!route)

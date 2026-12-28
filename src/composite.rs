@@ -29,6 +29,7 @@ impl Link {
 }
 enum Op {
     Gain(f32),
+    Denoise(crate::denoise::Denoise),
     Mix,
     Voice(Box<dyn Voice>, [u8; 8]),
 }
@@ -64,6 +65,12 @@ impl Prepared {
         for step in plan.steps {
             let op = match step.operation {
                 Operation::Gain(v) => Op::Gain(v),
+                Operation::Denoise(db) => {
+                    *budget = budget
+                        .checked_sub(65536)
+                        .context("denoise state budget exceeded")?;
+                    Op::Denoise(crate::denoise::Denoise::new(db)?)
+                }
                 Operation::Mix => Op::Mix,
                 Operation::Koe([a, b]) => {
                     let mut data = [0; 8];
@@ -111,6 +118,7 @@ impl Prepared {
             }
             match &mut step.op {
                 Op::Mix => (),
+                Op::Denoise(fx) => self.failed = !fx.process(dst),
                 Op::Gain(v) => {
                     for d in dst.iter_mut() {
                         *d *= *v;

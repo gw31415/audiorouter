@@ -104,6 +104,10 @@ pub(crate) struct Card {
     pub output: Side,
     pub online: bool,
     pub limiter: bool,
+    pub symbol: &'static str,
+    pub public: Option<bool>,
+    pub effect: bool,
+    pub virtual_device: bool,
     pub processor: Option<String>,
     pub capture: Option<String>,
 }
@@ -398,16 +402,49 @@ pub(crate) fn empty_summary<'a>(data: &Value, devices: &'a Value, i: usize) -> O
 // Registration supplies metadata only. Membership comes from routes and pins.
 fn decorate(cards: &mut BTreeMap<String, Card>, devices: &Value) {
     for (key, card) in cards.iter_mut() {
+        if key == "device:system:output" {
+            card.symbol = "system-out";
+        }
+        if key == "device:system:input" {
+            card.symbol = "system-in";
+        }
+        if card.processor.is_some() {
+            card.effect = true;
+            card.virtual_device = true;
+        }
+        if card.online {
+            card.public = Some(true);
+        }
         let Some(uid) = key.strip_prefix("device:coreaudio:") else {
             continue;
         };
+        if let Some(v) = list(&devices["virtual"]).iter().find(|v| v["uid"] == uid) {
+            card.virtual_device = true;
+            card.symbol = "mix";
+            card.public = Some(v["published"] != false);
+            if v["input_only"] == true && card.input.aliases.is_empty() {
+                card.input = Default::default();
+            }
+        }
         if let Some(p) = provider(devices, uid)
             && let Some(d) = list(&p["devices"]).iter().find(|d| d["uid"] == uid)
         {
+            let class = audiorouter::device::Device::provided(strval(&p["id"]), uid, &d["values"]);
+            card.effect |= class.has("Effect");
+            card.virtual_device = class.has("Virtual");
+            card.public = Some(
+                d["published"]
+                    .as_bool()
+                    .unwrap_or_else(|| class.has("Published")),
+            );
+            if class.symbol != "hardware" {
+                card.symbol = class.symbol;
+            }
             if let Some(name) = d["name"].as_str().filter(|s| !s.is_empty()) {
                 card.title = name.into();
             }
             if p["selection"].is_object() && p["transport"] == "service" {
+                card.symbol = "capture";
                 card.subtitle = Some(
                     if !card.online {
                         "未接続"

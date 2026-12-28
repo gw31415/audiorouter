@@ -9,6 +9,7 @@ use std::{
 #[cfg(target_os = "macos")]
 pub mod native_menu;
 pub use audiorouter_core::composite;
+pub mod device;
 pub mod library;
 pub mod policy;
 pub mod virtual_config;

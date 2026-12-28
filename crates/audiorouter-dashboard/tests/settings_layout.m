@@ -112,6 +112,20 @@ static void optionalFields(BOOL settings) {
         [f controlTextDidChange:[NSNotification notificationWithName:NSControlTextDidChangeNotification object:f.nameField]];
         [f rememberDraft]; [f renderFields];
         assert([f.values[@"name"] isEqual:@""]);
+        kind[@"node"]=@YES;
+        kind[@"id"]=@"gain";
+        kind[@"create"]=@"processing";
+        kind[@"createFields"]=@[@{@"key":@"name",@"type":@"text",@"maxBytes":@127,@"required":@NO}];
+        [f renderFields];
+        assert(f.nameField && f.nameField.editable && !f.scroll.hidden && f.primary.enabled);
+        f.nameField.stringValue=[@"a" stringByPaddingToLength:128 withString:@"a" startingAtIndex:0];
+        [f validate];
+        assert(!f.primary.enabled);
+        f.nameField.stringValue=@"  モニター  ";
+        [f validate];
+        assert(f.primary.enabled);
+        [f fire:f.primary];
+        assert([sent[@"op"] isEqual:@"processing"] && [sent[@"value"][@"values"][@"name"] isEqual:@"モニター"]);
     }
 }
 
@@ -190,6 +204,23 @@ static void managerLayout(ARDeviceForm *manager, NSString *folder) {
     [single show:individual.copy main:nil];
     assert(single.panelContainer==holder && !single.waiting && !single.closing);
     [individual removeObjectForKey:@"reply"];
+    NSMutableDictionary *fixed=panel.mutableCopy;
+    [fixed addEntriesFromDictionary:@{@"uid":@"Koe_UID",@"name":@"Koe",@"renameOp":@"node.rename",@"revision":@0,@"busy":@YES}];
+    [fixed removeObjectForKey:@"republish"];
+    individual[@"rows"]=@[fixed.copy];
+    individual[@"target"]=fixed[@"uid"];
+    individual[@"serial"]=@420;
+    [single show:individual.copy main:nil];
+    assert(single.renameButton.enabled && !single.renameAccessory.hidden);
+    [single finishRename:fixed.copy name:@"配信用ボイス"];
+    assert([sent[@"op"] isEqual:@"node.rename"] && [sent[@"value"][@"_previous"] isEqual:@"Koe"]);
+    fixed[@"name"]=@"配信用ボイス";
+    individual[@"rows"]=@[fixed.copy];
+    individual[@"reply"]=@{@"done":@YES};
+    [single show:individual.copy main:nil];
+    assert([single.window.title isEqual:fixed[@"name"]] && !single.waiting);
+    [individual removeObjectForKey:@"reply"];
+    individual[@"rows"]=manager.state[@"rows"];
     individual[@"target"]=mic[@"uid"];
     individual[@"serial"]=@43;
     [single show:individual.copy main:nil];
@@ -530,4 +561,5 @@ int main(int argc, char **argv) {
         ARFormsSync(@{@"devices":inventory.copy},form.window);
         assert(failures==old+4);
     }
+    return 0;
 }

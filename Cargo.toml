@@ -1,6 +1,6 @@
 [package]
 name = "audiorouter"
-version = "0.15.1"
+version = "0.16.0"
 edition = "2024"
 description = "Cross-platform command-line audio router with a terminal UI"
 license = "Apache-2.0"
@@ -18,7 +18,7 @@ cc = "1"
 [dependencies]
 unicode-width = "0.2"
 tempfile = "3"
-audiorouter-core = { path = "crates/audiorouter-core", version = "=0.15.1" }
+audiorouter-core = { path = "crates/audiorouter-core", version = "=0.16.0" }
 mlua = { version = "0.11", features = ["luau", "serialize", "error-send"] }
 sha2 = "0.10"
 serde_json = "1"
@@ -53,3 +53,6 @@ objc2-core-audio-types = "0.3"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_Pipes"] }
+
+[patch.crates-io]
+cpal = { path = "vendor/cpal" }

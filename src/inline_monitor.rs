@@ -50,6 +50,9 @@ fn scalar(id: u32, selector: u32) -> Option<u32> {
 // Device.owner is often the HAL system object. Get the actual provider from
 // the plugin's own device list instead of trusting a name or UID prefix.
 pub(crate) fn provider(device: u32) -> Option<String> {
+    if let Some(owner) = crate::direct_monitor::managed_owner(device) {
+        return Some(owner);
+    }
     // AirPlay alone can expose more than 512 plug-ins. A fixed buffer
     // silently drops later providers, including Koe. Control thread only.
     let system = kAudioObjectSystemObject as u32;
@@ -490,7 +493,12 @@ impl Render for Processor {
     }
 }
 
+// Only mirror built-in denoisers. Other output chains still require HAL.
+pub(super) fn supports_premix(instance: &audiorouter_core::composite::Instance) -> bool {
+    matches!(instance.definition.nodes.as_slice(), [n] if n.builtin.as_deref()==Some("denoise"))
+}
 pub(super) struct Tap<P = Processor> {
+    pre_fx: Option<crate::composite::OutputFx>,
     processor: P,
     session: u64,
     warmup: usize,
@@ -504,14 +512,7 @@ pub(super) struct Tap<P = Processor> {
     gate: Arc<Gate>,
 }
 
-fn premix(
-    input: &[f32],
-    width: usize,
-    out: &mut [f32],
-    channels: usize,
-    routes: &[RouteMixMeta],
-    limiter: Option<&mut PeakLimiter>,
-) {
+fn premix(input: &[f32], width: usize, out: &mut [f32], channels: usize, routes: &[RouteMixMeta]) {
     out.fill(0.);
     for meta in routes {
         mix_route_interleaved(
@@ -523,9 +524,6 @@ fn premix(
             &meta.to_channels,
             meta.gain,
         );
-    }
-    if let Some(limiter) = limiter {
-        limiter.process(out, channels);
     }
 }
 
@@ -582,18 +580,28 @@ impl<P: Render> Tap<P> {
                 limiter.reset();
             }
             self.session = token;
-            self.warmup = self.processor.latency_frames();
+            self.warmup = self.processor.latency_frames()
+                + if self.pre_fx.is_some() {
+                    // A discontinuity may leave both the analysis window and
+                    // overlap-add tail in the previous session. Discard their
+                    // output without rebuilding the engine inside the callback.
+                    2 * audiorouter_core::composite::DENOISE_DELAY
+                } else {
+                    0
+                };
         }
         for chunk in input.chunks(self.scratch.len() / self.channels * width) {
             let dst = &mut self.scratch[..chunk.len() / width * self.channels];
-            premix(
-                chunk,
-                width,
-                dst,
-                self.channels,
-                &self.incoming,
-                self.limiter.as_mut(),
-            );
+            premix(chunk, width, dst, self.channels, &self.incoming);
+            if self.pre_fx.as_mut().is_some_and(|fx| !fx.process(dst)) {
+                self.gate.failed.store(true, Ordering::Release);
+                self.gate.rendered.store(0, Ordering::Release);
+                self.session = 0;
+                return;
+            }
+            if let Some(limiter) = &mut self.limiter {
+                limiter.process(dst, self.channels);
+            }
             if !self.processor.process(dst, &p.bytes[..p.len]) {
                 self.gate.failed.store(true, Ordering::Release);
                 self.gate.rendered.store(0, Ordering::Release);
@@ -805,6 +813,7 @@ impl Retained {
                 .filter(|(i, r)| devices.route_enabled(*i) && same_mix(r))
                 .map(|(i, _)| previous.get(&i).copied());
             if !old_inputs.eq(new_inputs)
+                || plan.config.output_fx.get(alias) != engine.plan.config.output_fx.get(alias)
                 || plan.device_by_name(alias).map(|d| d.limiter)
                     != engine.plan.device_by_name(alias).map(|d| d.limiter)
             {
@@ -1070,6 +1079,22 @@ impl Plan {
             if outputs.is_empty() {
                 continue;
             }
+            let pre_fx = if let Some(fx) = plan.config.output_fx.get(alias) {
+                if !supports_premix(fx) {
+                    continue;
+                }
+                let Ok(prepared) =
+                    crate::composite::OutputFx::prepare(fx, frames, channels, &mut left, &mut 0)
+                else {
+                    result.warnings.push(format!(
+                        "{alias}: Inline FX の準備に失敗しました。HAL を使用します。"
+                    ));
+                    continue;
+                };
+                Some(prepared)
+            } else {
+                None
+            };
             let cost = *budget - left;
             *budget = left;
             let rx_rate = rx.config.sample_rate();
@@ -1099,6 +1124,7 @@ impl Plan {
             );
             result.controls.push(control);
             result.taps.entry(source.clone()).or_default().push(Tap {
+                pre_fx,
                 processor,
                 scratch: vec![0.; frames * channels],
                 channels,
@@ -1186,6 +1212,7 @@ mod tests {
                 session: 0,
             },
             Tap {
+                pre_fx: None,
                 processor: TestProcessor { resets: 0 },
                 session: 0,
                 warmup: 0,

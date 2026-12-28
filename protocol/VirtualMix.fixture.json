@@ -22,6 +22,7 @@
         { "key": "name", "title": "名前", "type": "text", "required": true, "maxBytes": 127 },
         { "key": "id", "title": "ID（省略時は名前から生成）", "type": "text", "maxBytes": 127 },
         { "key": "channels", "title": "チャンネル数", "type": "integer", "min": 1, "max": 16, "default": 2 },
+        { "key": "published", "title": "他のアプリに公開", "type": "bool", "default": true },
         { "key": "input_only", "title": "入力専用（マイク）", "type": "bool", "default": false },
         { "key": "low_latency", "title": "低遅延モード", "type": "bool", "default": true },
         { "key": "limiter", "title": "出力リミッター（LIM）", "type": "bool", "default": false }
@@ -29,6 +30,7 @@
       "settings": [
         { "key": "name", "title": "名前", "type": "text", "required": true, "maxBytes": 127 },
         { "key": "channels", "title": "チャンネル数", "type": "integer", "min": 1, "max": 16, "default": 2 },
+        { "key": "published", "title": "他のアプリに公開", "type": "bool", "default": true },
         { "key": "input_only", "title": "入力専用（マイク）", "type": "bool", "default": false },
         { "key": "low_latency", "title": "低遅延モード", "type": "bool", "default": true },
         { "key": "limiter", "title": "出力リミッター（LIM）", "type": "bool", "default": false }

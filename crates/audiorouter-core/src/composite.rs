@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 pub const KOE: &str = "dev.amas.koe.clap";
 pub const RATE: u32 = 48000;
+pub const DENOISE_DELAY: usize = 128;
 pub const KOE_DELAY: usize = 88;
 fn valid(s: &str) -> bool {
     (1..=64).contains(&s.len())
@@ -94,6 +95,7 @@ pub struct Step {
 #[derive(Debug, Clone, Serialize)]
 pub enum Operation {
     Gain(f32),
+    Denoise(f32),
     Mix,
     Koe([f32; 2]),
 }
@@ -148,6 +150,7 @@ impl Definition {
             ("$out", (self.outputs[0].id.as_str(), "")),
         ]);
         let mut params = BTreeMap::new();
+        let mut reductions = BTreeMap::new();
         let mut gains = BTreeMap::new();
         for node in &self.nodes {
             let pair = match (
@@ -161,6 +164,15 @@ impl Definition {
                         "gain out of range"
                     );
                     gains.insert(&node.id, node.gain_db.unwrap());
+                    ("in", "out")
+                }
+                (Some("denoise"), None, None) => {
+                    let db = node.parameters.get("1").copied().unwrap_or(9.);
+                    ensure!(
+                        node.parameters.keys().all(|k| k == "1") && (0.0..=24.).contains(&db),
+                        "invalid noise reduction"
+                    );
+                    reductions.insert(&node.id, db);
                     ("in", "out")
                 }
                 (Some("mix"), None, None) => ("in", "out"),
@@ -186,7 +198,9 @@ impl Definition {
                 "unexpected gain"
             );
             ensure!(
-                node.parameters.is_empty() || node.plugin.is_some(),
+                node.parameters.is_empty()
+                    || node.plugin.is_some()
+                    || node.builtin.as_deref() == Some("denoise"),
                 "unexpected parameters"
             );
             ensure!(
@@ -218,6 +232,22 @@ impl Definition {
                     "duplicate or invalid target"
                 );
                 let map = |x: f32| x * t.scale + t.offset;
+                if let Some(db) = reductions.get_mut(&t.node) {
+                    ensure!(
+                        c.unit == "dB"
+                            && t.param == 1
+                            && [c.min, c.max, val]
+                                .into_iter()
+                                .all(|v| (0.0..=24.).contains(&map(v)))
+                            && !self
+                                .nodes
+                                .iter()
+                                .any(|n| n.id == t.node && !n.parameters.is_empty()),
+                        "invalid denoise control"
+                    );
+                    *db = map(val);
+                    continue;
+                }
                 if c.unit == "dB" {
                     ensure!(
                         t.param == 1
@@ -316,6 +346,8 @@ impl Definition {
                 }
                 let (operation, delay) = if n.plugin.is_some() {
                     (Operation::Koe(params[&n.id]), KOE_DELAY)
+                } else if let Some(db) = reductions.get(&n.id) {
+                    (Operation::Denoise(*db), DENOISE_DELAY)
                 } else if let Some(g) = gains.get(&n.id) {
                     (Operation::Gain(10f32.powf(g / 20.0)), 0)
                 } else {

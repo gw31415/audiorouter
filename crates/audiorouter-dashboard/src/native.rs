@@ -307,7 +307,16 @@ impl Dashboard {
         let forms = json!({});
         let resume = (self.router_off() && self.edit.is_none() && self.popup.is_empty())
             .then(|| &self.state.status["revision"]);
-        let state = json!({"resume":resume,"preset":self.preset_state(),"route":self.native_route(),"forms":forms,"sheet":self.sheet_state(cx),"detail":self.detail_state()});
+        let mut canvas = Value::Null;
+        #[cfg(native_forms)]
+        if let Some(s) = self
+            .internal
+            .as_ref()
+            .filter(|_| self.edit.is_none() && self.popup.is_empty())
+        {
+            canvas = json!({"selectAll":s.inline() || !s.edit.current().nodes.is_empty(),"undo":s.edit.can_undo(),"redo":s.edit.can_redo()});
+        }
+        let state = json!({"canvasEdit":canvas,"resume":resume,"preset":self.preset_state(),"route":self.native_route(),"forms":forms,"sheet":self.sheet_state(cx),"detail":self.detail_state()});
         if LAST.with(|last| *last.borrow() == state) {
             return;
         }
@@ -372,30 +381,61 @@ impl Dashboard {
             });
         }
     }
-    fn native_event(&mut self, e: &Value, w: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn native_event(&mut self, e: &Value, w: &mut Window, cx: &mut Context<Self>) {
         #[cfg(native_forms)]
-        if e["library"] == true && e["op"] == "beginInternal" {
-            self.begin_internal(e, w, cx);
+        #[cfg(native_forms)]
+        if e["discardPatch"].is_boolean() {
+            self.internal_action(
+                json!({"op":if e["discardPatch"]==true{"exit"}else{"stay"}}),
+                cx,
+            );
             return;
         }
         #[cfg(native_forms)]
-        if self.internal.as_ref().is_some_and(|s| {
-            !s.inline() || e["target"]["internal"] == true || e["draftSettings"] == true
-        }) {
-            if e["context"] == true && e["target"]["internal"] == true {
-                self.internal_menu_choice(e, cx);
-            } else if e["draftSettings"] == true {
-                self.internal_settings_reply(e, cx);
+        if let Some(op) = e["canvasEdit"].as_str() {
+            if self.edit.is_none()
+                && self.popup.is_empty()
+                && let Some(s) = self.internal.as_mut()
+            {
+                match op {
+                    "selectAll" if s.inline() => self.layout.select_all_visible(),
+                    "selectAll" => {
+                        s.layout.draft_selection = s
+                            .edit
+                            .current()
+                            .nodes
+                            .iter()
+                            .map(|n| n.id.clone())
+                            .collect()
+                    }
+                    "undo" | "redo" => self.internal_action(json!({"op":op}), cx),
+                    _ => return,
+                }
+                cx.notify();
             }
             return;
         }
         #[cfg(native_forms)]
-        if e["newComposite"] == true {
-            self.open_composite(None);
+        if e["forms"] == true && matches!(e["window"].as_str(), Some("devices" | "device_settings"))
+        {
+            self.forms_event(e, w, cx);
+            cx.notify();
             return;
         }
-        if e["library"] == true {
-            self.library_event(e);
+        #[cfg(native_forms)]
+        if self
+            .internal
+            .as_ref()
+            .is_some_and(|s| !s.inline() || e["target"]["internal"] == true)
+        {
+            if e["context"] == true && e["target"]["internal"] == true {
+                self.internal_menu_choice(e, cx);
+            }
+            return;
+        }
+        #[cfg(native_forms)]
+        if e["registerPatch"] == true {
+            self.register_patch(e, cx);
             return;
         }
         if e["context"] == true {
@@ -452,10 +492,6 @@ impl Dashboard {
         }
         let action = match strval(&e["op"]) {
             "close" => ActionSpec::Panel(""),
-            "library" => {
-                self.open_library(Some(i));
-                return;
-            }
             "channels" if state["channelsEnabled"] == true => ActionSpec::Panel("channels"),
             "remove" if state["removeEnabled"] == true => self.remove_action(i),
             "mute"

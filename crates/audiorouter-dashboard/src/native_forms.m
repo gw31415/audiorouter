@@ -149,6 +149,9 @@ static NSString *str(id v) { return [v isKindOfClass:NSString.class]?v:@""; }
         @"op":op, @"value":value?:[NSNull null], @"rev":_state[@"rev"],
         @"layout":_state[@"layout"]?:@0, @"inventory":_state[@"inventory"], @"done":(_scale.trackingValue ? @NO : @YES)});
 }
+- (void)windowDidResignKey:(NSNotification *)notification {
+    if ([_key isEqual:@"device_settings"] && !_closing) [self emit:@"blur" value:nil];
+}
 - (void)windowWillClose:(NSNotification *)notification {
     _closing=YES;
     [self emit:@"close" value:nil];
@@ -540,7 +543,7 @@ static BOOL matchesSearch(NSDictionary *r,NSString *query) {
 @property NSView *body,*panelContainer;
 @property NSSplitView *split;
 @property NSTextField *titleField,*summary,*hint,*nameField;
-@property NSButton *primary,*pin;
+@property NSButton *primary,*pin,*resetNode;
 @property NSButton *addDevice,*remove,*renameButton;
 @property NSTitlebarAccessoryViewController *renameAccessory;
 @property NSMutableDictionary<NSString *,NSControl *> *inputs;
@@ -583,11 +586,15 @@ static NSDictionary *addDeviceState(NSDictionary *state) {
 }
 
 @implementation ARDeviceForm
-- (void)newComposite:(id)sender {
-    if (self.window.visible) {
-        [self.window performClose:nil];
-        if (!self.window.visible) AREmit(@{@"newComposite":@YES});
-    }
+- (void)addLimiter:(NSSwitch *)control y:(CGFloat)y width:(CGFloat)width enabled:(BOOL)on {
+    NSTextField *label=[NSTextField labelWithString:@"出力リミッター（LIM）"];
+    label.frame=NSMakeRect(4,y+2,width-54,20);
+    label.autoresizingMask=NSViewWidthSizable;
+    control.frame=NSMakeRect(width-40,y,40,24);
+    control.autoresizingMask=NSViewMinXMargin;
+    control.accessibilityLabel=label.stringValue;
+    control.state=on?NSControlStateValueOn:NSControlStateValueOff;
+    [_body addSubview:label]; [_body addSubview:control];
 }
 - (BOOL)canRename:(NSDictionary *)row {
     return _settings && !_waiting && !self.closing && [self.state[@"connected"] boolValue] &&
@@ -718,13 +725,7 @@ static NSDictionary *addDeviceState(NSDictionary *state) {
         _split=ARManagementSplit(p,self);
         NSView *sidebar=_split.subviews.firstObject;
         NSRect list=sidebar.bounds;
-        list.size.height-=44;
-        if (!sidebar.isFlipped) list.origin.y+=44;
         _types=[self tableIn:sidebar frame:list label:@"デバイスの種類"];
-        NSButton *fx=[NSButton buttonWithTitle:@"＋ 複合デバイス…" target:self action:@selector(newComposite:)];
-        fx.frame=NSMakeRect(6,sidebar.isFlipped?NSHeight(sidebar.bounds)-39:6,NSWidth(sidebar.bounds)-12,32);
-        fx.autoresizingMask=NSViewWidthSizable | (sidebar.isFlipped?NSViewMinYMargin:NSViewMaxYMargin);
-        [sidebar addSubview:fx];
         _types.enclosingScrollView.drawsBackground=NO;
         _types.enclosingScrollView.autoresizingMask|=NSViewWidthSizable;
         self.window.initialFirstResponder=_types;
@@ -774,6 +775,9 @@ static NSDictionary *addDeviceState(NSDictionary *state) {
     ((ARDeviceWindow *)self.window).search=_search;
     _primary=[self button:@"primary" label:@"変更を保存" parent:p frame:NSMakeRect(w-170,h-50,155,32)];
     _primary.autoresizingMask=NSViewMinXMargin|NSViewMinYMargin;
+    _resetNode=[self button:@"resetNode" label:@"変更を取り消す" parent:p frame:NSMakeRect(w-312,h-50,138,32)];
+    _resetNode.autoresizingMask=_primary.autoresizingMask;
+    _resetNode.hidden=YES;
     _hint=note(p,@"",20,h-50,w-202);
     _hint.maximumNumberOfLines=2;
     _hint.lineBreakMode=NSLineBreakByWordWrapping;
@@ -856,7 +860,10 @@ static NSDictionary *addDeviceState(NSDictionary *state) {
         }
     } else {
         for (NSString *key in _inputs)
-            if (_inputs[key]==n.object) [_editedText addObject:key];
+            if (_inputs[key]==n.object) {
+                [_editedText addObject:key];
+                if (_base[@"node"]) [_inputs[[@"slider." stringByAppendingString:key]] setDoubleValue:[n.object doubleValue]];
+            }
 
     }
     [self validate];
@@ -936,14 +943,11 @@ static NSDictionary *addDeviceState(NSDictionary *state) {
             choices.lastItem.toolTip=choice[@"uid"];
         }
         [_body addSubview:choices];
-        NSButton *limit=[NSButton checkboxWithTitle:@"出力リミッター（LIM）" target:nil action:NULL];
+        NSSwitch *limit=[NSSwitch new];
         if ([editor[@"output"] boolValue]) {
             hasOutput=YES;
-            limit.frame=NSMakeRect(4,y+116,width,24);
-            limit.autoresizingMask=NSViewWidthSizable;
-            limit.state=[editor[@"limiter"] boolValue]?NSControlStateValueOn:NSControlStateValueOff;
-            [_body addSubview:limit];
-            y+=34;
+            [self addLimiter:limit y:y+116 width:width enabled:[editor[@"limiter"] boolValue]];
+            y+=42;
         }
         NSButton *review=[self button:@"routing" label:@"変更を確認…" parent:_body frame:NSMakeRect(width-130,y+114,140,32)];
         review.autoresizingMask=NSViewMinXMargin;
@@ -953,19 +957,27 @@ static NSDictionary *addDeviceState(NSDictionary *state) {
     }
     if (!hasOutput && routing[@"limiter"]) {
         NSDictionary *row=routing[@"limiter"];
-        NSButton *toggle=[NSButton checkboxWithTitle:row[@"title"] target:self action:@selector(fire:)];
+        NSSwitch *toggle=[NSSwitch new];
+        [self addLimiter:toggle y:y width:width enabled:[row[@"checked"] boolValue]];
         toggle.identifier=@"routing";
-        toggle.frame=NSMakeRect(4,y,width,24);
-        toggle.autoresizingMask=NSViewWidthSizable;
-        toggle.state=[row[@"checked"] boolValue]?NSControlStateValueOn:NSControlStateValueOff;
+        toggle.target=self;
+        toggle.action=@selector(fire:);
         toggle.toolTip=row[@"reason"];
-        [_body addSubview:toggle];
         _inputs[@"toggle"]=toggle;
         y+=34;
     }
     [_body setFrameSize:NSMakeSize(_scroll.contentSize.width,y)];
     [self layoutFields];
     [_body scrollPoint:NSZeroPoint];
+    [self validate];
+}
+- (void)nodeSlider:(NSSlider *)sender {
+    NSControl *field=_inputs[sender.identifier];
+    NSDictionary *spec=findRow(_fields,@"key",sender.identifier);
+    double step=[spec[@"step"] doubleValue], lo=sender.minValue;
+    if (!(step>0)) step=0.1;
+    sender.doubleValue=lo+round((sender.doubleValue-lo)/step)*step;
+    field.stringValue=[NSString stringWithFormat:@"%.8g",sender.doubleValue];
     [self validate];
 }
 - (void)renderFields {
@@ -1008,6 +1020,43 @@ static NSDictionary *addDeviceState(NSDictionary *state) {
         _summary.stringValue=_manager && d && ![d[@"hasSettings"] boolValue]?formatInfo(d):@"";
         _summary.toolTip=_summary.stringValue;
         _pin.hidden=!d;
+        if (d[@"node"]) {
+            _fields=d[@"parameters"];
+            _body.autoresizingMask=NSViewWidthSizable;
+            CGFloat width=_scroll.contentSize.width, y=4;
+            BOOL showEditor=!_fields.count || [d[@"device"][@"settings"] containsObject:@"patchbay"];
+            [_body setFrameSize:NSMakeSize(width,8+42*(_fields.count+showEditor))];
+            if (showEditor) {
+                [self button:@"processing" label:d[@"editor"] parent:_body frame:NSMakeRect(0,y,210,32)];
+                y+=42;
+            }
+            for (NSDictionary *f in _fields) {
+                NSString *key=f[@"key"];
+                NSTextField *label=text(_body,f[@"label"],4,y+4,90);
+                label.toolTip=f[@"label"];
+                NSSlider *slider=[NSSlider sliderWithValue:[f[@"value"] doubleValue] minValue:[f[@"min"] doubleValue] maxValue:[f[@"max"] doubleValue] target:self action:@selector(nodeSlider:)];
+                slider.enabled=![f[@"locked"] boolValue];
+                slider.identifier=key;
+                slider.frame=NSMakeRect(98,y+2,MAX(24,width-213),24);
+                slider.autoresizingMask=NSViewWidthSizable;
+                slider.continuous=YES;
+                [_body addSubview:slider];
+                NSTextField *input=[[NSTextField alloc] initWithFrame:NSMakeRect(width-106,y,60,26)];
+                input.stringValue=[f[@"value"] stringValue];
+                input.enabled=slider.enabled;
+                input.identifier=key;
+                input.alignment=NSTextAlignmentRight;
+                input.delegate=self;
+                input.autoresizingMask=NSViewMinXMargin;
+                [_body addSubview:input];
+                text(_body,f[@"unit"],width-40,y+4,40).autoresizingMask=NSViewMinXMargin;
+                _inputs[key]=input;
+                _inputs[[@"slider." stringByAppendingString:key]]=slider;
+                y+=42;
+            }
+            if (!_manager) [self fitSettings]; else [self layoutFields];
+            [self validate]; return;
+        }
         if ([d[@"hasSettings"] boolValue] && [d[@"panel"] boolValue]) {
             _fields=@[];
             NSArray *size=d[@"managerSize"]?:d[@"panelSize"];
@@ -1138,7 +1187,7 @@ static NSDictionary *addDeviceState(NSDictionary *state) {
                 }
                 if (isName) {
                     _nameField=field;
-                    field.placeholderString=creating?@"新しい名前を入力":@"一覧から選択";
+                    field.placeholderString=creating?(f[@"placeholder"]?:@"新しい名前を入力"):@"一覧から選択";
                 } else if ([type isEqual:@"integer"] && f[@"min"] && f[@"max"]) {
                     field.placeholderString=[NSString stringWithFormat:@"%@ 〜 %@",f[@"min"],f[@"max"]];
                 }
@@ -1179,6 +1228,14 @@ static NSDictionary *addDeviceState(NSDictionary *state) {
         BOOL required=[f[@"required"] boolValue];
         BOOL omit=_settings?!old:!required;
         id v;
+        if (_base[@"node"]) {
+            NSScanner *scanner=[NSScanner scannerWithString:c.stringValue];
+            double number;
+            if (![scanner scanDouble:&number] || !scanner.isAtEnd || !isfinite(number) ||
+                number<[f[@"min"] doubleValue] || number>[f[@"max"] doubleValue]) return nil;
+            if ([old floatValue]!=(float)number) out[key]=@((float)number);
+            continue;
+        }
         if ([c isKindOfClass:NSPopUpButton.class]) {
             NSMenuItem *item=[(NSPopUpButton *)c selectedItem];
             if (!item || item.tag==-1) {
@@ -1238,6 +1295,8 @@ static NSDictionary *addDeviceState(NSDictionary *state) {
     if (_settings) {
         NSDictionary *v=self.values;
         BOOL conflict=_base[@"revision"] && ![_base[@"revision"] isEqual:d[@"revision"]];
+        _resetNode.hidden=!d[@"node"] || !_fields.count;
+        _resetNode.enabled=!_waiting && (!v || v.count || conflict);
         _primary.hidden=!_fields.count;
         BOOL separate=v[@"name"] && !findRow(fieldList(k[@"settings"]),@"key",@"name");
         _primary.title=@"変更を保存";
@@ -1250,7 +1309,8 @@ static NSDictionary *addDeviceState(NSDictionary *state) {
         BOOL duplicate=offline && findRow(self.state[@"inventoryRows"],@"name",v[@"name"]);
         _primary.title=offline?@"配線図に仮置き":create?@"作成して追加":@"配線図に追加";
         _primary.enabled=ready && k && (_existing?(d && [d[@"key"] isEqual:_kindKey]):((create || offline) && v && !duplicate));
-        if (create && _nameField.stringValue.length && !v) hint=@"入力した名前の長さと各項目の範囲を確認してください。";
+        if (k[@"node"]) { _primary.title=@"配線図に追加"; hint=v?str(k[@"notice"]):@"名前は127バイト以内で入力してください。"; }
+        else if (create && _nameField.stringValue.length && !v) hint=@"入力した名前の長さと各項目の範囲を確認してください。";
         else if (_existing && !d && str(k[@"notice"]).length) hint=k[@"notice"];
         else if (!k) hint=@"デバイスの種類を選択してください。";
         else if (offline) hint=duplicate?@"同名の機器があります。別の名前を入力してください。":@"";
@@ -1262,7 +1322,7 @@ static NSDictionary *addDeviceState(NSDictionary *state) {
     if (_settings) {
         if (!d) hint=_search.stringValue.length?@"一致するデバイスはありません。":str(self.state[@"notice"]);
         else if (_primary.hidden || [hint isEqual:d[@"status"]]) hint=@"";
-        [_hint setFrameSize:NSMakeSize(NSWidth(_hint.superview.bounds)-(_primary.hidden?40:202),36)];
+        [_hint setFrameSize:NSMakeSize(NSWidth(_hint.superview.bounds)-(_primary.hidden?40:(_resetNode.hidden?202:334)),36)];
     }
     if (![self.state[@"connected"] boolValue]) hint=@"常駐サービスに未接続";
     else if (_waiting) hint=@"処理中…";
@@ -1274,7 +1334,7 @@ static NSDictionary *addDeviceState(NSDictionary *state) {
 - (void)submit:(NSString *)op args:(NSDictionary *)args {
     if (_waiting) return;
     _waiting=YES;
-    _saving=!args[@"_previous"] && ([op isEqual:@"provider.rename"] || [op isEqual:@"provider.update"]);
+    _saving=!args[@"_previous"] && ([op isEqual:@"provider.rename"] || [op isEqual:@"provider.update"] || [op isEqual:@"node.update"]);
     [self validate];
     [self emit:op value:args];
 }
@@ -1282,16 +1342,21 @@ static NSDictionary *addDeviceState(NSDictionary *state) {
     if (_waiting) return;
     NSDictionary *k=self.kind,*d=self.device;
     NSString *op=sender.identifier;
+    if (sender==_resetNode) { [self renderFields]; return; }
+    if ([op isEqual:@"processing"] && d[@"node"]) {
+        [self submit:@"processing" args:@{@"uid":d[@"uid"]}];
+        [self.window orderBack:nil]; return;
+    }
     if ([op isEqual:@"routing"] && sender.enabled && d[@"routing"]) {
         NSMutableDictionary *args=[@{@"uid":d[@"uid"],@"routing":_base[@"routing"]} mutableCopy];
-        NSArray *fields=sender.cell.representedObject;
+        NSArray *fields=[sender isKindOfClass:NSButton.class]?sender.cell.representedObject:nil;
         if (fields) {
             args[@"editor"]=fields[0];
             args[@"alias"]=[fields[1] stringValue];
             args[@"choice"]=@([fields[2] indexOfSelectedItem]);
-            args[@"limiter"]=[(NSButton *)fields[3] state]==NSControlStateValueOn?@YES:@NO;
+            args[@"limiter"]=[(NSSwitch *)fields[3] state]==NSControlStateValueOn?@YES:@NO;
         } else {
-            [(NSButton *)sender setState:[d[@"routing"][@"limiter"][@"checked"] boolValue]?NSControlStateValueOn:NSControlStateValueOff];
+            [(NSSwitch *)sender setState:[d[@"routing"][@"limiter"][@"checked"] boolValue]?NSControlStateValueOn:NSControlStateValueOff];
         }
         [self emit:@"routing" value:args];
         [self.window orderBack:nil];
@@ -1318,10 +1383,17 @@ static NSDictionary *addDeviceState(NSDictionary *state) {
     } else if (sender==_primary && _primary.enabled) {
         NSDictionary *v=self.values;
         if (_settings) {
+            if (d[@"node"]) {
+                [self submit:@"node.update" args:@{@"uid":d[@"uid"],@"revision":_base[@"revision"],@"values":v}];
+                return;
+            }
             BOOL rename=v[@"name"] && !findRow(fieldList(k[@"settings"]),@"key",@"name");
             NSMutableDictionary *args=[@{@"provider":d[@"key"][0],@"uid":d[@"uid"],@"revision":_base[@"revision"],@"values":v} mutableCopy];
             args[@"owner_epoch"]=_base[@"owner_epoch"];
             [self submit:rename?@"provider.rename":@"provider.update" args:args];
+        } else if (k[@"node"] && !_existing) {
+            [self submit:@"processing" args:@{@"kind":k[@"id"],@"values":v}];
+            [self.window orderBack:nil];
         } else if (d || k[@"offline"]) {
             [self submit:@"pin" args:d?@{@"uid":d[@"uid"]}:v];
         } else {

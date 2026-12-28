@@ -70,7 +70,7 @@ return {
             send_mute = { label = "入力をミュート", type = "boolean", default = false, visible = false },
             return_mute = { label = "出力をミュート", type = "boolean", default = false, visible = false },
             monitor_db = {
-                label = "出力ゲイン", visible = false, type = "number", unit = "dB",
+                label = "出力ゲイン", widget = "gain", visible = false, type = "number", unit = "dB",
                 min = -60, max = 20, step = 0.5, default = -12,
             },
         }

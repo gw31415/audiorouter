@@ -1,14 +1,73 @@
-return function(main,presets,scenes,roles,inventory,selection,live,patch,preview,virtualNames,virtualDevices)
+return function(main,presets,scenes,roles,inventory,selection,live,patch,preview,virtualNames,virtualDevices,classes)
     local ctx={devices=inventory.all or inventory, roles=roles}
+    -- The runtime supplies the same trait and editor declarations as the native inventory.
+    local Device = {}
+    function Device:has(trait) return self.traits[trait] == true end
+    function Device:isPublished() return self:has("Published") end
+    function Device:isManaged() return self.managed == true end
+    function Device:canInsert() return self:has("Through") end
+    function Device:settingsUI() return self.editors end
+    function Device:quickSettingsUI() return self.quick end
+    local base = table.freeze({__index=table.freeze(Device)})
+    function ctx:describeDevice(kind, instance, mixins)
+        local spec = assert(classes[kind], "unknown device class")
+        local traits,editors,quick = {},{},{}
+        for _,key in ipairs(instance.quick or spec.quick) do
+            assert(type(key)=="string" and #key>0 and not table.find(quick,key),"invalid quick control")
+            table.insert(quick,key)
+        end
+        assert(#quick<=2,"a card supports up to two quick controls")
+        local function inherit(c)
+            for _,t in ipairs(c.traits) do traits[t]=true end
+            for _,ui in ipairs(c.settings) do
+                if not table.find(editors,ui) then table.insert(editors,ui) end
+            end
+        end
+        inherit(spec)
+        for _,k in ipairs(mixins or {}) do inherit(assert(classes[k],"unknown device mixin")) end
+        local public = instance.published
+        if public==nil and mixins then
+            assert(not (table.find(mixins,"Published") and table.find(mixins,"Internal")),"conflicting visibility")
+            if table.find(mixins,"Published") then public=true elseif table.find(mixins,"Internal") then public=false end
+        end
+        if public==nil then public=table.find(spec.traits,"Published")~=nil end
+        traits.Published=public or nil
+        traits.Internal=not public or nil
+        return table.freeze(setmetatable({id=instance.id,kind=kind,managed=instance.managed==true or (instance.managed==nil and spec.managed==true),traits=table.freeze(traits),
+            quick=table.freeze(quick),editors=table.freeze(editors),symbol=spec.symbol},base))
+    end
+    -- Preserve the wire format: behavior is inherited rather than serialized into the graph.
+    local function attach(d,kind,mixins,visible,quick)
+        local descriptor=ctx:describeDevice(kind,{id=d.id,published=visible,quick=quick,managed=d.managed},mixins)
+        return setmetatable(d,table.freeze({__index=descriptor}))
+    end
     local published={}
     for i,d in ipairs(virtualDevices) do
-        published[i]=table.freeze({id=d.id,name=d.name,channels=d.channels})
+        published[i]=table.freeze(attach({id=d.id,name=d.name,channels=d.channels,published=d.published,input_only=d.input_only},"virtual",nil,d.published))
     end
     ctx.virtualDevices=table.freeze(published)
     function ctx:virtualName(id) return virtualNames[id] end
     ctx.system=table.freeze({input="system:input", output="system:output"})
     local function device(role) return roles[role] or role end
+    local byId={}
+    for _,d in ipairs(ctx.devices) do
+        if type(d)=="table" and d.id then
+            local kind=d.physical==false and "provider" or "hardware"
+            if d.uid=="Koe_UID" then kind="koe" elseif type(d.uid)=="string" and string.match(d.uid,"^dev%.amas%.appcapture%.") then kind="capture" end
+            local visible=d.published
+            if kind=="koe" and visible==nil then visible=true end
+            for _,v in ipairs(published) do
+                if v.name==d.name and type(d.uid)=="string" and
+                    (string.match(d.uid,"^dev%.amas%.virtualmix%.") or string.match(d.uid,"^dev%.amas%.audiorouter%.")) then
+                    kind,visible="virtual",v.published
+                    break
+                end
+            end
+            byId[d.id]=attach(table.clone(d),kind,nil,visible)
+        end
+    end
     function ctx:device(id)
+        if byId[id] then return byId[id] end
         for _,d in ipairs(self.devices) do
             if type(d)=="table" and d.id==id then return d end
         end
@@ -254,15 +313,21 @@ return function(main,presets,scenes,roles,inventory,selection,live,patch,preview
             end
             local params,bindings={},{}
             for k,v in pairs(spec.params or {}) do params[k]=unpackValue(v,bindings,k) end
-            table.insert(processors,{id=name,device=target,uid=uid,params=params,bindings=bindings,
+            if spec.quick then
+                for _,k in ipairs(spec.quick) do
+                    assert(bindings[k] and fields[bindings[k]].type=="number","quick controls require numeric bindings")
+                end
+            end
+            table.insert(processors,{id=name,device=target,uid=uid,params=params,bindings=bindings,quick=spec.quick,
                 pitch=params.pitch or 0,formant=params.formant or 0,monitor=spec.monitor or "auto"})
-            return {playback=target,capture=target}
+            local kind=if uid=="Koe_UID" or bindings.pitch or bindings.formant then "koe" else "provider"
+            return attach({playback=target,capture=target},kind,{"Effect"},true,spec.quick)
         end
         function methods:composite(name,ref,values)
             assert(type(name)=="string" and type(ref)=="table" and ref.id and ref.revision and ref.digest,"expected a pinned composite")
             local params={}
             for k,v in pairs(values or {}) do params[k]=unpackValue(v,{},k) end
-            return {id=name,ref=ref,values=params}
+            return attach({id=name,ref=ref,values=params},"nested",{"Effect"},false)
         end
         function methods:output_fx(alias,instance)
             assert(type(alias)=="string" and type(instance)=="table","expected output and composite")
