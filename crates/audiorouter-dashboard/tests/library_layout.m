@@ -23,6 +23,27 @@ int main(int argc,char **argv){
         [NSApplication sharedApplication];
         [NSApp setActivationPolicy:NSApplicationActivationPolicyProhibited];
         ARLibrary *a=[ARLibrary new];
+        assert(!a.create.hidden && a.create.enabled && a.openPatch.hidden && a.apply.hidden);
+        NSDictionary *sample=@{@"inputs":@[@{@"id":@"mic"}],@"outputs":@[@{@"id":@"wet"}],@"nodes":@[@{@"id":@"trim",@"builtin":@"gain",@"gain_db":@0}],@"edges":@[@{@"id":@"a",@"from":@[@"$in",@"mic"],@"to":@[@"trim",@"in"]},@{@"id":@"b",@"from":@[@"trim",@"out"],@"to":@[@"$out",@"wet"]}]};
+        [a request:@"list" extra:@{}];
+        [a reply:@{@"op":@"list",@"token":event[@"token"],@"templates":@[sample],@"paths":@[]}];
+        assert(!a.diagram.hidden && !a.dirty && a.source.string.length==0);
+        capture(a.window.contentView,argc>1?@(argv[1]):nil,@"empty.png");
+        [a.create performClick:nil];
+        assert([event[@"op"] isEqual:@"new"] && [event[@"id"] isEqual:@"fx1"]);
+        NSDictionary *newGraph=@{@"id":@"fx1",@"nodes":@[],@"edges":@[],@"inputs":@[],@"outputs":@[]};
+        [a reply:@{@"op":@"new",@"token":event[@"token"],@"source":@"new",@"id":@"fx1",@"graph":newGraph,@"summary":@"test"}];
+        assert([event[@"op"] isEqual:@"patchOpen"]);
+        [a reply:@{@"op":@"patchOpen",@"token":event[@"token"],@"graph":newGraph,@"catalog":@{}}];
+        assert([event[@"op"] isEqual:@"beginInternal"] && a.patchActive);
+        [a reply:@{@"op":@"finishInternal",@"graph":newGraph}];
+        assert([event[@"op"] isEqual:@"patchSubmit"] && [event[@"draft"] boolValue]);
+        [a reply:@{@"op":@"patchSubmit",@"token":event[@"token"],@"source":@"new",@"graph":newGraph,@"summary":@"test"}];
+        assert([event[@"op"] isEqual:@"save"]);
+        [a reply:@{@"op":@"save",@"token":event[@"token"],@"error":@"conflict"}];
+        assert(a.dirty && a.retry.enabled);
+        [a.window orderOut:nil];
+        [a clear];
         NSDictionary *fx=@{@"id":@"talk",@"definition":@"mic",@"revision":@1,@"values":@{@"pitch":@2.0}};
         NSDictionary *r=@{@"title":@"マイク → ヘッドホン",@"from":@"A",@"to":@"B",@"input":fx,@"output":@{@"id":NSNull.null}};
         a.snapshot=@{@"routes":@[r,r],@"revision":@102,@"selection":@101,@"inventory":@8};
@@ -54,16 +75,14 @@ int main(int argc,char **argv){
         [a.openPatch performClick:nil];
         assert([event[@"op"] isEqual:@"patchOpen"]);
         [a reply:@{@"op":@"patchOpen",@"token":event[@"token"],@"graph":graph,@"catalog":@{}}];
-        assert(a.patchActive && [a.patch.canvas.graph isEqual:graph]);
-        NSButton *submit=nil;
-        for (NSView *view in a.patch.window.contentView.subviews)
-            if ([view.identifier isEqual:@"submit"]) submit=(NSButton *)view;
-        assert(submit);
-        [submit performClick:nil];
+        assert(a.patchActive && [event[@"graph"] isEqual:graph]);
+        [a reply:@{@"op":@"finishInternal",@"graph":graph}];
         assert([event[@"op"] isEqual:@"patchSubmit"] && [event[@"published"] boolValue]);
         [a reply:@{@"op":@"patchSubmit",@"token":event[@"token"],@"error":@"retry"}];
-        assert(a.patchActive && submit.enabled);
-        [submit performClick:nil];
+        assert(!a.patchActive && a.openPatch.enabled);
+        [a.openPatch performClick:nil];
+        assert(a.patchActive && [event[@"graph"] isEqual:graph]);
+        [a reply:@{@"op":@"finishInternal",@"graph":graph}];
         [a reply:@{@"op":@"patchSubmit",@"token":event[@"token"],@"unchanged":@YES}];
         assert(!a.patchActive && a.apply.enabled && !a.dirty);
         [a.window orderOut:nil];
@@ -75,6 +94,17 @@ int main(int argc,char **argv){
         [a.position selectItemAtIndex:1];
         [a choose];
         assert(!a.remove.enabled);
+        [a clear];
+        [a reply:@{@"op":@"open",@"quick":@YES,@"routes":@[]}];
+        [a reply:@{@"op":@"list",@"token":event[@"token"],@"paths":@[@"composites/fx1-1.toml",@"composites/fx1-3.toml"]}];
+        assert([event[@"op"] isEqual:@"new"] && [event[@"id"] isEqual:@"fx2"] && [event[@"gain"] isEqual:@0]);
+        [a reply:@{@"op":@"new",@"token":event[@"token"],@"error":@"test"}];
+        [a reply:@{@"op":@"open",@"quick":@YES,@"routes":@[r],@"index":@0}];
+        [a reply:@{@"op":@"list",@"token":event[@"token"],@"paths":@[@"composites/mic-1.toml",@"composites/mic-2.toml"]}];
+        assert([event[@"op"] isEqual:@"read"] && [event[@"path"] isEqual:@"composites/mic-1.toml"]);
+        [a reply:@{@"op":@"read",@"token":event[@"token"],@"source":@"read",@"id":@"mic",@"graph":graph,@"summary":@"test",@"path":@"composites/mic-1.toml",@"hash":@"test"}];
+        assert([event[@"op"] isEqual:@"patchOpen"] && [a.paths.selectedItem.representedObject isEqual:@"composites/mic-1.toml"]);
+        [a.window orderOut:nil];
         NSLog(@"AppKit library fixture OK");
     }
 }

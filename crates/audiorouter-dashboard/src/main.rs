@@ -1,5 +1,7 @@
 //! Native client. Only the IO worker connects to the control socket.
 mod activation;
+#[cfg(native_forms)]
+mod composite_edit;
 mod dialog;
 mod failure;
 use dialog::Edit;
@@ -740,6 +742,8 @@ impl Connection {
 }
 
 struct Dashboard {
+    #[cfg(native_forms)]
+    internal: Option<view::internal::Session>,
     pending_processor: Option<String>,
     pending_device: Option<(String, String)>,
     state: State,
@@ -790,6 +794,21 @@ impl Dashboard {
                 visible: flag,
             ..
         } = connection;
+        #[cfg(native_forms)]
+        if !cfg!(test) {
+            let weak = cx.weak_entity();
+            w.on_window_should_close(cx, move |_, cx| {
+                weak.update(cx, |this, cx| {
+                    if this.internal.is_some() {
+                        this.internal_action(json!({"op":"exit"}), cx);
+                        false
+                    } else {
+                        true
+                    }
+                })
+                .unwrap_or(true)
+            });
+        }
         let keyboard = cx.focus_handle();
         keyboard.focus(w);
         // A tab stop can disappear with its popup or inspector. Without a
@@ -988,6 +1007,8 @@ impl Dashboard {
             pending_processor: None,
             pending_device: None,
             item: String::new(),
+            #[cfg(native_forms)]
+            internal: None,
             viewport: point(960., 600.),
             keyboard,
             matrix: None,

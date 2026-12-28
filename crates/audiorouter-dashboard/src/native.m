@@ -846,3 +846,4 @@ void ARSync(void *view, const char *json) {
         ARFormsSync(data[@"forms"], main);
 #endif
 }
+#import "draft_settings.h"

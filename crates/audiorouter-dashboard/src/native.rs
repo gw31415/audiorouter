@@ -316,6 +316,21 @@ impl Dashboard {
         // SAFETY: AppKit consumes both borrowed pointers synchronously on its main thread.
         unsafe { ARSync(handle.ns_view.as_ptr(), data.as_ptr()) }
     }
+    #[cfg(native_forms)]
+    pub(super) fn draft_menu(w: &Window, menu: Value) {
+        let Ok(data) = CString::new(menu.to_string()) else {
+            return;
+        };
+        let Some(RawWindowHandle::AppKit(handle)) =
+            HasWindowHandle::window_handle(w).ok().map(|h| h.as_raw())
+        else {
+            return;
+        };
+        // Same AppKit tracking loop as the main patchbay.
+        unsafe {
+            ARContextMenu(handle.ns_view.as_ptr(), data.as_ptr());
+        }
+    }
     fn context_available(&self) -> bool {
         self.state.status["ok"] == true
             && !self.router_off()
@@ -354,6 +369,25 @@ impl Dashboard {
         }
     }
     fn native_event(&mut self, e: &Value, w: &mut Window, cx: &mut Context<Self>) {
+        #[cfg(native_forms)]
+        if e["library"] == true && e["op"] == "beginInternal" {
+            self.begin_internal(e, w, cx);
+            return;
+        }
+        #[cfg(native_forms)]
+        if self.internal.is_some() {
+            if e["context"] == true && e["target"]["internal"] == true {
+                self.internal_menu_choice(e, cx);
+            } else if e["draftSettings"] == true {
+                self.internal_settings_reply(e, cx);
+            }
+            return;
+        }
+        #[cfg(native_forms)]
+        if e["newComposite"] == true {
+            self.open_composite(None);
+            return;
+        }
         if e["library"] == true {
             self.library_event(e);
             return;

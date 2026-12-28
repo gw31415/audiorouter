@@ -583,6 +583,12 @@ static NSDictionary *addDeviceState(NSDictionary *state) {
 }
 
 @implementation ARDeviceForm
+- (void)newComposite:(id)sender {
+    if (self.window.visible) {
+        [self.window performClose:nil];
+        if (!self.window.visible) AREmit(@{@"newComposite":@YES});
+    }
+}
 - (BOOL)canRename:(NSDictionary *)row {
     return _settings && !_waiting && !self.closing && [self.state[@"connected"] boolValue] &&
         ![self.state[@"blocked"] boolValue] && str(row[@"renameOp"]).length>0;
@@ -711,7 +717,14 @@ static NSDictionary *addDeviceState(NSDictionary *state) {
     if (!_settings) {
         _split=ARManagementSplit(p,self);
         NSView *sidebar=_split.subviews.firstObject;
-        _types=[self tableIn:sidebar frame:sidebar.bounds label:@"デバイスの種類"];
+        NSRect list=sidebar.bounds;
+        list.size.height-=44;
+        if (!sidebar.isFlipped) list.origin.y+=44;
+        _types=[self tableIn:sidebar frame:list label:@"デバイスの種類"];
+        NSButton *fx=[NSButton buttonWithTitle:@"＋ 複合デバイス…" target:self action:@selector(newComposite:)];
+        fx.frame=NSMakeRect(6,sidebar.isFlipped?NSHeight(sidebar.bounds)-39:6,NSWidth(sidebar.bounds)-12,32);
+        fx.autoresizingMask=NSViewWidthSizable | (sidebar.isFlipped?NSViewMinYMargin:NSViewMaxYMargin);
+        [sidebar addSubview:fx];
         _types.enclosingScrollView.drawsBackground=NO;
         _types.enclosingScrollView.autoresizingMask|=NSViewWidthSizable;
         self.window.initialFirstResponder=_types;

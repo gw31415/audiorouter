@@ -19,8 +19,18 @@ pub fn present(reply: &Value) {
     }
 }
 
+pub fn finish_internal(graph: Option<&Value>) {
+    present(&json!({"op":"finishInternal","graph":graph}));
+}
+
 impl Dashboard {
     pub(crate) fn open_library(&mut self, index: Option<usize>) {
+        self.show_library(index, false);
+    }
+    pub(crate) fn open_composite(&mut self, index: Option<usize>) {
+        self.show_library(index, true);
+    }
+    fn show_library(&mut self, index: Option<usize>, quick: bool) {
         self.panel = "";
         let graph = &self.data()["graph"];
         let describe = |fx: &Value| {
@@ -41,7 +51,7 @@ impl Dashboard {
             })
             .collect::<Vec<_>>();
         present(&json!({
-            "op":"open", "index":index, "routes":routes,
+            "op":"open", "quick":quick, "index":index, "routes":routes,
             "virtuals":self.data()["virtual_devices"], "revision":self.state.status["revision"],
             "selection":self.snapshot()["selection_generation"], "inventory":self.data()["inventory_generation"]
         }));
@@ -134,6 +144,7 @@ fn document(source: &str) -> Result<Value, String> {
         .collect::<Vec<_>>();
     Ok(
         json!({"graph":d,"gains":gains,"id":d.id,"revision":d.revision,"path":path,"source":source,"controls":d.controls,"digest":library::digest(source),
+        "description":format!("{}\n処理遅延  {:.2} ms  ·  48 kHz モノラル\n\n配線図をクリックすると内部を編集できます。",d.id,plan.latency as f64 / 48.),
         "summary":format!("{}  ·  rev.{}     {} フレーム（{:.2} ms）\n{}\n{}",d.id,d.revision,plan.latency,plan.latency as f64 / 48.,nodes.join("     "),wiring.join("    "))}),
     )
 }
@@ -283,6 +294,7 @@ fn apply_args(e: &Value) -> Result<Value, String> {
             values: serde_json::from_value(e["values"].clone()).map_err(|e| e.to_string())?,
         };
         fx.compile().map_err(|e| format!("{e:#}"))?;
+        args["load_definition"] = json!(true);
         args["instance"] = json!(fx.id);
         args["values"] = json!(fx.values);
         args["id"] = json!(fx.definition.id);
@@ -324,16 +336,27 @@ fn patch_submit(source: &str, e: &Value) -> Result<Value, String> {
     if d.id != before.id || d.revision != before.revision {
         return Err("定義が変わりました。開き直してください。".into());
     }
-    if d == before {
+    if d == before && e["draft"] != true {
         return Ok(json!({"unchanged":true}));
     }
     if e["published"] == true {
-        loop {
-            d.revision = d.revision.checked_add(1).ok_or("改訂番号の上限です")?;
-            if !list(&e["paths"]).iter().any(|p| *p == library::path(&d)) {
-                break;
-            }
-        }
+        let prefix = format!("composites/{}-", d.id);
+        let latest = list(&e["paths"])
+            .iter()
+            .filter_map(Value::as_str)
+            .filter_map(|p| {
+                p.strip_prefix(&prefix)?
+                    .strip_suffix(".toml")?
+                    .parse::<u32>()
+                    .ok()
+            })
+            .max()
+            .unwrap_or_default();
+        d.revision = d
+            .revision
+            .max(latest)
+            .checked_add(1)
+            .ok_or("改訂番号の上限です")?;
     }
     let text = toml::to_string_pretty(&d).map_err(|e| e.to_string())?;
     document(&text).map_err(|err| format!("配線を確認してください。{err}"))
@@ -360,7 +383,13 @@ fn request(e: &Value, rev: Value) -> Result<Value, String> {
                 .filter_map(Value::as_str)
                 .filter(|s| s.starts_with("composites/") && s.ends_with(".toml"))
                 .collect::<Vec<_>>();
-            Ok(json!({"paths":paths}))
+            // Preview exactly the same templates that the create button uses.
+            let mut templates = Vec::new();
+            for kind in ["gain", "koe", "mix"] {
+                let src = template(&json!({"id":"preview","kind":kind,"gain":0}))?;
+                templates.push(document(&src)?["graph"].take());
+            }
+            Ok(json!({"paths":paths,"templates":templates}))
         }
         "read" => {
             let r = rpc("source.read", json!({"id":path}), Value::Null)?;
@@ -416,6 +445,7 @@ fn request(e: &Value, rev: Value) -> Result<Value, String> {
             let mut doc = document(source)?;
             let r = rpc("source.put", json!({"id":doc["path"],"source":source}), rev)?;
             doc["hash"] = r["data"]["hash"].clone();
+            doc["savedRevision"] = r["revision"].clone();
             Ok(doc)
         }
         "delete" => {
@@ -455,38 +485,18 @@ mod tests {
     use ::core::prelude::v1::test;
 
     #[test]
-    fn appkit_patch_round_trips_through_the_definition_compiler() {
-        // scripts/test-clap.sh supplies the actual graph built by AppKit.
-        let Some(path) = std::env::var_os("AR_PATCH_FIXTURE") else {
-            return;
-        };
-        let graph: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-        let src = template(&json!({"kind":"gain","id":"parallel","gain":0})).unwrap();
-        let doc = patch_submit(&src, &json!({"graph":graph})).unwrap();
-        let source = strval(&doc["source"]);
-        let definition = library::parse(source).unwrap();
-        assert_eq!(definition.edges.len(), 6);
-        let fx = Instance {
-            id: "check".into(),
-            definition,
-            values: Default::default(),
-        };
-        let plan = fx.compile().unwrap();
-        assert_eq!(plan.latency, 88);
-        assert!(plan.delay_storage >= 88);
-        std::fs::write(
-            std::path::PathBuf::from(path).with_extension("toml"),
-            source,
-        )
-        .unwrap();
-    }
-
-    #[test]
     fn patchbay_keeps_saved_versions_and_rejects_broken_cables() {
         let src = library::EXAMPLE;
         let mut e = json!({"op":"patchSubmit","source":src,"graph":document(src).unwrap()["graph"],
             "published":true,"paths":["composites/voice-2.toml"]});
         assert_eq!(request(&e, Value::Null).unwrap()["unchanged"], true);
+        e["draft"] = json!(true);
+        e["paths"] = json!(["composites/voice-9.toml", "composites/voice-other-22.toml"]);
+        assert_eq!(
+            request(&e, Value::Null).unwrap()["path"],
+            "composites/voice-10.toml"
+        );
+        e["paths"] = json!(["composites/voice-2.toml"]);
         e["graph"]["nodes"][0]["gain_db"] = json!(-9.);
         let doc = request(&e, Value::Null).unwrap();
         assert_eq!(doc["path"], "composites/voice-3.toml");

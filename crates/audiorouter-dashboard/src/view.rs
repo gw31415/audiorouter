@@ -8,6 +8,8 @@ pub(crate) mod context_menu;
 pub(crate) mod device_edit;
 use patchbay::PatchMenu;
 pub(crate) mod group;
+#[cfg(native_forms)]
+pub(crate) mod internal;
 pub(crate) mod live;
 pub(crate) mod manage;
 pub(crate) mod mutes;
@@ -1640,6 +1642,14 @@ impl Render for Dashboard {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.serial = 0;
         self.layout.flowing = false;
+        #[cfg(native_forms)]
+        if self.internal.is_some() {
+            self.viewport = point(
+                window.viewport_size().width.into(),
+                window.viewport_size().height.into(),
+            );
+            return self.internal_view(window, cx).into_any_element();
+        }
         let connected = self.state.status["ok"] == true;
         let off = self.router_off();
         let shield_keys = off && self.edit.is_none() && self.popup.is_empty();
@@ -1865,7 +1875,7 @@ impl Render for Dashboard {
         if self.edit.is_some() {
             root = root.child(Self::modal_shield(cx));
         }
-        root
+        root.into_any_element()
     }
 }
 #[cfg(test)]

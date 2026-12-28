@@ -348,10 +348,51 @@ impl Policy {
     pub fn snapshot(&self) -> &Value {
         &self.snapshot
     }
+    // Applying a saved library item may admit that one immutable revision.
+    // Never evaluate unrelated edits to scripts, settings or scenes on disk.
+    fn include_definition(&self, m: &mut Model, args: &Value) -> Result<()> {
+        if args["load_definition"] != true || args["reset"] == true || args["remove"] == true {
+            return Ok(());
+        }
+        let id = text(args, "id")?;
+        let revision = args["revision"].as_u64().context("missing revision")?;
+        let path = format!("composites/{id}-{revision}.toml");
+        let source = files::read(&self.root, &path)?;
+        ensure!(
+            files::hash(&source) == text(args, "digest")?,
+            "conflict: definition changed"
+        );
+        if let Some(accepted) = m.files.get(&path) {
+            ensure!(
+                *accepted == source,
+                "conflict: save a new revision instead of overwriting"
+            );
+            return Ok(());
+        }
+        let d = crate::library::parse(&source)?;
+        ensure!(
+            crate::library::path(&d) == path,
+            "definition identity mismatch"
+        );
+        let used: usize = m
+            .files
+            .iter()
+            .filter(|(k, _)| k.contains('/'))
+            .map(|(_, v)| v.len())
+            .sum();
+        ensure!(
+            m.files.len() < 256 && used + source.len() <= 4 * 1024 * 1024,
+            "config too large"
+        );
+        m.files.insert(path, source);
+        Ok(())
+    }
     pub fn edit_manual_fx(&self, mut snapshot: Value, args: &Value) -> Result<Value> {
+        let mut m = self.model.clone();
+        self.include_definition(&mut m, args)?;
         let mut edits = Value::Null;
         overlay::edit_fx(&snapshot, args, &mut edits)?;
-        overlay::apply_fx(&self.model, &mut snapshot, &mut 0, edits)?;
+        overlay::apply_fx(&m, &mut snapshot, &mut 0, edits)?;
         Ok(snapshot["graph"].take())
     }
     pub fn config(&self) -> Option<Config> {
@@ -817,6 +858,7 @@ impl Policy {
                 persist = true
             }
             "composite.apply" => {
+                self.include_definition(&mut m, a)?;
                 let key = selected(s)?.to_owned();
                 let mut edits = overlay::current_fx(&m, s)?;
                 if a["reset"] == true {

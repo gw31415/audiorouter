@@ -2,6 +2,8 @@ use super::*;
 mod cable;
 mod flow;
 mod folds;
+#[cfg(native_forms)]
+mod internal;
 pub(super) fn reduced_motion() -> bool {
     flow::reduced_motion()
 }
@@ -62,6 +64,12 @@ pub(crate) struct Layout {
     wheel_save: Option<gpui::Task<()>>,
     targets: Vec<Port>,
     cable: Option<Cable>,
+    #[cfg(native_forms)]
+    armed: Option<Port>,
+    #[cfg(native_forms)]
+    draft_edge: Option<String>,
+    #[cfg(native_forms)]
+    draft_auto_fit: bool,
     hover: Option<usize>,
     pub(super) context_open: bool,
     pub(crate) flowing: bool,
@@ -177,7 +185,7 @@ impl Layout {
             .unwrap_or_default();
         Self::decode(&value)
     }
-    fn decode(v: &Value) -> (Self, f32) {
+    pub(crate) fn decode(v: &Value) -> (Self, f32) {
         let coordinate = |v: &Value| v.as_f64().unwrap_or_default().clamp(-1e5, 1e5) as f32;
         let pair = |v: &Value| point(coordinate(&v[0]), coordinate(&v[1]));
         let mut layout = Self {
@@ -281,6 +289,10 @@ impl Layout {
         self.changed();
     }
     pub(super) fn cancel_drag(&mut self) {
+        #[cfg(native_forms)]
+        {
+            self.armed = None;
+        }
         self.press_cancelled = false;
         self.press = None;
         self.cable = None;
@@ -1120,14 +1132,26 @@ impl Dashboard {
                                     show_mute,
                                     move |_| ActionSpec::Focus(i),
                                 )
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(move |this, e: &MouseDownEvent, _, cx| {
+                                .on_click({
+                                    let revision = self.state.status["revision"].clone();
+                                    cx.listener(move |this, e: &ClickEvent, w, cx| {
                                         cx.stop_propagation();
-                                        this.layout.press =
-                                            Some((e.position, ActionSpec::Focus(i)));
-                                    }),
-                                )
+                                        if !e.standard_click()
+                                            || e.click_count() > 1
+                                            || this.state.status["revision"] != revision
+                                        {
+                                            return;
+                                        }
+                                        #[cfg(native_forms)]
+                                        {
+                                            let _ = w;
+                                            this.open_composite(Some(i));
+                                            cx.notify();
+                                        }
+                                        #[cfg(not(native_forms))]
+                                        this.act(ActionSpec::Focus(i), w, cx);
+                                    })
+                                })
                                 .child(badge),
                         ),
                 );

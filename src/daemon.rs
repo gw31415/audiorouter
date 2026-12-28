@@ -166,7 +166,7 @@ fn describe(op: &str) -> Value {
         "instance.reset" => "id:string",
         "publication.bind" => "id:string uid:string index:integer from:string to:string",
         "composite.apply" => {
-            "position:input|output index:integer from:string to:string instance?:string id?:string revision?:integer digest?:string values?:object remove?:boolean reset?:boolean inventory_generation?:integer selection_generation?:integer"
+            "position:input|output index:integer from:string to:string instance?:string id?:string revision?:integer digest?:string values?:object load_definition?:boolean remove?:boolean reset?:boolean inventory_generation?:integer selection_generation?:integer"
         }
         "batch" => "operations:array selection_generation?:integer",
         "operation.wait" => "id:string stage?:accepted|applied|flowing",
@@ -4431,12 +4431,30 @@ end}"#
             .unwrap();
         c.command("route.set", &json!({"id":"wet","set":{"mute":true}}))
             .unwrap();
-        let args = json!({"position":"output","index":0,"from":"mic","to":"phones","instance":"post","id":"voice","revision":1,"digest":hash,"values":{"pitch":2}});
+        // A library save must be applicable without importing pending script edits.
+        let fresh = source.replace("revision = 1", "revision = 2");
+        c.command(
+            "source.put",
+            &json!({"id":"composites/voice-2.toml","source":fresh}),
+        )
+        .unwrap();
+        let main = root.join("main.luau");
+        let original = fs::read(&main).unwrap();
+        fs::write(&main, "not a valid script").unwrap();
+        let mut args = json!({"position":"output","index":0,"from":"mic","to":"phones","instance":"post","id":"voice","revision":2,"digest":hash,"values":{"pitch":2},"load_definition":true});
+        assert!(c.command("composite.apply", &args).is_err());
+        assert!(c.graph()["output_fx"].is_null());
+        args["digest"] = json!(audiorouter::library::digest(&fresh));
         assert_eq!(
             c.respond(json!({"op":"composite.apply","args":args}))["ok"],
             false
         );
         c.command("composite.apply", &args).unwrap();
+        assert_eq!(
+            c.graph()["output_fx"]["phones"]["definition"]["revision"],
+            2
+        );
+        fs::write(&main, original).unwrap();
         assert_eq!(c.graph()["output_fx"]["phones"]["id"], "post");
         assert_eq!(c.routes().len(), 3);
         let mut old = c.graph().clone();

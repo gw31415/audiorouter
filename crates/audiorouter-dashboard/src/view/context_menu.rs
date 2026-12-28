@@ -7,6 +7,7 @@ fn item(op: &str, title: &str, enabled: bool) -> Value {
 
 fn background(empty: bool, adjust: bool, zoom: f32, layout: &patchbay::Layout) -> Vec<Value> {
     let mut items = vec![item("add", "デバイスを追加…", true)];
+    items.push(item("composite", "複合デバイスを追加…", true));
     items.push(item("library", "複合デバイスのライブラリ…", true));
     if empty {
         if adjust {
@@ -60,7 +61,12 @@ fn route_items(
     if let Some(reason) = access.remove {
         remove["reason"] = json!(reason);
     }
-    items.extend([Value::Null, remove, item("library", "FX ライブラリ…", true)]);
+    items.extend([
+        Value::Null,
+        remove,
+        item("composite", "複合デバイスを作成・編集…", true),
+        item("library", "保存した FX を選択…", true),
+    ]);
     items
 }
 
@@ -373,6 +379,10 @@ impl Dashboard {
                 };
                 action
             }
+            "composite" => {
+                self.open_composite(t["index"].as_u64().map(|i| i as usize));
+                return;
+            }
             "library" => {
                 self.open_library(t["index"].as_u64().map(|i| i as usize));
                 return;
@@ -422,7 +432,15 @@ mod tests {
         assert_eq!(
             ops(&items),
             [
-                "heading", "inspect", "channels", "|", "mute", "|", "remove", "library"
+                "heading",
+                "inspect",
+                "channels",
+                "|",
+                "mute",
+                "|",
+                "remove",
+                "composite",
+                "library"
             ]
         );
         assert_eq!(items[0]["enabled"], false);
@@ -440,7 +458,15 @@ mod tests {
         );
         assert_eq!(
             ops(&route_items(&s, 0, &state, "", false, false)),
-            ["heading", "inspect", "channels", "|", "remove", "library"]
+            [
+                "heading",
+                "inspect",
+                "channels",
+                "|",
+                "remove",
+                "composite",
+                "library"
+            ]
         );
         s["form"][0]["locked"] = json!(true);
         assert_eq!(
@@ -465,24 +491,32 @@ mod tests {
         let mut layout = patchbay::Layout::default();
         assert_eq!(
             ops(&background(true, false, 1., &layout)),
-            ["add", "library"]
+            ["add", "composite", "library"]
         );
         assert_eq!(
             ops(&background(true, true, 1., &layout)),
-            ["add", "library", "preset"]
+            ["add", "composite", "library", "preset"]
         );
         layout.locked = true;
         let items = background(false, true, 1., &layout);
         assert_eq!(
             ops(&items),
             [
-                "add", "library", "|", "align", "lock", "|", "center", "zoom"
+                "add",
+                "composite",
+                "library",
+                "|",
+                "align",
+                "lock",
+                "|",
+                "center",
+                "zoom"
             ]
         );
-        assert_eq!(items[3]["enabled"], false);
-        assert_eq!(items[7]["enabled"], false);
-        assert_eq!(items[3]["title"], "機器を整列");
-        assert_eq!(items[4]["checked"], true);
+        assert_eq!(items[4]["enabled"], false);
+        assert_eq!(items[8]["enabled"], false);
+        assert_eq!(items[4]["title"], "機器を整列");
+        assert_eq!(items[5]["checked"], true);
     }
 
     #[::core::prelude::v1::test]
