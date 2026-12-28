@@ -378,7 +378,12 @@ mod mac {
                 .map_err(|e| AppError::config(e.to_string()))?;
             for candidate in [name.clone(), format!("{name}.writer")] {
                 if let Some(object) = device_id(&candidate)
-                    && crate::audio::inline_monitor::provider(object).as_deref() != Some(BUNDLE_ID)
+                    // The hidden .writer is omitted from kAudioPlugInPropertyDeviceList.
+                    // Require the verified VirtualMix plug-in to resolve exactly the
+                    // same object as the system for both public and hidden UIDs.
+                    && crate::direct_monitor::translated_device(
+                        id, objc2_core_audio::kAudioPlugInPropertyTranslateUIDToDevice, &candidate,
+                    ) != Some(object)
                 {
                     return Err(AppError::runtime(format!(
                         "UID {candidate} already belongs to another HAL driver"

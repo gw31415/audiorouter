@@ -50,13 +50,29 @@ fn scalar(id: u32, selector: u32) -> Option<u32> {
 // Device.owner is often the HAL system object. Get the actual provider from
 // the plugin's own device list instead of trusting a name or UID prefix.
 pub(crate) fn provider(device: u32) -> Option<String> {
-    let mut plugins = [0; 256];
-    let n = words(
-        kAudioObjectSystemObject as u32,
-        kAudioHardwarePropertyPlugInList,
-        false,
-        &mut plugins,
-    )?;
+    // AirPlay alone can expose more than 512 plug-ins. A fixed buffer
+    // silently drops later providers, including Koe. Control thread only.
+    let system = kAudioObjectSystemObject as u32;
+    let selector = kAudioHardwarePropertyPlugInList;
+    let mut bytes = 0u32;
+    // SAFETY: this property has no qualifier and writes one byte count.
+    let err = unsafe {
+        AudioObjectGetPropertyDataSize(
+            system,
+            NonNull::from(&address(selector)),
+            0,
+            null(),
+            NonNull::from(&mut bytes),
+        )
+    };
+    if err != 0 || !bytes.is_multiple_of(4) || bytes == 0 {
+        return None;
+    }
+    let mut plugins = vec![0; bytes as usize / 4 + 1];
+    let n = words(system, selector, false, &mut plugins)?;
+    if n == plugins.len() {
+        return None;
+    }
     let mut owner = None;
     for &plugin in &plugins[..n] {
         let mut devices = [0; 256];

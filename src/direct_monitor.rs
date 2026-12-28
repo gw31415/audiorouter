@@ -23,6 +23,14 @@ const MONITOR: AudioObjectPropertyAddress = address(u32::from_be_bytes(*b"dmon")
 const PTR_SIZE: u32 = size_of::<*const CFType>() as u32;
 
 pub(crate) fn device_id(uid: &str) -> Option<u32> {
+    translated_device(
+        kAudioObjectSystemObject as u32,
+        kAudioHardwarePropertyTranslateUIDToDevice,
+        uid,
+    )
+}
+
+pub(crate) fn translated_device(object: u32, selector: u32, uid: &str) -> Option<u32> {
     let name = CFString::from_str(uid);
     let ptr = CFRetained::as_ptr(&name);
     let mut id = 0u32;
@@ -30,8 +38,8 @@ pub(crate) fn device_id(uid: &str) -> Option<u32> {
     // SAFETY: translate takes a CFStringRef qualifier and writes one AudioDeviceID.
     let err = unsafe {
         AudioObjectGetPropertyData(
-            kAudioObjectSystemObject as u32,
-            NonNull::from(&address(kAudioHardwarePropertyTranslateUIDToDevice)),
+            object,
+            NonNull::from(&address(selector)),
             PTR_SIZE,
             (&ptr as *const NonNull<CFString>).cast(),
             NonNull::from(&mut size),
