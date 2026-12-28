@@ -409,6 +409,15 @@ impl Control {
         } else {
             None
         };
+        #[cfg(feature = "route-profile")]
+        if data.is_none() {
+            let count = match exclusive {
+                None => &route_profile::OWNER_UNKNOWN,
+                Some(false) => &route_profile::OWNER_OTHER,
+                Some(true) => &route_profile::PARAM_MISSING,
+            };
+            count.fetch_add(1, Ordering::Relaxed);
+        }
         self.publish_valid(data.as_deref());
         let live = self.gate.live() && self.gate.selected.load(Ordering::Acquire) == self.session;
         if live != self.last {
@@ -540,6 +549,12 @@ impl<P: Render> Tap<P> {
             || p.at.elapsed() > Duration::from_millis(400)
         {
             if self.session != 0 {
+                #[cfg(feature = "route-profile")]
+                if token != 0 && p.token == token && p.at.elapsed() > Duration::from_millis(400) {
+                    route_profile::EXPIRIES.fetch_add(1, Ordering::Relaxed);
+                } else {
+                    route_profile::REVOKED.fetch_add(1, Ordering::Relaxed);
+                }
                 self.gate.rendered.store(0, Ordering::Release);
                 self.processor.reset(&mut self.scratch);
                 self.session = 0;
@@ -547,8 +562,17 @@ impl<P: Render> Tap<P> {
             return;
         }
         let stalled = self.gate.rendered.load(Ordering::Acquire) == token && !self.gate.live();
+        #[cfg(feature = "route-profile")]
+        if stalled {
+            route_profile::STALLED.fetch_add(1, Ordering::Relaxed);
+        }
         if self.session != token || stalled {
             self.gate.rendered.store(0, Ordering::Release);
+            // The output may have slept through a token change. Invalidate
+            // only old audio, never samples published by this new session.
+            for output in &self.outputs {
+                output.expire();
+            }
             if self.session != 0 {
                 self.processor.reset(&mut self.scratch);
             }
@@ -579,18 +603,7 @@ impl<P: Render> Tap<P> {
                 continue;
             }
             for output in &mut self.outputs {
-                #[cfg(feature = "route-profile")]
-                output
-                    .input_frames
-                    .stamp(&output.producer, dst.len(), self.channels);
-                let written = output.producer.push_slice(dst);
-                if written < dst.len() {
-                    #[cfg(feature = "route-profile")]
-                    output
-                        .input_frames
-                        .dropped((dst.len() - written) / self.channels);
-                    meters.dropped((dst.len() - written) / self.channels);
-                }
+                output.publish(dst, self.channels, meters);
             }
             self.gate
                 .heartbeat
@@ -618,12 +631,25 @@ impl Alternate {
     }
 
     pub(super) fn select(&mut self, route: &mut ConsumerEntry, frames: usize) {
+        let _expired = self.other.discard_expired();
+        #[cfg(feature = "route-profile")]
+        if _expired != 0 {
+            self.other
+                .input_frames
+                .expired_idle
+                .fetch_add(_expired, Ordering::Relaxed);
+        }
         // A standby device that stops producing must not replay cached audio.
         if self.inline && self.other.consumer.occupied_len() == self.standby_len {
             self.idle_frames = self.idle_frames.saturating_add(frames);
             let period = self.other.input_frames.load(Ordering::Relaxed).max(frames);
             if self.idle_frames > period.saturating_mul(2) {
-                self.other.consumer.skip(self.standby_len);
+                let _n = self.other.consumer.skip(self.standby_len);
+                #[cfg(feature = "route-profile")]
+                self.other
+                    .input_frames
+                    .standby_skipped
+                    .fetch_add(_n / self.other.channels, Ordering::Relaxed);
             }
         } else {
             self.idle_frames = 0;
@@ -643,18 +669,9 @@ impl Alternate {
                     .fetch_add(1, Ordering::Relaxed);
             }
             route.surplus_blocks = 0;
-            retain_period(route, frames);
-            // A short ramp suppresses a hard edge on timeline changes.
-            let (first, second) = route.consumer.as_mut_slices();
-            let len = frames.min(16);
-            for (i, x) in first
-                .iter_mut()
-                .chain(second)
-                .take(len * route.channels)
-                .enumerate()
-            {
-                *x *= (1 + i / route.channels) as f32 / len as f32;
-            }
+            retain_period(route, frames, true);
+            route.fade_in = true;
+            route.fade_fresh(frames);
         }
         if self.inline {
             // A sink can sleep across a revocation and reacquisition.
@@ -685,22 +702,34 @@ impl Alternate {
                 .idle(self.other.consumer.occupied_len() / self.other.channels);
         }
         if self.inline || requested {
-            retain_period(&mut self.other, frames);
+            retain_period(&mut self.other, frames, false);
             self.standby_len = self.other.consumer.occupied_len();
         } else {
             let available = self.other.consumer.occupied_len();
             self.other.consumer.skip(available);
+            #[cfg(feature = "route-profile")]
+            self.other
+                .input_frames
+                .standby_skipped
+                .fetch_add(available / self.other.channels, Ordering::Relaxed);
         }
     }
 }
 
 // A 480-frame standby burst must last across 32 callbacks at 15 frames.
 // Keep its latest period so a takeover does not have to await the next burst.
-fn retain_period(route: &mut ConsumerEntry, frames: usize) {
+fn retain_period(route: &mut ConsumerEntry, frames: usize, _takeover: bool) {
     let keep = frames.max(route.input_frames.load(Ordering::Relaxed));
     let queued = route.consumer.occupied_len() / route.channels;
     if queued > keep {
         route.consumer.skip((queued - keep) * route.channels);
+        #[cfg(feature = "route-profile")]
+        (if _takeover {
+            &route.input_frames.takeover_skipped
+        } else {
+            &route.input_frames.standby_skipped
+        })
+        .fetch_add(queued - keep, Ordering::Relaxed);
     }
 }
 
@@ -1008,6 +1037,7 @@ impl Plan {
                 #[cfg(not(feature = "route-profile"))]
                 let input_frames = Arc::new(RoutePeriod::default());
                 outputs.push(RouteProducer {
+                    lost: 0,
                     producer,
                     input_frames: input_frames.clone(),
                 });
@@ -1021,6 +1051,7 @@ impl Plan {
                             channels,
                             input_frames,
                             surplus_blocks: 0,
+                            fade_in: false,
                             digital_loopback: false,
                             priming: false,
                         },
@@ -1114,6 +1145,7 @@ mod tests {
         let input_frames = Arc::new(RoutePeriod::default());
         (
             RouteProducer {
+                lost: 0,
                 producer,
                 input_frames: input_frames.clone(),
             },
@@ -1122,6 +1154,7 @@ mod tests {
                 input_frames,
                 channels: 1,
                 surplus_blocks: 0,
+                fade_in: false,
                 digital_loopback: false,
                 priming: false,
             },

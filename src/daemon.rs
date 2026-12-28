@@ -1291,10 +1291,15 @@ impl Controller {
             self.reconcile();
             self.change("provider.lost");
         }
+        #[cfg(target_os = "macos")]
+        let mut refreshed = Instant::now();
         if let Some(engine) = &mut self.engine {
             engine.collect_retired();
             #[cfg(target_os = "macos")]
-            engine.refresh_inline();
+            {
+                engine.refresh_inline();
+                refreshed = Instant::now();
+            }
             if slow {
                 #[cfg(target_os = "macos")]
                 engine.poll_monitors();
@@ -1328,10 +1333,31 @@ impl Controller {
         #[cfg(target_os = "macos")]
         let slow = slow || crate::headphones::pending();
         if slow {
+            // HAL inventory and service polling can each take hundreds of
+            // milliseconds under contention. Re-query *both* ownership and
+            // parameters between long steps instead of extending the 400ms
+            // lease or letting a slow poll force repeated HAL handovers.
+            #[cfg(target_os = "macos")]
+            let mut check = |c: &mut Self| {
+                if refreshed.elapsed() >= Duration::from_millis(100)
+                    && let Some(engine) = &mut c.engine
+                {
+                    engine.refresh_inline();
+                    refreshed = Instant::now();
+                }
+            };
+            #[cfg(target_os = "macos")]
+            check(self);
             services::reconcile(self);
+            #[cfg(target_os = "macos")]
+            check(self);
             self.refresh();
             #[cfg(target_os = "macos")]
-            self.sync_control(true);
+            {
+                check(self);
+                self.sync_control(true);
+                check(self);
+            }
         }
     }
     fn effective_snapshot(&self) -> Value {

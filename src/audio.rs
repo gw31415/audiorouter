@@ -539,6 +539,7 @@ impl AudioEngine {
             producers.insert(
                 i,
                 Ok(RouteProducer {
+                    lost: 0,
                     producer,
                     input_frames: input_frames.clone(),
                 }),
@@ -550,6 +551,7 @@ impl AudioEngine {
                     channels,
                     input_frames,
                     surplus_blocks: 0,
+                    fade_in: false,
                     digital_loopback,
                     priming: digital_loopback && period <= 32,
                 }),
@@ -941,6 +943,7 @@ struct ConsumerEntry {
     input_frames: Arc<RoutePeriod>,
     channels: usize,
     surplus_blocks: u16,
+    fade_in: bool,
     digital_loopback: bool,
     priming: bool,
 }
@@ -983,7 +986,20 @@ pub(crate) mod route_profile;
 #[cfg(feature = "route-profile")]
 type RoutePeriod = route_profile::Profile;
 #[cfg(not(feature = "route-profile"))]
-type RoutePeriod = AtomicUsize;
+type RoutePeriod = RouteClock;
+
+#[derive(Default)]
+pub(crate) struct RouteClock {
+    period: AtomicUsize,
+    expired_end: AtomicUsize,
+}
+
+impl std::ops::Deref for RouteClock {
+    type Target = AtomicUsize;
+    fn deref(&self) -> &Self::Target {
+        &self.period
+    }
+}
 
 macro_rules! timed_callback {
     ($state:expr,$frames:expr,$time:expr,|$s:ident| $body:expr) => {{
@@ -1013,11 +1029,47 @@ fn stream_error(bank: &MeterBank, input: bool, err: cpal::Error) {
 }
 
 struct RouteProducer {
+    lost: usize,
     producer: HeapProd<f32>,
     input_frames: Arc<RoutePeriod>,
 }
 
 impl RouteProducer {
+    fn expire(&self) {
+        if !self.producer.is_empty() {
+            self.input_frames
+                .expired_end
+                .store(self.producer.write_index() + 1, Ordering::Release);
+        }
+    }
+
+    fn publish(&mut self, samples: &[f32], channels: usize, meters: &StreamMeters) {
+        #[cfg(feature = "route-profile")]
+        self.input_frames
+            .stamp(&self.producer, samples.len(), channels);
+        let written = self.producer.push_slice(samples);
+        if written != 0 {
+            self.lost = 0;
+        }
+        let missing = samples.len() - written;
+        if missing == 0 {
+            return;
+        }
+        #[cfg(feature = "route-profile")]
+        self.input_frames.dropped(missing / channels);
+        meters.dropped(missing / channels);
+        // Distinguish ordinary jitter from a sink missing an entire ring
+        // while already full. Only the consumer may release occupied slots.
+        let capacity = self.producer.capacity().get();
+        if written != 0 {
+            return;
+        }
+        if self.lost < capacity && self.lost.saturating_add(missing) >= capacity {
+            self.expire();
+        }
+        self.lost = self.lost.saturating_add(missing);
+    }
+
     fn period(&self, frames: usize) {
         // Preserve full device periods across integer conversion chunks.
         let previous = self.input_frames.load(Ordering::Relaxed);
@@ -1049,21 +1101,7 @@ impl InputState {
 
     fn push(&mut self, samples: &[f32]) {
         for route in &mut self.producers {
-            // Ring capacity, writes and reads are always multiples of channels.
-            // A slow output can fill its own ring without blocking its siblings.
-            #[cfg(feature = "route-profile")]
-            route
-                .input_frames
-                .stamp(&route.producer, samples.len(), self.channels);
-            let written = route.producer.push_slice(samples);
-            if written < samples.len() {
-                #[cfg(feature = "route-profile")]
-                route
-                    .input_frames
-                    .dropped((samples.len() - written) / self.channels);
-                self.meters
-                    .dropped((samples.len() - written) / self.channels);
-            }
+            route.publish(samples, self.channels, &self.meters);
         }
         #[cfg(target_os = "macos")]
         for tap in &mut self.taps {
@@ -1172,6 +1210,45 @@ struct OutputState {
 }
 
 impl ConsumerEntry {
+    fn discard_expired(&mut self) -> usize {
+        if self.input_frames.expired_end.load(Ordering::Acquire) == 0 {
+            return 0;
+        }
+        let end = self.input_frames.expired_end.swap(0, Ordering::Acquire) - 1;
+        // ringbuf cursors wrap at twice the capacity. Preserve any fresh
+        // writes between the overflow and this callback.
+        let modulus = self.consumer.capacity().get() * 2;
+        let stale = (end + modulus - self.consumer.read_index()) % modulus;
+        if stale == 0 || stale > self.consumer.occupied_len() {
+            return 0;
+        }
+        self.consumer.skip(stale);
+        self.fade_in = true;
+        self.surplus_blocks = 0;
+        #[cfg(feature = "route-profile")]
+        self.input_frames
+            .discarded
+            .fetch_add(stale / self.channels, Ordering::Relaxed);
+        stale / self.channels
+    }
+
+    fn fade_fresh(&mut self, frames: usize) {
+        if !self.fade_in || self.consumer.is_empty() {
+            return;
+        }
+        self.fade_in = false;
+        let (first, second) = self.consumer.as_mut_slices();
+        let len = frames.min(16);
+        for (i, x) in first
+            .iter_mut()
+            .chain(second)
+            .take(len * self.channels)
+            .enumerate()
+        {
+            *x *= (1 + i / self.channels) as f32 / len as f32;
+        }
+    }
+
     // One late callback can leave an extra period queued indefinitely. Only
     // reclaim it after sustained surplus and at a quiet splice on every channel.
     // At 15 frames / 48 kHz, observe 320 ms of callbacks before intervening.
@@ -1240,12 +1317,24 @@ impl OutputState {
 
     fn begin_block(&mut self, frames: usize) {
         self.meters.output_callback(frames);
+        for route in &mut self.consumers {
+            let expired = route.discard_expired();
+            if expired > 0 {
+                self.meters.trimmed(expired);
+            }
+        }
         #[cfg(target_os = "macos")]
         for alt in &mut self.alternates {
             alt.select(&mut self.consumers[alt.index], frames);
         }
         for route in &mut self.consumers {
             let queued = route.consumer.occupied_len() / route.channels;
+            // Acquire the end marker *after* observing the write cursor.
+            // A producer may have expired the old session and appended fresh
+            // PCM since selection. Never crossfade across that boundary.
+            if route.input_frames.expired_end.load(Ordering::Acquire) != 0 {
+                continue;
+            }
             #[cfg(feature = "route-profile")]
             route.input_frames.output(queued);
             // Allow one jitter period, plus a partial burst for unequal periods.
@@ -1302,6 +1391,12 @@ impl OutputState {
                 complete = false;
                 continue;
             }
+            // Revocation can race with selection on an independent sink.
+            let expired = route.discard_expired();
+            if expired > 0 {
+                self.meters.trimmed(expired);
+            }
+            route.fade_fresh(data.len() / self.channels);
             let (first, second) = route.consumer.as_slices();
             #[cfg(feature = "route-profile")]
             route.input_frames.read(
@@ -1514,6 +1609,7 @@ impl FromF32 for i32 {
 
 #[cfg(test)]
 mod callback_tests {
+    include!("callback_replay.rs");
     use super::*;
 
     fn streams(count: usize) -> (InputState, Vec<OutputState>) {
@@ -1530,6 +1626,7 @@ mod callback_tests {
                 let (producer, consumer) = HeapRb::new(32).split();
                 let input_frames = Arc::new(RoutePeriod::default());
                 input.producers.push(RouteProducer {
+                    lost: 0,
                     producer,
                     input_frames: input_frames.clone(),
                 });
@@ -1541,6 +1638,7 @@ mod callback_tests {
                         channels: 2,
                         input_frames,
                         surplus_blocks: 0,
+                        fade_in: false,
                         digital_loopback: false,
                         priming: false,
                     }],

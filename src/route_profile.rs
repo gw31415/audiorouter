@@ -7,6 +7,12 @@ use std::sync::{Mutex, OnceLock, Weak};
 use std::time::Instant;
 
 static ROUTES: Mutex<Vec<Weak<Profile>>> = Mutex::new(Vec::new());
+pub(super) static EXPIRIES: AtomicUsize = AtomicUsize::new(0);
+pub(super) static REVOKED: AtomicUsize = AtomicUsize::new(0);
+pub(super) static OWNER_UNKNOWN: AtomicUsize = AtomicUsize::new(0);
+pub(super) static OWNER_OTHER: AtomicUsize = AtomicUsize::new(0);
+pub(super) static PARAM_MISSING: AtomicUsize = AtomicUsize::new(0);
+pub(super) static STALLED: AtomicUsize = AtomicUsize::new(0);
 static START: OnceLock<Instant> = OnceLock::new();
 pub(super) fn now() -> usize {
     START.get().map_or(0, |s| s.elapsed().as_nanos() as usize)
@@ -75,7 +81,7 @@ impl Side {
 }
 #[derive(Default)]
 pub(super) struct Profile {
-    period: AtomicUsize,
+    period: RouteClock,
     id: usize,
     from: String,
     to: String,
@@ -105,11 +111,14 @@ pub(super) struct Profile {
     short_age: Hist<201>,
     last_short_input: AtomicUsize,
     last_quiet_t: AtomicUsize,
+    pub(super) standby_skipped: AtomicUsize,
+    pub(super) takeover_skipped: AtomicUsize,
+    pub(super) expired_idle: AtomicUsize,
     pub(super) discarded: AtomicUsize,
 }
 impl std::ops::Deref for Profile {
-    type Target = AtomicUsize;
-    fn deref(&self) -> &AtomicUsize {
+    type Target = RouteClock;
+    fn deref(&self) -> &RouteClock {
         &self.period
     }
 }
@@ -237,12 +246,12 @@ impl Profile {
             "switches":self.switches.load(Relaxed),"short_after_quiet_10ms":self.after_quiet.read(),"short_age_10us":self.short_age.read(),
             "last_quiet_ns":self.last_quiet_t.load(Relaxed),"last_short_ns":self.last_short.load(Relaxed),
             "short_offset_10us":self.short_gap.read(),"last_short_input_ns":self.last_short_input.load(Relaxed),
-            "discarded":self.discarded.load(Relaxed)})
+            "standby_skipped":self.standby_skipped.load(Relaxed),"takeover_skipped":self.takeover_skipped.load(Relaxed),"expired_idle":self.expired_idle.load(Relaxed),"discarded":self.discarded.load(Relaxed)})
     }
 }
 pub(crate) fn snapshot() -> Value {
     let routes = ROUTES.lock().unwrap();
-    json!({"mono_ns":now(),"routes":routes.iter().filter_map(Weak::upgrade).map(|p|p.snapshot()).collect::<Vec<_>>()})
+    json!({"mono_ns":now(),"expired":EXPIRIES.load(Relaxed),"revoked":REVOKED.load(Relaxed),"unknown":OWNER_UNKNOWN.load(Relaxed),"other":OWNER_OTHER.load(Relaxed),"missing":PARAM_MISSING.load(Relaxed),"stalled":STALLED.load(Relaxed),"routes":routes.iter().filter_map(Weak::upgrade).map(|p|p.snapshot()).collect::<Vec<_>>()})
 }
 impl InputState {
     pub(super) fn profiled(&mut self, n: usize, device: usize, run: impl FnOnce(&mut Self)) {

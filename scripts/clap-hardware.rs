@@ -27,6 +27,7 @@ pub(crate) fn hardware() {
         let input_frames = Arc::new(RoutePeriod::default());
         (
             RouteProducer {
+                lost: 0,
                 producer,
                 input_frames: input_frames.clone(),
             },
@@ -35,6 +36,7 @@ pub(crate) fn hardware() {
                 channels: 1,
                 input_frames,
                 surplus_blocks: 0,
+                fade_in: false,
                 digital_loopback: false,
                 priming: false,
             },
