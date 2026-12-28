@@ -3,12 +3,16 @@ use audiorouter::composite::{Control, Definition, Edge, Instance, KOE, Node, Tar
 use serde_json::{Value, json};
 use std::collections::HashSet;
 
+mod groups;
+pub use groups::flatten_patch;
+
 struct Change {
     root: Definition,
     path: Vec<String>,
 }
 
 pub struct Editor {
+    patch: bool,
     original: Definition,
     root: Definition,
     path: Vec<String>,
@@ -17,8 +21,15 @@ pub struct Editor {
 }
 
 impl Editor {
+    pub fn new_patch(root: Definition) -> Self {
+        Self {
+            patch: true,
+            ..Self::new(root)
+        }
+    }
     pub fn new(root: Definition) -> Self {
         Self {
+            patch: false,
             original: root.clone(),
             root,
             path: vec![],
@@ -103,11 +114,9 @@ impl Editor {
                 .ok_or("階層が見つかりません。")?;
         }
         match op {
-            "connect" => connect(
-                d,
-                e["from"].as_str().ok_or("出力を選択してください。")?,
-                e["to"].as_str().ok_or("入力を選択してください。")?,
-            )?,
+            "group" => groups::group(d, e, self.patch)?,
+            "expand" => groups::expand(d, id, false)?,
+            "connect" => connect(d, &e["from"], &e["to"], self.patch && self.path.is_empty())?,
             "disconnect" => {
                 let i = d
                     .edges
@@ -130,6 +139,19 @@ impl Editor {
                     !c.targets.is_empty()
                 });
             }
+            "device" if self.patch && self.path.is_empty() => {
+                let ports = if e["side"] == "$in" {
+                    &mut d.inputs
+                } else {
+                    &mut d.outputs
+                };
+                let port: audiorouter::composite::Port =
+                    serde_json::from_value(e["port"].clone()).map_err(|_| "機器が不正です。")?;
+                if ports.iter().any(|p| p.id == port.id) {
+                    return Err("配置済みの機器です。".into());
+                }
+                ports.push(port);
+            }
             "add" => add(d, e)?,
             "set" => set(
                 d,
@@ -140,8 +162,8 @@ impl Editor {
             _ => return Err("未対応の操作です。".into()),
         }
         if next != self.root {
-            if matches!(op, "add" | "connect") {
-                check_size(&next, 1, &mut (256, 1024))?;
+            if matches!(op, "add" | "connect" | "group" | "expand") {
+                check_size(&next, usize::from(!self.patch), &mut (256, 1024))?;
             }
             if self.undo.len() >= 64 {
                 self.undo.remove(0);
@@ -194,38 +216,64 @@ fn check_size(d: &Definition, level: usize, budget: &mut (usize, usize)) -> Resu
     Ok(())
 }
 
-fn port(d: &Definition, id: &str, source: bool) -> Result<[String; 2], String> {
-    let name = match (id, source) {
-        ("$in", true) => d.inputs.first().map(|p| p.id.as_str()),
-        ("$out", false) => d.outputs.first().map(|p| p.id.as_str()),
-        _ => d.nodes.iter().find(|n| n.id == id).and_then(|n| {
+fn port(d: &Definition, endpoint: &Value, source: bool) -> Result<[String; 2], String> {
+    let (id, name) = match endpoint {
+        Value::String(id) => id
+            .split_once(':')
+            .map_or((id.as_str(), None), |(id, p)| (id, Some(p))),
+        Value::Array(pair) if pair.len() == 2 => (
+            pair[0].as_str().ok_or("ノードを指定してください。")?,
+            Some(pair[1].as_str().ok_or("端子を指定してください。")?),
+        ),
+        _ => return Err("端子を選択してください。".into()),
+    };
+    let ports = match (id, source) {
+        ("$in", true) => &d.inputs,
+        ("$out", false) => &d.outputs,
+        _ => {
+            let n = d
+                .nodes
+                .iter()
+                .find(|n| n.id == id)
+                .ok_or("接続できない端子です。")?;
             if let Some(child) = &n.composite {
-                let ports = if source {
+                if source {
                     &child.outputs
                 } else {
                     &child.inputs
-                };
-                ports.first().map(|p| p.id.as_str())
-            } else if n.plugin.is_some() {
-                Some("0")
-            } else if source {
-                Some("out")
+                }
             } else {
-                Some("in")
+                let key = if n.plugin.is_some() {
+                    "0"
+                } else if source {
+                    "out"
+                } else {
+                    "in"
+                };
+                if name.is_some_and(|s| s != key) {
+                    return Err("端子がありません。".into());
+                }
+                return Ok([id.into(), key.into()]);
             }
-        }),
-    }
-    .ok_or("接続できない端子です。")?;
-    Ok([id.into(), name.into()])
+        }
+    };
+    let p = ports
+        .iter()
+        .find(|p| name.map_or(ports.len() == 1, |s| p.id == s))
+        .ok_or("接続する端子を指定してください。")?;
+    Ok([id.into(), p.id.clone()])
 }
 
-fn connect(d: &mut Definition, src: &str, dst: &str) -> Result<(), String> {
+fn connect(d: &mut Definition, src: &Value, dst: &Value, patch_root: bool) -> Result<(), String> {
     let from = port(d, src, true)?;
     let to = port(d, dst, false)?;
+    let src = from[0].as_str();
+    let dst = to[0].as_str();
     if d.edges.iter().any(|e| e.from == from && e.to == to) {
         return Err("すでに接続されています。".into());
     }
-    if d.edges.iter().any(|e| e.to == to)
+    if !(patch_root && dst == "$out")
+        && d.edges.iter().any(|e| e.to == to)
         && !d
             .nodes
             .iter()

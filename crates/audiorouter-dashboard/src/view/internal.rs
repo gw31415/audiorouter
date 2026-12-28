@@ -9,7 +9,10 @@ unsafe extern "C" {
     fn ARDraftSettings(data: *const c_char);
 }
 
+mod nodes;
+pub(super) use nodes::LivePatch;
 pub(crate) struct Session {
+    pub(super) live: Option<LivePatch>,
     pub(super) edit: Editor,
     pub(super) layout: patchbay::Layout,
     pub(super) zoom: f32,
@@ -59,7 +62,21 @@ impl Session {
     fn menu(&self, e: &Value) -> Value {
         let mut items = vec![];
         let item = |title: &str, op: &str| json!({"title":title,"op":op,"enabled":true});
-        if e["op"] == "picker" {
+        if e["op"] == "devices" {
+            if let Some(p) = &self.live {
+                for (i, dev) in p.devices.iter().enumerate() {
+                    let d = self.edit.root();
+                    let ports = if dev["side"] == "$in" {
+                        &d.inputs
+                    } else {
+                        &d.outputs
+                    };
+                    if !ports.iter().any(|p| p.id == dev["port"]["id"]) {
+                        items.push(item(strval(&dev["title"]), &format!("device:{i}")));
+                    }
+                }
+            }
+        } else if e["op"] == "picker" {
             if let Some(c) = self.catalog.as_object() {
                 for k in c.keys() {
                     items.push(item(k, &format!("nested:{k}")));
@@ -69,6 +86,18 @@ impl Session {
             items.push(item("接続を解除", "disconnect"));
         } else if e["id"].is_string() {
             items.push(item("設定を開く", "edit"));
+            if self.layout.draft_selection.len() >= 2 {
+                items.push(item("複合デバイスにまとめる", "group"));
+            }
+            if self
+                .edit
+                .current()
+                .nodes
+                .iter()
+                .any(|n| n.id == e["id"] && n.composite.is_some())
+            {
+                items.push(item("複合デバイスを展開", "expand"));
+            }
             items.push(item("デバイスを削除", "delete"));
         } else {
             for (title, op) in [
@@ -104,6 +133,7 @@ impl Dashboard {
             .and_then(|v| serde_json::from_slice(&v).ok())
             .unwrap_or_default();
         let mut session = Session {
+            live: None,
             edit: Editor::new(d),
             layout: Default::default(),
             zoom: 0.,
@@ -136,7 +166,17 @@ impl Dashboard {
         let a = match op {
             "gain" | "koe" | "mix" => json!({"op":"add","kind":op}),
             "disconnect" => json!({"op":op,"id":t["edge"]}),
-            "edit" | "delete" => json!({"op":op,"id":t["id"]}),
+            "edit" | "delete" | "expand" | "group" => json!({"op":op,"id":t["id"]}),
+            name if name.starts_with("device:") => {
+                let Some(dev) = s
+                    .live
+                    .as_ref()
+                    .and_then(|p| p.devices.get(name[7..].parse::<usize>().ok()?))
+                else {
+                    return;
+                };
+                dev.clone()
+            }
             name if name.starts_with("nested:") => {
                 json!({"op":"add","kind":"nested","graph":s.catalog[&name[7..]]})
             }
@@ -166,7 +206,7 @@ impl Dashboard {
         let Some(s) = self.internal.as_mut() else {
             return;
         };
-        if s.settings.is_some() {
+        if s.settings.is_some() || s.live.as_ref().is_some_and(|p| p.pending) {
             return;
         }
         cx.notify();
@@ -174,10 +214,15 @@ impl Dashboard {
         let confirmed = std::mem::take(&mut s.confirm);
         s.message.clear();
         match op.as_str() {
-            "menu" | "picker" => {
+            "menu" | "picker" | "devices" => {
                 let menu = s.menu(&e);
                 if list(&menu["items"]).is_empty() {
-                    s.message = "先にライブラリに複合デバイスを保存してください。".into();
+                    s.message = if op == "devices" {
+                        "追加できる機器がありません。"
+                    } else {
+                        "先にライブラリに複合デバイスを保存してください。"
+                    }
+                    .into();
                 } else {
                     s.menu = Some(menu);
                 }
@@ -194,6 +239,16 @@ impl Dashboard {
                 return;
             }
             "stay" => return,
+            "exit" if s.live.is_some() => {
+                self.internal = None;
+                return;
+            }
+            "save" if s.live.is_some() => {
+                self.apply_nodes();
+                return;
+            }
+            "group" => e["ids"] = json!(s.layout.draft_selection),
+            "expand" if !e["id"].is_string() => e["id"] = json!(s.layout.draft_selection.first()),
             "exit" | "save" => {
                 let graph = if op == "save" {
                     if let Err(msg) = s.edit.validate() {
@@ -240,6 +295,14 @@ impl Dashboard {
                 s.remember(old);
                 s.navigate();
             }
+            Ok(()) if matches!(op.as_str(), "group" | "expand" | "undo" | "redo" | "delete") => {
+                s.layout.draft_selection.clear();
+                if op == "group"
+                    && let Some(n) = s.edit.current().nodes.last()
+                {
+                    s.layout.draft_selection.insert(n.id.clone());
+                }
+            }
             Ok(()) => {}
         }
     }
@@ -253,7 +316,7 @@ impl Dashboard {
         div()
             .flex_none()
             .rounded_md()
-            .px_2()
+            .px_1()
             .py_1()
             .text_size(px(13.))
             .bg(rgb(if save { ACTIVE } else { LINE }))
@@ -285,17 +348,25 @@ impl Dashboard {
             Self::draft_button(title, json!({"op":op}), enabled, cx)
         };
         let root = s.edit.path().is_empty();
-        let title = std::iter::once(s.edit.root().id.as_str())
-            .chain(s.edit.path().iter().map(String::as_str))
-            .collect::<Vec<_>>()
-            .join("  ›  ");
+        let title = std::iter::once(if s.live.is_some() {
+            "パッチベイ"
+        } else {
+            s.edit.root().id.as_str()
+        })
+        .chain(s.edit.path().iter().map(String::as_str))
+        .collect::<Vec<_>>()
+        .join("  ›  ");
         let head = row()
             .h(px(40.))
             .px_3()
             .bg(rgb(PANEL))
             .child(button(
                 if root {
-                    "‹ ライブラリ"
+                    if s.live.is_some() {
+                        "‹ 閉じる"
+                    } else {
+                        "‹ ライブラリ"
+                    }
                 } else {
                     "‹ 戻る"
                 },
@@ -309,7 +380,10 @@ impl Dashboard {
             )))
             .child(button("取り消す", "undo", s.edit.can_undo()))
             .child(button("やり直す", "redo", s.edit.can_redo()));
-        let mut tools = row().h(px(42.)).px_3().bg(rgb(PANEL));
+        let mut tools = row().gap_1().h(px(42.)).px_2().bg(rgb(PANEL));
+        if root && s.live.is_some() {
+            tools = tools.child(button("＋ 機器", "devices", true));
+        }
         for (k, t) in [("gain", "＋ Gain"), ("koe", "＋ Koe"), ("mix", "＋ Mix")] {
             tools = tools.child(Self::draft_button(
                 t,
@@ -318,14 +392,28 @@ impl Dashboard {
                 cx,
             ));
         }
-        tools = tools
-            .child(button("＋ 複合…", "picker", true))
-            .child(div().flex_1())
-            .child(button("整列", "align", true));
+        tools =
+            tools
+                .child(button("＋ 複合…", "picker", true))
+                .child(button(
+                    "まとめる",
+                    "group",
+                    s.layout.draft_selection.len() >= 2,
+                ))
+                .child(button(
+                    "展開",
+                    "expand",
+                    s.layout.draft_selection.len() == 1
+                        && s.edit.current().nodes.iter().any(|n| {
+                            n.composite.is_some() && s.layout.draft_selection.contains(&n.id)
+                        }),
+                ))
+                .child(div().flex_1())
+                .child(button("整列", "align", true));
         let hint = if !s.message.is_empty() {
             s.message.clone()
         } else {
-            "端子をつないで配線  ·  ダブルクリックで設定  ·  右クリックで追加・削除".into()
+            "端子をつないで配線  ·  ダブルクリックで設定  ·  ⇧クリックで複数選択".into()
         };
         let mut bottom = row().h(px(54.)).px_3().bg(rgb(PANEL)).flex_none().child(
             label(hint)
@@ -339,7 +427,19 @@ impl Dashboard {
                 .child(button("編集を続ける", "stay", true))
                 .child(button("破棄", "exit", true))
         } else {
-            bottom.child(button("保存して戻る", "save", true))
+            if let Some(p) = &s.live {
+                bottom.child(button(
+                    if p.pending {
+                        "適用中…"
+                    } else {
+                        "配線を適用"
+                    },
+                    "save",
+                    !p.pending,
+                ))
+            } else {
+                bottom.child(button("保存して戻る", "save", true))
+            }
         };
         col()
             .size_full()

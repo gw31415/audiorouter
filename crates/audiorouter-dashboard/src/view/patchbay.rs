@@ -70,6 +70,10 @@ pub(crate) struct Layout {
     draft_edge: Option<String>,
     #[cfg(native_forms)]
     draft_auto_fit: bool,
+    #[cfg(native_forms)]
+    pub(crate) draft_selection: std::collections::BTreeSet<String>,
+    #[cfg(native_forms)]
+    draft_offsets: Positions,
     hover: Option<usize>,
     pub(super) context_open: bool,
     pub(crate) flowing: bool,
@@ -292,6 +296,7 @@ impl Layout {
         #[cfg(native_forms)]
         {
             self.armed = None;
+            self.draft_offsets.clear();
         }
         self.press_cancelled = false;
         self.press = None;
@@ -360,6 +365,10 @@ impl Layout {
         );
         if let Some(key) = key {
             self.positions.insert(key.clone(), pos);
+            #[cfg(native_forms)]
+            for (id, delta) in &self.draft_offsets {
+                self.positions.insert(id.clone(), pos + *delta);
+            }
         } else {
             self.pan = pos;
         }

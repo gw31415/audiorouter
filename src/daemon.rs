@@ -189,7 +189,9 @@ fn describe(op: &str) -> Value {
         "scene.save" => "id:string overwrite?:boolean",
         "scene.rename" | "scene.duplicate" | "preset.duplicate" => "id:string name:string",
         "graph.validate" => "graph:object",
-        "graph.apply" => "graph:object inventory_generation?:integer selection_generation?:integer",
+        "graph.apply" => {
+            "graph:object node_patch?:boolean inventory_generation?:integer selection_generation?:integer"
+        }
         "route.remove" => "id:string inventory_generation?:integer selection_generation?:integer",
         "route.add" | "route.draft_add" => {
             "route:object inventory_generation?:integer selection_generation?:integer"
@@ -2113,13 +2115,16 @@ impl Controller {
         Self::refresh_bindings(self.manual.as_mut().unwrap(), self.policy.snapshot());
     }
     fn refresh_bindings(manual: &mut Value, s: &Value) {
-        if let Some(outputs) = s["graph"].get("output_fx") {
-            manual["output_fx"] = outputs.clone();
-        } else {
-            manual.as_object_mut().unwrap().remove("output_fx");
+        let nodes = manual["node_patch"] == true;
+        if !nodes {
+            if let Some(outputs) = s["graph"].get("output_fx") {
+                manual["output_fx"] = outputs.clone();
+            } else {
+                manual.as_object_mut().unwrap().remove("output_fx");
+            }
         }
         for r in manual["routes"].as_array_mut().unwrap() {
-            if let Some(shared) = r["shared_from"].as_str() {
+            if !nodes && let Some(shared) = r["shared_from"].as_str() {
                 if let Some(i) = s["routes"].as_array().and_then(|rows| {
                     rows.iter()
                         .position(|row| row["id"] == shared && row["from"] == r["from"])
@@ -2136,10 +2141,12 @@ impl Controller {
                 .as_array()
                 .and_then(|list| list.iter().enumerate().find(|(_, v)| v["id"] == r["id"]))
             {
-                if let Some(fx) = s["graph"]["routes"][n].get("composite") {
-                    r["composite"] = fx.clone();
-                } else {
-                    r.as_object_mut().unwrap().remove("composite");
+                if !nodes {
+                    if let Some(fx) = s["graph"]["routes"][n].get("composite") {
+                        r["composite"] = fx.clone();
+                    } else {
+                        r.as_object_mut().unwrap().remove("composite");
+                    }
                 }
                 for key in ["mute", "gain_db"] {
                     if original["bindings"][key].is_string() {
@@ -2173,8 +2180,19 @@ impl Controller {
         }
     }
     fn prepare_edit(&self, graph: &mut Value) -> Result<Option<Value>> {
+        self.prepare_wiring(graph, false)
+    }
+    fn prepare_wiring(&self, graph: &mut Value, editing_nodes: bool) -> Result<Option<Value>> {
         let snap = self.policy.snapshot();
-        if self.graph()["output_fx"].is_object() || self.uses_policy() && snap["preset"].is_string()
+        let nodes = editing_nodes
+            || self.graph()["node_patch"] == true
+            || (self.uses_policy() && snap["node_patch"] == true);
+        if nodes {
+            graph["node_patch"] = json!(true);
+        }
+        if !editing_nodes
+            && (self.graph()["output_fx"].is_object()
+                || self.uses_policy() && snap["preset"].is_string())
         {
             ensure!(
                 graph["output_fx"] == self.graph()["output_fx"],
@@ -2232,7 +2250,10 @@ impl Controller {
                 || snap["graph"]["routes"]
                     .as_array()
                     .is_some_and(|rows| rows.iter().any(|r| r["composite"].is_object())));
-        if (!managed && !references_virtual && !has_composite)
+        if (!managed
+            && !references_virtual
+            && !has_composite
+            && !(nodes && self.uses_policy() && snap["preset"].is_string()))
             || (g.routes.is_empty() && (managed || g.virtual_devices.is_empty()))
         {
             return Ok(None);
@@ -2255,12 +2276,13 @@ impl Controller {
                 !matched.contains(n)
                     && o["from"] == r["from"]
                     && o["to"] == r["to"]
-                    && r["composite"] == snap["graph"]["routes"][*n]["composite"]
+                    && (nodes || r["composite"] == snap["graph"]["routes"][*n]["composite"])
             }) {
                 matched.insert(n);
                 for field in ["mute", "gain_db"] {
                     ensure!(
-                        !orig["bindings"][field].is_string()
+                        (editing_nodes && field == "gain_db")
+                            || !orig["bindings"][field].is_string()
                             || snap["graph"]["routes"][n][field] == r[field],
                         "conflict: use route.set for bound {field} on {}",
                         orig["id"]
@@ -2268,7 +2290,7 @@ impl Controller {
                 }
                 r["id"] = orig["id"].clone();
                 r["bindings"] = orig["bindings"].clone();
-                if let Some(origin) = orig.get("shared_from") {
+                if !nodes && let Some(origin) = orig.get("shared_from") {
                     r["shared_from"] = origin.clone();
                 }
             } else {
@@ -2279,7 +2301,7 @@ impl Controller {
                         && snap["graph"]["routes"][n]["composite"].is_object()),
                     "conflict: composite mismatch"
                 );
-                if let Some(fx) = r.get("composite") {
+                if !nodes && let Some(fx) = r.get("composite") {
                     let origin = base
                         .iter()
                         .enumerate()
@@ -2320,6 +2342,46 @@ impl Controller {
             );
         }
         Ok(Some(self.topology()))
+    }
+    // Change bound route levels on an isolated policy copy. Reject any preset
+    // that re-routes audio as a side effect of changing a gain parameter.
+    fn node_policy(&self, graph: &Value) -> Result<Option<Policy>> {
+        let mut changes = json!({});
+        let rows = graph["routes"].as_array().context("missing node routes")?;
+        for r in rows {
+            if let Some(k) = r["bindings"]["gain_db"].as_str() {
+                if let Some(value) = changes.get(k) {
+                    ensure!(value == &r["gain_db"], "conflict: shared gain {k}");
+                }
+                changes[k] = r["gain_db"].clone();
+            }
+        }
+        let old = self.policy.snapshot();
+        changes
+            .as_object_mut()
+            .unwrap()
+            .retain(|k, v| v.as_f64() != old["params"][k].as_f64());
+        if changes == json!({}) {
+            return Ok(None);
+        }
+        let mut policy = self.policy.clone();
+        policy
+            .call("param.set", &json!({"set":changes}))
+            .map_err(anyhow::Error::msg)?;
+        let next = policy.snapshot();
+        ensure!(
+            Self::snapshot_topology(next) == self.topology(),
+            "conflict: gain changed preset topology"
+        );
+        for r in rows {
+            if let Some(k) = r["bindings"]["gain_db"].as_str() {
+                ensure!(
+                    next["params"][k].as_f64() == r["gain_db"].as_f64(),
+                    "conflict: unsupported level for {k}"
+                );
+            }
+        }
+        Ok(Some(policy))
     }
     fn command(&mut self, op: &str, a: &Value) -> Result<Value> {
         self.command_checked(op, a, None)
@@ -2388,7 +2450,17 @@ impl Controller {
                 "conflict: stale selection"
             );
         }
-        if op == "graph.apply" && !disconnecting {
+        let editing_nodes = op == "graph.apply" && a["node_patch"] == true;
+        if editing_nodes {
+            ensure!(
+                a["inventory_generation"].is_u64()
+                    && (!self.uses_policy()
+                        || a["selection_generation"]
+                            == self.policy.snapshot()["selection_generation"]),
+                "conflict: refresh patchbay before applying"
+            );
+        }
+        if op == "graph.apply" && !disconnecting && !editing_nodes {
             // A full replacement from an older editor must never flatten a
             // processed branch. Explicit route.remove remains available.
             let rows = a["graph"]["routes"].as_array();
@@ -2423,7 +2495,10 @@ impl Controller {
             args["dry_run"] = json!(false);
             let preview = if op == "graph.apply" {
                 let mut graph = graph_checked(&a["graph"])?;
-                self.prepare_edit(&mut graph)?;
+                self.prepare_wiring(&mut graph, editing_nodes)?;
+                if editing_nodes {
+                    self.node_policy(&graph)?;
+                }
                 graph
             } else {
                 self.policy.call(op, a).map_err(anyhow::Error::msg)?
@@ -2707,6 +2782,11 @@ impl Controller {
                 return Ok(r);
             }
             "composite.apply" => {
+                ensure!(
+                    self.graph()["node_patch"] != true
+                        && self.policy.snapshot()["node_patch"] != true,
+                    "ノードの配線画面で編集してください。"
+                );
                 let mut args = a.clone();
                 let i = a["index"].as_u64().context("expected route index")? as usize;
                 let rows = self.routes();
@@ -2827,7 +2907,7 @@ impl Controller {
                 if op == "engine.set" && graph["engine"] == self.graph()["engine"] {
                     return Ok(self.status());
                 }
-                let mut overlay = self.prepare_edit(&mut graph)?;
+                let mut overlay = self.prepare_wiring(&mut graph, editing_nodes)?;
                 // Engine-only changes must not detach form bindings or
                 // write a stale copy of a dynamic preset's routing.
                 if op == "engine.set"
@@ -2870,6 +2950,9 @@ impl Controller {
                     self.draft = Some(graph.clone());
                     self.change(op);
                     return Ok(graph);
+                }
+                if editing_nodes && let Some(policy) = self.node_policy(&graph)? {
+                    self.policy = policy;
                 }
                 self.overlay = overlay;
                 self.manual = Some(graph);
@@ -4469,6 +4552,38 @@ end}"#
             c.graph()["routes"][0]["composite"]
         );
         assert_eq!(c.routes().len(), 3);
+    }
+    #[test]
+    fn node_patch_updates_bound_gain_without_touching_the_saved_preset() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("config");
+        fs::create_dir_all(root.join("presets")).unwrap();
+        fs::write(dir.path().join("root"), root.to_str().unwrap()).unwrap();
+        fs::write(
+            root.join("main.luau"),
+            "return {select=function(ctx) return ctx:preset('board') end}",
+        )
+        .unwrap();
+        fs::write(root.join("presets/board.luau"),r#"return {params={level={type="number",min=-60,max=20,default=6.5}},build=function(ctx,p)
+          local g=ctx:graph({sample_rate=48000,buffer=15})
+          g:route("return","id:missing_src","id:missing_sink",{channels={{1,1}},gain_db=g:bind("level")})
+          return g end}"#).unwrap();
+        let mut c = Controller::new(dir.path().to_owned()).unwrap();
+        c.safety.paused = true;
+        c.command("config.reload", &json!({})).unwrap();
+        c.command("preset.apply", &json!({"id":"board"})).unwrap();
+        let mut g = c.graph().clone();
+        assert_eq!(g["routes"][0]["gain_db"], 6.5);
+        g["routes"][0]["gain_db"] = json!(10.5);
+        let mut a = json!({"node_patch":true,"graph":g,"inventory_generation":c.inventory_generation,"selection_generation":c.policy.snapshot()["selection_generation"]});
+        c.command("graph.apply", &a).unwrap();
+        assert_eq!(c.effective_snapshot()["params"]["level"], 10.5);
+        assert_eq!(c.routes()[0]["bindings"]["gain_db"], "level");
+        a["graph"]["routes"][0]["gain_db"] = json!(21.);
+        assert!(c.command("graph.apply", &a).is_err());
+        assert_eq!(c.routes()[0]["gain_db"], 10.5);
+        c.command("param.reset", &json!({"id":"level"})).unwrap();
+        assert_eq!(c.routes()[0]["gain_db"], 6.5);
     }
     #[test]
     fn managed_scene_saves_only_applied_routes_and_preserves_bindings() {

@@ -63,7 +63,11 @@ return function(main,presets,scenes,roles,inventory,selection,live,patch,preview
     end
     for id,s in pairs(scenes) do
         local needsFX=s.fx~=nil or s.required_output_fx~=nil
-        assert((needsFX and s.version==2) or (not needsFX and (not s.version or s.version==1)),"unsupported scene version")
+        if type(s.overlay)=="table" and s.overlay.node_patch~=nil then
+            assert(s.version==3 and type(s.overlay.node_patch)=="table","unsupported node patch version")
+        else
+            assert((needsFX and s.version==2) or (not needsFX and (not s.version or s.version==1)),"unsupported scene version")
+        end
         assert(presets[s.preset],"missing preset for "..id)
         table.insert(sceneList,{id=id,preset=s.preset})
     end

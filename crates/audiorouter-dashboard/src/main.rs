@@ -4,6 +4,8 @@ mod activation;
 mod composite_edit;
 mod dialog;
 mod failure;
+#[cfg(native_forms)]
+mod patch_graph;
 use dialog::Edit;
 #[cfg(target_os = "macos")]
 mod device_ui;
@@ -128,6 +130,10 @@ enum Update {
     Flow,
     #[cfg(native_forms)]
     Library(Value),
+    #[cfg(native_forms)]
+    PatchCatalog(Result<Value, String>),
+    #[cfg(native_forms)]
+    PatchApplied(Result<Value, String>),
     Message(String),
     DeviceCreated(String, String),
     #[cfg(target_os = "macos")]
@@ -464,6 +470,19 @@ fn worker(
                     return;
                 }
                 continue;
+            }
+            #[cfg(native_forms)]
+            Ok((op, _, _)) if op == "local.patch_catalog" => {
+                let _ = tx.send_blocking(Update::PatchCatalog(native_library::patch_open(
+                    audiorouter::library::EXAMPLE,
+                )));
+                continue;
+            }
+            #[cfg(native_forms)]
+            Ok((op, args, rev)) if op == "local.patch_apply" => {
+                let result = rpc("graph.apply", args, rev);
+                let _ = tx.send_blocking(Update::PatchApplied(result));
+                true
             }
             #[cfg(native_forms)]
             Ok((op, args, rev)) if op == "local.library" => {
@@ -938,6 +957,10 @@ impl Dashboard {
                             }
                             #[cfg(native_forms)]
                             Update::Library(reply) => native_library::present(&reply),
+                            #[cfg(native_forms)]
+                            Update::PatchCatalog(reply) => this.patch_catalog(reply, cx),
+                            #[cfg(native_forms)]
+                            Update::PatchApplied(reply) => this.patch_applied(reply, cx),
                             #[cfg(native_forms)]
                             Update::VirtualReview(serial, rev, plan) => {
                                 this.receive_virtual_plan(serial, rev, plan)

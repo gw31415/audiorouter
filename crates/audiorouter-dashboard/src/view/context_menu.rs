@@ -7,6 +7,8 @@ fn item(op: &str, title: &str, enabled: bool) -> Value {
 
 fn background(empty: bool, adjust: bool, zoom: f32, layout: &patchbay::Layout) -> Vec<Value> {
     let mut items = vec![item("add", "デバイスを追加…", true)];
+    #[cfg(native_forms)]
+    items.push(item("nodes", "ノードを配置・配線…", true));
     items.push(item("composite", "複合デバイスを追加…", true));
     items.push(item("library", "複合デバイスのライブラリ…", true));
     if empty {
@@ -365,6 +367,11 @@ impl Dashboard {
                 cx.notify();
                 return;
             }
+            #[cfg(native_forms)]
+            "nodes" => {
+                self.open_nodes(w, cx);
+                return;
+            }
             "add" => ActionSpec::Panel("virtuals"),
             "preset" => ActionSpec::Panel("preset"),
             "zoom" => ActionSpec::Zoom(0),
@@ -491,11 +498,11 @@ mod tests {
         let mut layout = patchbay::Layout::default();
         assert_eq!(
             ops(&background(true, false, 1., &layout)),
-            ["add", "composite", "library"]
+            ["add", "nodes", "composite", "library"]
         );
         assert_eq!(
             ops(&background(true, true, 1., &layout)),
-            ["add", "composite", "library", "preset"]
+            ["add", "nodes", "composite", "library", "preset"]
         );
         layout.locked = true;
         let items = background(false, true, 1., &layout);
@@ -503,6 +510,7 @@ mod tests {
             ops(&items),
             [
                 "add",
+                "nodes",
                 "composite",
                 "library",
                 "|",
@@ -513,10 +521,10 @@ mod tests {
                 "zoom"
             ]
         );
-        assert_eq!(items[4]["enabled"], false);
-        assert_eq!(items[8]["enabled"], false);
-        assert_eq!(items[4]["title"], "機器を整列");
-        assert_eq!(items[5]["checked"], true);
+        assert_eq!(items[5]["enabled"], false);
+        assert_eq!(items[9]["enabled"], false);
+        assert_eq!(items[5]["title"], "機器を整列");
+        assert_eq!(items[6]["checked"], true);
     }
 
     #[::core::prelude::v1::test]

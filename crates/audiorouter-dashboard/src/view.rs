@@ -1117,6 +1117,29 @@ impl Dashboard {
         let routes = list(&self.data()["graph"]["routes"]).to_vec();
         let glass = cfg!(all(target_os = "macos", not(test))) && compact::active(self.snapshot());
         let mut root = col().flex_1().min_w_0().when(!glass, |d| d.bg(rgb(BG)));
+        #[cfg(native_forms)]
+        {
+            root = root.child(
+                row()
+                    .px_2()
+                    .py_1()
+                    .bg(rgb(PANEL))
+                    .child(
+                        div()
+                            .id("patch-nodes")
+                            .rounded_md()
+                            .bg(rgb(ACTIVE))
+                            .text_color(rgb(ACCENT))
+                            .px_2()
+                            .py_1()
+                            .text_size(px(13.))
+                            .cursor_pointer()
+                            .child("ノードを配置・配線…")
+                            .on_click(cx.listener(|this, _, w, cx| this.open_nodes(w, cx))),
+                    )
+                    .child(label("Gain  ·  Mix  ·  Koe  ·  複合デバイス")),
+            );
+        }
         let empty = routes.is_empty() && self.layout.pins.is_empty();
         if empty {
             self.layout.clear_canvas();

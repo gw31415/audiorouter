@@ -306,7 +306,7 @@ fn apply_args(e: &Value) -> Result<Value, String> {
 
 // Work on snapshots only. Nested definitions are embedded, never resolved
 // from disk by the audio engine or dynamically retargeted on library edits.
-fn patch_open(source: &str) -> Result<Value, String> {
+pub(crate) fn patch_open(source: &str) -> Result<Value, String> {
     let graph = library::parse(source).map_err(|e| format!("{e:#}"))?;
     let result = rpc("source.list", json!({}), Value::Null)?;
     let mut catalog = serde_json::Map::new();

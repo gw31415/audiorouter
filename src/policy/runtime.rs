@@ -335,6 +335,7 @@ pub fn evaluate(model: &Model, inventory: &Value, patch: &Value, preview: bool) 
     }
     overlay::restore(model, inventory, &mut out)?;
     overlay::restore_fx(model, &mut out, &mut expanded)?;
+    overlay::restore_nodes(model, &mut out, &mut expanded)?;
     Ok(out)
 }
 

@@ -288,6 +288,136 @@ fn current(model: &Model, s: &Value) -> Result<Option<Value>> {
     Ok(scene.get("overlay").cloned())
 }
 
+// A v3 scene describes every FX slot explicitly. Missing or truncated data must
+// fail closed, even when the corresponding base cable happened to be dry.
+use audiorouter_core::composite::Instance;
+
+#[derive(Serialize, Deserialize)]
+#[serde(
+    tag = "mode",
+    content = "instance",
+    rename_all = "snake_case",
+    deny_unknown_fields
+)]
+enum Slot {
+    Inherit(String),
+    Dry,
+    Embedded(Box<Instance>),
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PatchInput {
+    from: String,
+    to: String,
+    fx: Slot,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NodePatch {
+    inputs: Vec<PatchInput>,
+    output_fx: BTreeMap<String, Slot>,
+}
+
+impl Slot {
+    fn capture(fx: Option<&Instance>, original: &Value, prior: Option<&Self>) -> Self {
+        let Some(fx) = fx else { return Self::Dry };
+        if prior.is_none_or(|s| matches!(s, Self::Inherit(_))) && json!(fx) == *original {
+            Self::Inherit(fx.id.clone())
+        } else {
+            Self::Embedded(Box::new(fx.clone()))
+        }
+    }
+    fn resolve(self, base: Option<Box<Instance>>) -> Result<Option<Box<Instance>>> {
+        Ok(match self {
+            Self::Inherit(id) => {
+                ensure!(
+                    base.as_ref().is_some_and(|fx| fx.id == id),
+                    "missing inherited node patch FX"
+                );
+                base
+            }
+            Self::Dry => None,
+            Self::Embedded(fx) => Some(fx),
+        })
+    }
+}
+
+impl NodePatch {
+    fn capture(cfg: &Config, s: &Value, old: Option<&Self>) -> Self {
+        let mut inputs = vec![];
+        let mut output_fx = BTreeMap::new();
+        for (i, r) in cfg.routes.iter().enumerate() {
+            let base = &s["graph"]["routes"][i];
+            let prior = old.and_then(|p| p.inputs.get(i)).map(|p| &p.fx);
+            let fx = if base["from"] == r.from && base["to"] == r.to {
+                Slot::capture(r.composite.as_deref(), &base["composite"], prior)
+            } else {
+                r.composite.clone().map_or(Slot::Dry, Slot::Embedded)
+            };
+            inputs.push(PatchInput {
+                from: r.from.clone(),
+                to: r.to.clone(),
+                fx,
+            });
+            output_fx.entry(r.to.clone()).or_insert_with(|| {
+                Slot::capture(
+                    cfg.output_fx.get(&r.to).map(Box::as_ref),
+                    &s["graph"]["output_fx"][&r.to],
+                    old.and_then(|p| p.output_fx.get(&r.to)),
+                )
+            });
+        }
+        Self { inputs, output_fx }
+    }
+}
+
+pub(super) fn restore_nodes(model: &Model, s: &mut Value, expanded: &mut usize) -> Result<()> {
+    let Some(edit) = current(model, s)? else {
+        return Ok(());
+    };
+    let Some(data) = edit.get("node_patch") else {
+        return Ok(());
+    };
+    *expanded += serde_json::to_vec(data)?.len();
+    ensure!(*expanded <= 1024 * 1024, "node patch expansion too large");
+    let patch: NodePatch = serde_json::from_value(data.clone())?;
+    if s["reason"] == "scene_topology_unavailable" || s["reason"] == "scene_output_unconfirmed" {
+        ensure!(
+            s["graph"]["routes"] == json!([]),
+            "unexpected active scene routes"
+        );
+        return Ok(());
+    }
+    let mut cfg: Config = serde_json::from_value(s["graph"].clone())?;
+    ensure!(
+        patch.inputs.len() == cfg.routes.len(),
+        "node patch input count mismatch"
+    );
+    for (slot, r) in patch.inputs.into_iter().zip(&mut cfg.routes) {
+        ensure!(
+            slot.from == r.from && slot.to == r.to,
+            "node patch endpoints changed"
+        );
+        r.composite = slot.fx.resolve(r.composite.take())?;
+    }
+    let outputs: BTreeSet<_> = cfg.routes.iter().map(|r| &r.to).collect();
+    ensure!(
+        outputs.iter().copied().eq(patch.output_fx.keys()),
+        "node patch output count mismatch"
+    );
+    for (alias, slot) in patch.output_fx {
+        if let Some(fx) = slot.resolve(cfg.output_fx.remove(&alias))? {
+            cfg.output_fx.insert(alias, fx);
+        }
+    }
+    let plan = audiorouter_core::validate_config(cfg).map_err(|e| anyhow!("{}", e.join("; ")))?;
+    s["graph"] = json!(plan.config);
+    s["node_patch"] = json!(true);
+    Ok(())
+}
+
 pub(super) fn save(
     model: &Model,
     s: &Value,
@@ -295,8 +425,15 @@ pub(super) fn save(
     scene: &mut Value,
 ) -> Result<()> {
     let previous = current(model, s)?;
+    let prior = previous.as_ref().and_then(|v| v.get("node_patch"));
+    if prior.is_some() {
+        scene["version"] = json!(3);
+    }
     if let Some(graph) = edit {
-        if previous.as_ref().is_none_or(|v| v.get("routes").is_none())
+        let nodes = graph["node_patch"] == true || prior.is_some();
+
+        if !nodes
+            && previous.as_ref().is_none_or(|v| v.get("routes").is_none())
             && (previous.is_some() || s["graph"]["engine"] != graph["engine"])
         {
             let mut expected: Config = serde_json::from_value(s["graph"].clone())?;
@@ -308,7 +445,8 @@ pub(super) fn save(
             }
         }
         ensure!(
-            s["fx"].is_object()
+            nodes
+                || s["fx"].is_object()
                 || s["output_fx"].is_object()
                 || s["processors"].as_array().is_some_and(|p| !p.is_empty())
                 || s["routes"]
@@ -359,6 +497,15 @@ pub(super) fn save(
         }
         scene["overlay"] =
             json!({"base":base,"engine":cfg.engine,"routes":routes,"limiters":limiters});
+        if nodes {
+            let prior = prior.cloned().map(serde_json::from_value).transpose()?;
+            scene["version"] = json!(3);
+            scene["overlay"]["node_patch"] = json!(toml::Value::try_from(NodePatch::capture(
+                &cfg,
+                s,
+                prior.as_ref()
+            ))?);
+        }
     } else if let Some(mut saved) = previous {
         if let Some(limiters) = saved["limiters"].as_object_mut() {
             let cfg: Config = serde_json::from_value(s["graph"].clone())?;
@@ -398,10 +545,10 @@ pub(super) fn restore(model: &Model, inventory: &Value, s: &mut Value) -> Result
         return Ok(());
     }
     ensure!(
-        edit.as_object().is_some_and(|v| v
-            .keys()
-            .all(|k| matches!(k.as_str(), "base" | "routes" | "engine" | "limiters")))
-            && edit["engine"].is_object()
+        edit.as_object().is_some_and(|v| v.keys().all(|k| matches!(
+            k.as_str(),
+            "base" | "routes" | "engine" | "limiters" | "node_patch"
+        ))) && edit["engine"].is_object()
             && edit["routes"].is_array(),
         "invalid scene overlay"
     );
@@ -413,7 +560,8 @@ pub(super) fn restore(model: &Model, inventory: &Value, s: &mut Value) -> Result
     let base = s["routes"].as_array().unwrap();
     let processors = s["processors"].as_array().unwrap();
     ensure!(
-        current_fx(model, s)?.is_object()
+        edit["node_patch"].is_object()
+            || current_fx(model, s)?.is_object()
             || s["output_fx"].is_object()
             || !processors.is_empty()
             || base.iter().any(|r| r["composite"].is_object()),
@@ -541,6 +689,128 @@ pub(super) fn restore(model: &Model, inventory: &Value, s: &mut Value) -> Result
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pinned_fx_cannot_silently_become_dry() {
+        let fx = Instance {
+            id: "voice".into(),
+            definition: crate::library::parse(crate::library::EXAMPLE).unwrap(),
+            values: Default::default(),
+        };
+        let slot = || Slot::capture(Some(&fx), &json!(fx), None);
+        assert!(slot().resolve(None).is_err());
+        let mut changed = fx.clone();
+        changed.values.insert("pitch".into(), -1.);
+        assert_eq!(
+            slot()
+                .resolve(Some(Box::new(changed.clone())))
+                .unwrap()
+                .as_deref(),
+            Some(&changed)
+        );
+    }
+
+    #[test]
+    fn native_gain_scene_without_processors_or_fx() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("config");
+        let mut p = Policy::new(root.clone(), dir.path().join("state"));
+        p.inventory(&json!({"all":[]})).unwrap();
+        p.call("config.init", &json!({})).unwrap();
+        fs::write(
+            root.join("presets/plain.toml"),
+            "[[routes]]\nfrom='a'\nto='b'\nfrom_channels=[1]\nto_channels=[1]",
+        )
+        .unwrap();
+        p.call("config.reload", &json!({})).unwrap();
+        p.call("preset.apply", &json!({"id":"plain"})).unwrap();
+        let mut graph = p.snapshot()["graph"].clone();
+        graph["routes"][0]["gain_db"] = json!(-6.0);
+        graph["node_patch"] = json!(true);
+        p.call("scene.save", &json!({"id":"native","overlay":graph}))
+            .unwrap();
+        p.call("scene.apply", &json!({"id":"native"})).unwrap();
+        assert_eq!(p.snapshot()["node_patch"], true);
+        assert_eq!(p.snapshot()["graph"]["routes"][0]["gain_db"], -6.0);
+        assert_eq!(p.snapshot()["processors"], json!([]));
+    }
+
+    #[test]
+    fn node_patch_roundtrip_rejects_missing_invalid_and_untrusted_slots() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("config");
+        let open = || Policy::new(root.clone(), dir.path().join("state"));
+        let mut p = open();
+        let inventory = |safe| {
+            json!({"all":[
+                {"id":"mic","uid":"mic","maxInputChannels":1},
+                {"id":"phones","uid":"phones","maxOutputChannels":2,"safeMonitor":safe},
+                {"id":"koe","uid":"Koe_UID","maxInputChannels":2,"maxOutputChannels":2}
+            ]})
+        };
+        p.inventory(&inventory(true)).unwrap();
+        p.call("config.init", &json!({})).unwrap();
+        p.call("config.reload", &json!({})).unwrap();
+        p.call("role.bind", &json!({"id":"headset_mic","value":"mic"}))
+            .unwrap();
+        p.call("preset.apply", &json!({"id":"voice"})).unwrap();
+        let mut graph = p.snapshot()["graph"].clone();
+
+        let instance = |id: &str| {
+            json!(Instance {
+                id: id.into(),
+                definition: crate::library::parse(crate::library::EXAMPLE).unwrap(),
+                values: Default::default()
+            })
+        };
+        graph["node_patch"] = json!(true);
+        graph["routes"].as_array_mut().unwrap().push(json!({"from":"id:mic","to":"id:phones","from_channels":[1],"to_channels":[1],"gain_db":-12.0,"mute":false,"composite":instance("input")}));
+        graph["output_fx"] = json!({"id:phones":instance("output")});
+        p.call("scene.save", &json!({"id":"patch","overlay":graph}))
+            .unwrap();
+        p.call("scene.apply", &json!({"id":"patch"})).unwrap();
+        p.call("scene.save", &json!({"id":"copy"})).unwrap();
+        p.call("scene.apply", &json!({"id":"copy"})).unwrap();
+        p.call("startup.set", &json!({"mode":"scene","id":"copy"}))
+            .unwrap();
+        drop(p);
+        let mut p = open();
+        p.inventory(&inventory(false)).unwrap();
+        assert_eq!(p.snapshot()["graph"]["routes"], json!([]));
+        p.inventory(&inventory(true)).unwrap();
+        assert_eq!(p.snapshot()["node_patch"], true);
+        assert_eq!(p.snapshot()["graph"]["output_fx"], graph["output_fx"]);
+        assert_eq!(
+            p.snapshot()["graph"]["routes"][1]["composite"],
+            instance("input")
+        );
+        p.call("param.set", &json!({"set":{"send_mute":true}}))
+            .unwrap();
+        assert_eq!(p.snapshot()["graph"]["routes"][0]["mute"], true);
+        let path = root.join("scenes/copy.toml");
+        let scene: Value = toml::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(scene["version"], 3);
+        for (key, bad) in [
+            ("/version", json!(2)),
+            ("/overlay/node_patch/inputs", json!([])),
+            ("/overlay/node_patch/inputs/1/from", json!("id:other")),
+            ("/overlay/node_patch/output_fx", json!({})),
+            (
+                "/overlay/node_patch/output_fx/id:phones/instance/definition/rate",
+                json!(123),
+            ),
+            (
+                "/overlay/node_patch/inputs/1/fx/instance/definition/nodes/1/plugin",
+                json!("other"),
+            ),
+        ] {
+            let mut changed = scene.clone();
+            *changed.pointer_mut(key).unwrap() = bad;
+            fs::write(&path, toml::to_string(&changed).unwrap()).unwrap();
+            assert!(p.call("config.reload", &json!({})).is_err(), "{key}");
+            assert_eq!(p.snapshot()["graph"]["output_fx"], graph["output_fx"]);
+        }
+    }
 
     #[test]
     fn managed_wiring_survives_restart_and_rechecks_inventory_and_files() {
