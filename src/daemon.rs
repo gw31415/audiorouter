@@ -692,11 +692,45 @@ impl Controller {
         self.provider
             .retain(|uid| self.processors.contains_key(uid) || idle.contains_key(uid));
     }
+    fn collect_route_stats(stats: &mut Value, bank: &crate::meter::MeterBank, running: bool) {
+        let (input, output) = bank.take_xruns();
+        let [saved, used, discarded] = bank.take_zero_counts();
+        if saved | used | discarded != 0 {
+            for (key, value) in [("saved", saved), ("used", used), ("discarded", discarded)] {
+                stats["zero_run"][key] = json!(
+                    stats["zero_run"][key]
+                        .as_u64()
+                        .unwrap_or_default()
+                        .saturating_add(value as u64)
+                );
+            }
+        }
+        let (dropped, starved, trimmed) = bank.take_route_counts();
+        for (key, value) in [
+            ("input_xruns", input),
+            ("output_xruns", output),
+            ("dropped", dropped),
+            ("starved", starved),
+            ("trimmed", trimmed),
+        ] {
+            stats["total"][key] = json!(
+                stats["total"][key]
+                    .as_u64()
+                    .unwrap_or_default()
+                    .saturating_add(value as u64)
+            );
+        }
+        if running {
+            stats["interval"] = json!({"input_xruns":input,"output_xruns":output,"dropped":dropped,"starved":starved,"trimmed":trimmed,"callbacks":bank.callback_stats()});
+        }
+    }
     fn stop_engine(&mut self) {
         GATE.store(CLOSED, Ordering::Release);
         if let Some(e) = self.engine.take() {
+            let bank = e.meter_bank().clone();
             e.stop();
-            drop(e)
+            drop(e);
+            Self::collect_route_stats(&mut self.stats, &bank, false);
         }
         self.processors.clear();
         self.retain_control();
@@ -1318,23 +1352,7 @@ impl Controller {
                     engine.poll_monitors()
                 };
                 let bank = engine.meter_bank();
-                let (input, output) = bank.take_xruns();
-                let (dropped, starved, trimmed) = bank.take_route_counts();
-                for (key, value) in [
-                    ("input_xruns", input),
-                    ("output_xruns", output),
-                    ("dropped", dropped),
-                    ("starved", starved),
-                    ("trimmed", trimmed),
-                ] {
-                    self.stats["total"][key] = json!(
-                        self.stats["total"][key]
-                            .as_u64()
-                            .unwrap_or_default()
-                            .saturating_add(value as u64)
-                    );
-                }
-                self.stats["interval"] = json!({"input_xruns":input,"output_xruns":output,"dropped":dropped,"starved":starved,"trimmed":trimmed,"callbacks":bank.callback_stats()});
+                Self::collect_route_stats(&mut self.stats, bank, true);
                 if self
                     .last_meter
                     .is_some_and(|t| t.elapsed() > Duration::from_secs(2))

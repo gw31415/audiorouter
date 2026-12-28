@@ -235,12 +235,45 @@ struct RouteCounters {
     dropped: AtomicUsize,
     starved: AtomicUsize,
     trimmed: AtomicUsize,
+    zero_saved: AtomicUsize,
+    zero_used: AtomicUsize,
+    zero_discarded: AtomicUsize,
 }
 
 #[inline]
 fn count(counter: &AtomicUsize, frames: usize) {
     if frames != 0 {
         counter.fetch_add(frames, Ordering::Relaxed);
+    }
+}
+
+/// One real, all-channel +0.0 period, losslessly represented by its
+/// length. A nonzero frame never enters this storage or waits behind it.
+pub(crate) struct ZeroRun {
+    counters: Arc<RouteCounters>,
+    pub(crate) frames: usize,
+    pub(crate) sample: f32,
+}
+impl ZeroRun {
+    pub(crate) fn save(&mut self, n: usize, sample: f32) {
+        self.sample = sample;
+        self.discard();
+        self.frames = n;
+        count(&self.counters.zero_saved, n);
+    }
+    pub(crate) fn discard(&mut self) {
+        let n = std::mem::take(&mut self.frames);
+        count(&self.counters.zero_discarded, n);
+        count(&self.counters.trimmed, n);
+    }
+    pub(crate) fn consume(&mut self) -> f32 {
+        count(&self.counters.zero_used, std::mem::take(&mut self.frames));
+        self.sample
+    }
+}
+impl Drop for ZeroRun {
+    fn drop(&mut self) {
+        self.discard();
     }
 }
 
@@ -532,6 +565,18 @@ impl MeterBank {
             self.counters.input.snapshot(),
             self.counters.output.snapshot(),
         )
+    }
+
+    pub(crate) fn zero_run(&self) -> ZeroRun {
+        ZeroRun {
+            counters: self.counters.clone(),
+            frames: 0,
+            sample: 0.,
+        }
+    }
+    pub(crate) fn take_zero_counts(&self) -> [usize; 3] {
+        let c = &self.counters;
+        [&c.zero_saved, &c.zero_used, &c.zero_discarded].map(|v| v.swap(0, Ordering::Relaxed))
     }
 
     pub fn take_route_counts(&self) -> (usize, usize, usize) {

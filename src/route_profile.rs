@@ -115,6 +115,7 @@ pub(super) struct Profile {
     pub(super) takeover_skipped: AtomicUsize,
     pub(super) expired_idle: AtomicUsize,
     pub(super) recovered: AtomicUsize,
+    pub(super) recovered_active: AtomicUsize,
     pub(super) discarded: AtomicUsize,
 }
 impl std::ops::Deref for Profile {
@@ -247,7 +248,7 @@ impl Profile {
             "switches":self.switches.load(Relaxed),"short_after_quiet_10ms":self.after_quiet.read(),"short_age_10us":self.short_age.read(),
             "last_quiet_ns":self.last_quiet_t.load(Relaxed),"last_short_ns":self.last_short.load(Relaxed),
             "short_offset_10us":self.short_gap.read(),"last_short_input_ns":self.last_short_input.load(Relaxed),
-            "recovered":self.recovered.load(Relaxed),"standby_skipped":self.standby_skipped.load(Relaxed),"takeover_skipped":self.takeover_skipped.load(Relaxed),"expired_idle":self.expired_idle.load(Relaxed),"discarded":self.discarded.load(Relaxed)})
+            "recovered_active":self.recovered_active.load(Relaxed),"recovered":self.recovered.load(Relaxed),"standby_skipped":self.standby_skipped.load(Relaxed),"takeover_skipped":self.takeover_skipped.load(Relaxed),"expired_idle":self.expired_idle.load(Relaxed),"discarded":self.discarded.load(Relaxed)})
     }
 }
 // Only the control loop runs these timers. The bins saturate at one

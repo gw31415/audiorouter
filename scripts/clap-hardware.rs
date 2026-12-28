@@ -36,6 +36,7 @@ pub(crate) fn hardware() {
                 channels: 1,
                 input_frames,
                 surplus_blocks: 0,
+                zero: None,
                 fade_in: false,
                 digital_loopback: false,
                 priming: false,

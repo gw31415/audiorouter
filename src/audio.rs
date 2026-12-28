@@ -551,6 +551,22 @@ impl AudioEngine {
                     channels,
                     input_frames,
                     surplus_blocks: 0,
+                    zero: (cfg!(target_os = "macos")
+                        && !digital_loopback
+                        && resolved.devices[&route.from]
+                            .input
+                            .as_ref()
+                            .and_then(|v| v.id().ok())
+                            .is_some_and(|id| {
+                                crate::distribution::selection_owner(id.id())
+                                    == Some(crate::distribution::SELECTION_ID)
+                            })
+                        && resolved.devices[&route.to]
+                            .output
+                            .as_ref()
+                            .and_then(|v| v.id().ok())
+                            .is_some_and(|id| crate::devices::mix_token(id.id()).is_some()))
+                    .then(|| meters.zero_run()),
                     fade_in: false,
                     digital_loopback,
                     priming: digital_loopback && period <= 32,
@@ -943,6 +959,7 @@ struct ConsumerEntry {
     input_frames: Arc<RoutePeriod>,
     channels: usize,
     surplus_blocks: u16,
+    zero: Option<crate::meter::ZeroRun>,
     fade_in: bool,
     digital_loopback: bool,
     priming: bool,
@@ -1219,6 +1236,9 @@ impl ConsumerEntry {
         // writes between the overflow and this callback.
         let modulus = self.consumer.capacity().get() * 2;
         let stale = (end + modulus - self.consumer.read_index()) % modulus;
+        if let Some(run) = &mut self.zero {
+            run.discard();
+        }
         if stale == 0 || stale > self.consumer.occupied_len() {
             return 0;
         }
@@ -1358,7 +1378,26 @@ impl OutputState {
             if route.digital_loopback && period <= 32 && queued <= reserve + tolerance {
                 continue;
             }
+            if let Some(run) = &mut route.zero
+                && run.frames != 0
+                && (run.frames != frames || tolerance != 0 || queued > frames)
+            {
+                run.discard();
+            }
             if route.quiet_surplus(frames, tolerance == 0 && queued == reserve) {
+                if let Some(run) = &mut route.zero {
+                    let (a, b) = route.consumer.as_slices();
+                    if let Some(&sample) = a.first()
+                        && a.len() + b.len() == 2 * frames * route.channels
+                        && a.iter().chain(b).all(|x| x.to_bits() == 0)
+                    {
+                        // Keep a run-length encoded period instead of trimming.
+                        // The physical cursor advances exactly as before.
+                        run.save(frames, sample);
+                        route.consumer.skip(frames * route.channels);
+                        continue;
+                    }
+                }
                 route.recover(frames, frames);
                 #[cfg(feature = "route-profile")]
                 route.input_frames.quiet(frames);
@@ -1381,6 +1420,9 @@ impl OutputState {
         for (route, meta) in self.consumers.iter_mut().zip(&self.routes) {
             #[cfg(target_os = "macos")]
             if !meta.valid() {
+                if let Some(run) = &mut route.zero {
+                    run.discard();
+                }
                 // Discard the revoked stream, including an inline return.
                 // Other consumers of the same output continue to mix.
                 let queued = route.consumer.occupied_len();
@@ -1398,7 +1440,14 @@ impl OutputState {
             let (first, second) = route.consumer.as_slices();
             let retry = first.is_empty() && second.is_empty();
             if retry && !initialized {
-                data.fill(0.);
+                // Prepare the retained period before checking for a late write.
+                data.fill(
+                    route
+                        .zero
+                        .as_ref()
+                        .filter(|r| r.frames != 0)
+                        .map_or(0., |r| r.sample),
+                );
                 initialized = true;
             }
             // Revocation can race with selection on an independent sink.
@@ -1416,6 +1465,17 @@ impl OutputState {
                 if retry {
                     let recovered = ((a.len() + b.len()) / route.channels).min(frames);
                     if recovered != 0 {
+                        let active = a
+                            .iter()
+                            .chain(b)
+                            .take(recovered * route.channels)
+                            .any(|x| *x != 0.);
+                        if active {
+                            route
+                                .input_frames
+                                .recovered_active
+                                .fetch_add(recovered, Ordering::Relaxed);
+                        }
                         route
                             .input_frames
                             .recovered
@@ -1433,6 +1493,32 @@ impl OutputState {
                 (first, second),
                 data.len() / self.channels,
             );
+            if let Some(run) = &mut route.zero
+                && run.frames != 0
+            {
+                let n = first.len() + second.len();
+                if run.frames != frames || route.input_frames.load(Ordering::Relaxed) != frames {
+                    run.discard();
+                } else if n == 0 {
+                    // Read the actual saved zero period. Keep charging every
+                    // late frame to the original shortage meter.
+                    self.meters.starved(frames);
+                    #[cfg(feature = "route-profile")]
+                    route.input_frames.short(frames);
+                    complete = false;
+                    let sample = run.consume();
+                    if !initialized {
+                        data.fill(sample);
+                        initialized = true;
+                    }
+                    // In an initialized mix the saved run is the additive identity.
+                    continue;
+                } else if n != frames * route.channels
+                    || first.iter().chain(second).any(|x| x.to_bits() != 0)
+                {
+                    run.discard();
+                }
+            }
             let mut dst = &mut *data;
             for src in [first, second] {
                 let frames = (src.len() / route.channels).min(dst.len() / self.channels);
@@ -1666,6 +1752,7 @@ mod callback_tests {
                         channels: 2,
                         input_frames,
                         surplus_blocks: 0,
+                        zero: None,
                         fade_in: false,
                         digital_loopback: false,
                         priming: false,

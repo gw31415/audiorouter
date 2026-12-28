@@ -23,6 +23,7 @@ fn period_replay() {
             src.producers[0].input_frames = shared.clone();
             dst.consumers[0].input_frames = shared;
         }
+        if matches!(scenario,"zero"|"burst"){dst.consumers[0].zero=Some(bank.zero_run());}
         let mut delay = [0_usize; 128];
         let mut timing = Vec::with_capacity(100000);
         let mut packed = 0u64;
@@ -85,6 +86,8 @@ fn period_replay() {
                 delay[k.saturating_sub(stamp).min(127)] += 1;
             }
         }
+        drop(sinks);
+        println!("zero_run={:?}",bank.take_zero_counts());
         timing.sort_unstable();
         let q = |pct: usize| {
             let mut t = 0;
@@ -167,4 +170,28 @@ fn expired_generation_preserves_new_pcm_across_wrap_and_mid_block_revoke() {
             assert_eq!(out, [-0.25; 8]);
         }
     }
+}
+
+#[test]
+fn capture_silence_preserves_shortages_and_charges_retirement() {
+for release in [false,true]{
+let (mut src,mut sinks)=streams(1);
+let dst=&mut sinks[0];
+let bank=MeterBank::empty();
+src.meters=StreamMeters::silent(&bank,2);
+dst.meters=StreamMeters::silent(&bank,2);
+dst.buffer_frames=15;
+let (producer,consumer)=HeapRb::<f32>::new(120).split();
+src.producers[0].producer=producer;
+dst.consumers[0].consumer=consumer;
+dst.consumers[0].zero=Some(bank.zero_run());
+dst.consumers[0].surplus_blocks=1023;
+src.process(&[0.;30]); src.process(&[0.;30]);
+let mut out=[1.;30];dst.process(&mut out);
+assert_eq!(out,[0.;30]);
+assert_eq!(bank.take_route_counts(),(0,0,0));
+assert_eq!(bank.take_zero_counts(),[15,0,0]);
+if release {drop(sinks);assert_eq!(bank.take_zero_counts(),[0,0,15]);assert_eq!(bank.take_route_counts(),(0,0,15));}
+else{out.fill(1.);dst.process(&mut out);assert_eq!(out,[0.;30]);assert_eq!(bank.take_zero_counts(),[0,15,0]);assert_eq!(bank.take_route_counts(),(0,15,0));src.process(&[1e-35;30]);dst.process(&mut out);assert_eq!(out,[1e-35;30]);}
+}
 }
