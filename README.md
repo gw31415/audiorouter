@@ -11,7 +11,7 @@ the same local service. Closing the dashboard leaves audio running.
 
 ## Install on macOS
 
-On Apple Silicon with macOS 15 or later, run
+Starting with version 0.10, AudioRouter supports Apple Silicon Macs running macOS 15 or later. To install, run
 
 ```sh
 brew install --cask gw31415/tap/audiorouter

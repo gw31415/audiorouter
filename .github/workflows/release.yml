@@ -7,10 +7,6 @@ on:
         description: Existing release tag to rebuild (e.g. v0.3.0)
         type: string
         required: true
-      use_dispatch_host_fixture:
-        description: Use the dispatch commit's host layout test for a test-only fix
-        type: boolean
-        default: false
   push:
     tags:
       - "v*"
@@ -43,9 +39,6 @@ jobs:
           # macOS
           - os: macos-15          # ARM64
             target: aarch64-apple-darwin
-            archive: tar.gz
-          - os: macos-15-intel    # Intel
-            target: x86_64-apple-darwin
             archive: tar.gz
           # Windows
           - os: windows-latest
@@ -107,22 +100,7 @@ jobs:
 
       - name: Test macOS audio contracts
         if: runner.os == 'macOS'
-        shell: bash
-        env:
-          USE_DISPATCH_HOST_FIXTURE: ${{ inputs.use_dispatch_host_fixture }}
-        run: |
-          set -euo pipefail
-          if [[ "$USE_DISPATCH_HOST_FIXTURE" == true ]]; then
-            fixture=crates/audiorouter-dashboard/tests/host_layout.m
-            # Build and package only the tag. A manual retry may differ solely
-            # in this test and the workflow that selects it.
-            test "$(git rev-parse HEAD)" = "$(git rev-parse "refs/tags/$RELEASE_TAG^{commit}")"
-            git diff --exit-code HEAD "$GITHUB_SHA" -- . ":(exclude)$fixture" ':(exclude).github/workflows/release.yml'
-            git restore --source="$GITHUB_SHA" --worktree -- "$fixture"
-            git diff --exit-code HEAD -- . ":(exclude)$fixture"
-            trap 'git restore --source=HEAD --worktree -- "$fixture"' EXIT
-          fi
-          scripts/test-clap.sh
+        run: scripts/test-clap.sh
 
       - name: Package (Unix)
         if: matrix.archive == 'tar.gz'

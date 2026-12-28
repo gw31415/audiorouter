@@ -2,7 +2,7 @@
 
 ## Homebrew on macOS
 
-The cask requires Apple Silicon and macOS 15 or later. If you use 0.5,
+AudioRouter 0.10 and later require Apple Silicon and macOS 15 or later. If you use 0.5,
 back up your configuration before upgrading. The 0.6.0 format is incompatible
 and there is no automatic migration. Recreate your settings in the new format.
 
@@ -69,7 +69,7 @@ On Apple Silicon, install each app and its driver separately with
 `brew install --cask gw31415/tap/audiorouter` and
 `brew install --cask gw31415/tap/appcapture`.
 
-The macOS release tarballs contain AudioRouter.app without a HAL driver.
+The Apple Silicon release archive (`audiorouter-aarch64-apple-darwin.tar.gz`) contains AudioRouter.app without a HAL driver.
 Use the Developer ID signed distribution for integration with external providers.
 The top-level `audiorouter` and `audiorouter-dashboard`
 commands are relative links into that bundle. Keep the extracted directory
