@@ -59,6 +59,14 @@ static void (^finish)(NSModalResponse);
 static void drain(void){
     [[NSRunLoop mainRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.04]];
 }
+// Sheet presentation is dispatched asynchronously. A busy runner can use
+// the entire first run-loop turn before it delivers the queued block.
+static void waitForAlert(int expected) {
+    NSTimeInterval deadline = NSProcessInfo.processInfo.systemUptime + 5.0;
+    do {
+        drain();
+    } while (presented < expected && NSProcessInfo.processInfo.systemUptime < deadline);
+}
 #endif
 int main(int argc,char **argv){@autoreleasepool{
     [NSApplication sharedApplication];
@@ -124,17 +132,17 @@ int main(int argc,char **argv){@autoreleasepool{
         [events removeLastObject];
     }
     [back removeFromSuperview];
-    ARPresentFailure(probe,@"1"); ARPresentFailure(probe,@"2"); drain();
-    assert(presented==1); finish(NSAlertFirstButtonReturn); drain();
+    ARPresentFailure(probe,@"1"); ARPresentFailure(probe,@"2"); waitForAlert(1);
+    assert(presented==1); finish(NSAlertFirstButtonReturn); waitForAlert(2);
     assert(presented==2); finish(NSAlertFirstButtonReturn); drain();
     assert(!ARPresenting && !ARFailures.count);
     ProbeWindow *editor=[ProbeWindow new];editor.available=YES;editor.identifier=@"ar.edit";
     probe.editor=editor;
-    ARPresentFailure(probe,@"入力を確認してください");drain();
+    ARPresentFailure(probe,@"入力を確認してください");waitForAlert(3);
     assert(lastOwner==editor && presented==3);finish(NSAlertFirstButtonReturn);drain();
     editor.available=NO;probe.editor=nil;
     ARMainWindow=probe;
-    ARPresentFailure(editor,@"保存失敗");drain();
+    ARPresentFailure(editor,@"保存失敗");waitForAlert(4);
     assert(lastOwner==probe && presented==4);finish(NSAlertFirstButtonReturn);drain();
     probe.available=NO;
 #endif
