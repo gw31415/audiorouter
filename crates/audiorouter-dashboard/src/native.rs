@@ -350,6 +350,10 @@ impl Dashboard {
         if cfg!(test) || self.layout.context_open || !self.context_available() {
             return;
         }
+        #[cfg(native_forms)]
+        if self.node_context(&target, cx) {
+            return;
+        }
         let menu = self.context_menu(&target, show_mute);
         if !list(&menu["items"]).is_empty()
             && let Ok(data) = CString::new(menu.to_string())
@@ -375,7 +379,9 @@ impl Dashboard {
             return;
         }
         #[cfg(native_forms)]
-        if self.internal.is_some() {
+        if self.internal.as_ref().is_some_and(|s| {
+            !s.inline() || e["target"]["internal"] == true || e["draftSettings"] == true
+        }) {
             if e["context"] == true && e["target"]["internal"] == true {
                 self.internal_menu_choice(e, cx);
             } else if e["draftSettings"] == true {

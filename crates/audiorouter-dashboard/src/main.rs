@@ -818,7 +818,7 @@ impl Dashboard {
             let weak = cx.weak_entity();
             w.on_window_should_close(cx, move |_, cx| {
                 weak.update(cx, |this, cx| {
-                    if this.internal.is_some() {
+                    if this.internal.as_ref().is_some_and(|s| !s.inline()) {
                         this.internal_action(json!({"op":"exit"}), cx);
                         false
                     } else {
@@ -1089,6 +1089,10 @@ impl Dashboard {
             ActionSpec::Card(key) => Some(key.clone()),
             _ => None,
         };
+        #[cfg(native_forms)]
+        if self.dispatch_node_action(&a, cx) {
+            return;
+        }
         let a = if let ActionSpec::Card(key) = &a {
             let Some(action) =
                 view::group::card_action(self.data(), &self.state.devices, &self.layout.pins, key)

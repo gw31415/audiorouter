@@ -55,6 +55,9 @@ impl Editor {
     pub fn path(&self) -> &[String] {
         &self.path
     }
+    pub fn mark_saved(&mut self) {
+        self.original = self.root.clone();
+    }
     pub fn dirty(&self) -> bool {
         self.root != self.original
     }
@@ -152,6 +155,25 @@ impl Editor {
                 }
                 ports.push(port);
             }
+            "insert" => {
+                let index = d
+                    .edges
+                    .iter()
+                    .position(|edge| edge.id == e["edge"])
+                    .ok_or("接続が変更されました。")?;
+                let src = d.edges[index].from.clone();
+                add(d, e)?;
+                let n = d.nodes.last().unwrap();
+                let input = port(d, &json!(n.id), false)?;
+                let output = port(d, &json!(n.id), true)?;
+                d.edges[index].from = output;
+                connect(
+                    d,
+                    &json!(src),
+                    &json!(input),
+                    self.patch && self.path.is_empty(),
+                )?;
+            }
             "add" => add(d, e)?,
             "set" => set(
                 d,
@@ -162,7 +184,7 @@ impl Editor {
             _ => return Err("未対応の操作です。".into()),
         }
         if next != self.root {
-            if matches!(op, "add" | "connect" | "group" | "expand") {
+            if matches!(op, "insert" | "add" | "connect" | "group" | "expand") {
                 check_size(&next, usize::from(!self.patch), &mut (256, 1024))?;
             }
             if self.undo.len() >= 64 {

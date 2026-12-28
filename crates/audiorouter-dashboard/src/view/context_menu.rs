@@ -8,8 +8,13 @@ fn item(op: &str, title: &str, enabled: bool) -> Value {
 fn background(empty: bool, adjust: bool, zoom: f32, layout: &patchbay::Layout) -> Vec<Value> {
     let mut items = vec![item("add", "デバイスを追加…", true)];
     #[cfg(native_forms)]
-    items.push(item("nodes", "ノードを配置・配線…", true));
-    items.push(item("composite", "複合デバイスを追加…", true));
+    items.extend([
+        item("node-gain", "Gain を追加", true),
+        item("node-mix", "Mix を追加", true),
+        item("node-koe", "Koe を追加", true),
+        item("node-nested", "保存した複合デバイスを追加…", true),
+    ]);
+    items.push(item("composite", "複合デバイスを新規作成…", true));
     items.push(item("library", "複合デバイスのライブラリ…", true));
     if empty {
         if adjust {
@@ -69,6 +74,13 @@ fn route_items(
         item("composite", "複合デバイスを作成・編集…", true),
         item("library", "保存した FX を選択…", true),
     ]);
+    #[cfg(native_forms)]
+    if !draft {
+        items.extend([
+            item("node-gain", "Gain を挿入", true),
+            item("node-koe", "Koe を挿入", true),
+        ]);
+    }
     items
 }
 
@@ -368,8 +380,8 @@ impl Dashboard {
                 return;
             }
             #[cfg(native_forms)]
-            "nodes" => {
-                self.open_nodes(w, cx);
+            op if op.starts_with("node-") => {
+                self.add_processing(&op[5..], t["index"].as_u64().map(|i| i as usize), cx);
                 return;
             }
             "add" => ActionSpec::Panel("virtuals"),
@@ -472,7 +484,9 @@ mod tests {
                 "|",
                 "remove",
                 "composite",
-                "library"
+                "library",
+                "node-gain",
+                "node-koe"
             ]
         );
         s["form"][0]["locked"] = json!(true);
@@ -498,11 +512,28 @@ mod tests {
         let mut layout = patchbay::Layout::default();
         assert_eq!(
             ops(&background(true, false, 1., &layout)),
-            ["add", "nodes", "composite", "library"]
+            [
+                "add",
+                "node-gain",
+                "node-mix",
+                "node-koe",
+                "node-nested",
+                "composite",
+                "library"
+            ]
         );
         assert_eq!(
             ops(&background(true, true, 1., &layout)),
-            ["add", "nodes", "composite", "library", "preset"]
+            [
+                "add",
+                "node-gain",
+                "node-mix",
+                "node-koe",
+                "node-nested",
+                "composite",
+                "library",
+                "preset"
+            ]
         );
         layout.locked = true;
         let items = background(false, true, 1., &layout);
@@ -510,7 +541,10 @@ mod tests {
             ops(&items),
             [
                 "add",
-                "nodes",
+                "node-gain",
+                "node-mix",
+                "node-koe",
+                "node-nested",
                 "composite",
                 "library",
                 "|",
@@ -521,10 +555,10 @@ mod tests {
                 "zoom"
             ]
         );
-        assert_eq!(items[5]["enabled"], false);
-        assert_eq!(items[9]["enabled"], false);
-        assert_eq!(items[5]["title"], "機器を整列");
-        assert_eq!(items[6]["checked"], true);
+        assert_eq!(items[8]["enabled"], false);
+        assert_eq!(items[12]["enabled"], false);
+        assert_eq!(items[8]["title"], "機器を整列");
+        assert_eq!(items[9]["checked"], true);
     }
 
     #[::core::prelude::v1::test]

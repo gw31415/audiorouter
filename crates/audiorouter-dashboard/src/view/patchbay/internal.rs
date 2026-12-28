@@ -271,8 +271,12 @@ impl Layout {
 
 impl Dashboard {
     pub(crate) fn internal_patchbay(&mut self, cx: &mut Context<Self>) -> Div {
-        let viewport = point(self.viewport.x, (self.viewport.y - 136.).max(1.));
         let editor = self.internal.as_mut().unwrap();
+        let viewport = if editor.on_patchbay() {
+            self.viewport
+        } else {
+            point(self.viewport.x, (self.viewport.y - 136.).max(1.))
+        };
         let d = editor.edit.current();
         let layout = &mut editor.layout;
         let live = editor

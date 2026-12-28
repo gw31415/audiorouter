@@ -18,7 +18,7 @@ pub(crate) struct Session {
     pub(super) zoom: f32,
     layouts: HashMap<String, Value>,
     catalog: Value,
-    menu: Option<Value>,
+    pub(super) menu: Option<Value>,
     message: String,
     confirm: bool,
     settings: Option<String>,
@@ -36,6 +36,13 @@ fn layout_file(d: &Definition) -> Option<std::path::PathBuf> {
     )
 }
 impl Session {
+    pub(crate) fn on_patchbay(&self) -> bool {
+        self.live.as_ref().is_some_and(|p| p.snapshot.is_object())
+    }
+    pub(crate) fn inline(&self) -> bool {
+        self.on_patchbay() && self.edit.path().is_empty()
+    }
+
     fn remember(&mut self, path: String) {
         self.layouts.insert(path, self.layout.encode(self.zoom));
     }
@@ -84,6 +91,10 @@ impl Session {
             }
         } else if e["edge"].is_string() {
             items.push(item("接続を解除", "disconnect"));
+            if self.inline() {
+                items.push(item("Gain を挿入", "insert-gain"));
+                items.push(item("Koe を挿入", "insert-koe"));
+            }
         } else if e["id"].is_string() {
             items.push(item("設定を開く", "edit"));
             if self.layout.draft_selection.len() >= 2 {
@@ -100,6 +111,9 @@ impl Session {
             }
             items.push(item("デバイスを削除", "delete"));
         } else {
+            if self.on_patchbay() && !self.inline() {
+                items.push(item("上の階層に戻る", "back"));
+            }
             for (title, op) in [
                 ("ゲインを追加", "gain"),
                 ("Koe を追加", "koe"),
@@ -165,6 +179,7 @@ impl Dashboard {
         let op = strval(&e["op"]);
         let a = match op {
             "gain" | "koe" | "mix" => json!({"op":"add","kind":op}),
+            "insert-gain" | "insert-koe" => json!({"op":"insert","kind":&op[7..],"edge":t["edge"]}),
             "disconnect" => json!({"op":op,"id":t["edge"]}),
             "edit" | "delete" | "expand" | "group" => json!({"op":op,"id":t["id"]}),
             name if name.starts_with("device:") => {
@@ -180,7 +195,9 @@ impl Dashboard {
             name if name.starts_with("nested:") => {
                 json!({"op":"add","kind":"nested","graph":s.catalog[&name[7..]]})
             }
-            "align" | "picker" => json!({"op":op}),
+            "align" | "picker" | "back" | "undo" | "redo" | "save" | "exit" | "stay" => {
+                json!({"op":op})
+            }
             _ => return,
         };
         self.internal_action(a, cx);
@@ -200,9 +217,58 @@ impl Dashboard {
                 }
             }
         }
+        if self
+            .internal
+            .as_ref()
+            .is_some_and(|s| s.inline() && s.edit.dirty() && s.message.is_empty())
+        {
+            self.apply_nodes();
+        }
         cx.notify();
     }
-    pub(crate) fn internal_action(&mut self, mut e: Value, cx: &mut Context<Self>) {
+    pub(crate) fn internal_action(&mut self, e: Value, cx: &mut Context<Self>) {
+        let op = strval(&e["op"]).to_owned();
+        self.perform_node_action(e, cx);
+        if matches!(op.as_str(), "add" | "insert" | "group")
+            && let Some(s) = self
+                .internal
+                .as_ref()
+                .filter(|s| s.inline() && s.message.is_empty())
+            && let Some(n) = s.edit.root().nodes.last()
+        {
+            self.layout.locate(format!("node:{}", n.id));
+        }
+        if let Some(s) = self
+            .internal
+            .as_ref()
+            .filter(|s| s.on_patchbay() && !s.inline() && !s.message.is_empty())
+        {
+            crate::failure::report(None, &s.message);
+        }
+        if let Some(s) = self.internal.as_ref().filter(|s| s.inline()) {
+            if !s.message.is_empty() && op != "exit" {
+                crate::failure::report(None, &s.message);
+            } else if s.edit.dirty()
+                && matches!(
+                    op.as_str(),
+                    "add"
+                        | "group"
+                        | "expand"
+                        | "connect"
+                        | "disconnect"
+                        | "delete"
+                        | "undo"
+                        | "redo"
+                        | "back"
+                        | "insert"
+                        | "set"
+                )
+            {
+                self.apply_nodes();
+            }
+        }
+    }
+    fn perform_node_action(&mut self, mut e: Value, cx: &mut Context<Self>) {
         let Some(s) = self.internal.as_mut() else {
             return;
         };
@@ -344,6 +410,7 @@ impl Dashboard {
         if let Some(menu) = s.menu.take() {
             Self::draft_menu(w, menu);
         }
+        let plain = s.on_patchbay();
         let button = |title: &str, op: &str, enabled: bool| {
             Self::draft_button(title, json!({"op":op}), enabled, cx)
         };
@@ -456,6 +523,12 @@ impl Dashboard {
                     "z" if tools::command(e) => {
                         json!({"op":if e.keystroke.modifiers.shift{"redo"}else{"undo"}})
                     }
+                    "escape" | "w" | "s"
+                        if s.on_patchbay()
+                            && (e.keystroke.key.as_str() == "escape" || tools::command(e)) =>
+                    {
+                        json!({"op":"back"})
+                    }
                     "w" if tools::command(e) => json!({"op":"exit"}),
                     "s" if tools::command(e) => json!({"op":"save"}),
                     "escape" => {
@@ -476,9 +549,10 @@ impl Dashboard {
                 this.internal_action(a, cx);
                 cx.stop_propagation();
             }))
-            .child(head.flex_none())
-            .child(tools.flex_none())
+            .when(!plain, |v| {
+                v.child(head.flex_none()).child(tools.flex_none())
+            })
             .child(self.internal_patchbay(cx))
-            .child(bottom)
+            .when(!plain, |v| v.child(bottom))
     }
 }

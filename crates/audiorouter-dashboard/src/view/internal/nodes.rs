@@ -85,21 +85,30 @@ impl LivePatch {
     }
 }
 impl Dashboard {
-    pub(crate) fn open_nodes(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        if self.internal.is_some() {
+    pub(crate) fn sync_nodes(&mut self) {
+        if let Some(s) = &self.internal {
+            if !s.inline() || s.settings.is_some() {
+                return;
+            }
+            let p = s.live.as_ref().unwrap();
+            if p.pending
+                || (p.rev == self.state.status["revision"]
+                    && p.inventory == self.data()["inventory_generation"])
+            {
+                return;
+            }
+        }
+        if !self.snapshot()["routes"].is_array() || self.data()["has_draft"] == true {
+            self.internal = None;
             return;
         }
-        if self.data()["has_draft"] == true || self.live.busy() {
-            crate::failure::report(None, "配線の下書きや調整を先に確定してください。");
+        if self.live.busy() {
             return;
         }
         let snapshot = self.snapshot().clone();
-        let (mut d, mut bindings) = match patch_graph::import(&snapshot) {
-            Ok(p) => p,
-            Err(m) => {
-                crate::failure::report(None, &m);
-                return;
-            }
+        let Ok((mut d, mut bindings)) = patch_graph::import(&snapshot) else {
+            self.internal = None;
+            return;
         };
         if let Some(file) = cache_path(&snapshot["graph"]).and_then(|p| std::fs::read(p).ok())
             && let Ok(cache) = serde_json::from_slice::<Value>(&file)
@@ -157,20 +166,35 @@ impl Dashboard {
             inventory: self.data()["inventory_generation"].clone(),
             ..Default::default()
         };
-        self.begin_internal(&json!({"graph":d}), w, cx);
-        if let Some(s) = self.internal.as_mut() {
-            s.edit = Editor::new_patch(d);
-            s.live = Some(live);
-            let _ = self
-                .tx
-                .try_send(("local.patch_catalog".into(), Value::Null, Value::Null));
-        }
+        let catalog = self.internal.take().map(|s| s.catalog).unwrap_or_default();
+        self.internal = Some(Session {
+            edit: Editor::new_patch(d),
+            live: Some(live),
+            layout: Default::default(),
+            zoom: 0.,
+            layouts: Default::default(),
+            catalog,
+            menu: None,
+            message: String::new(),
+            confirm: false,
+            settings: None,
+        });
     }
     pub(crate) fn patch_catalog(&mut self, reply: Result<Value, String>, cx: &mut Context<Self>) {
         if let Some(s) = self.internal.as_mut().filter(|s| s.live.is_some()) {
             match reply {
-                Ok(v) => s.catalog = v["catalog"].clone(),
-                Err(_) => s.message = "ライブラリを取得できませんでした。".into(),
+                Ok(v) => {
+                    s.catalog = v["catalog"].clone();
+                    if list(&s.menu(&json!({"op":"picker"}))["items"]).is_empty() {
+                        crate::failure::report(
+                            None,
+                            "ライブラリに保存した複合デバイスがありません。",
+                        );
+                    } else {
+                        s.menu = Some(s.menu(&json!({"op":"picker"})));
+                    }
+                }
+                Err(m) => crate::failure::report(None, &m),
             }
             cx.notify();
         }
@@ -184,6 +208,12 @@ impl Dashboard {
             Ok(g) => g,
             Err(m) => {
                 s.message = m;
+                if !s.message.contains("未接続")
+                    && !s.message.contains("つながっていない")
+                    && !s.message.contains("入力が必要")
+                {
+                    crate::failure::report(None, &s.message);
+                }
                 return;
             }
         };
@@ -195,7 +225,7 @@ impl Dashboard {
         if signature(&p.proposed) == signature(&p.snapshot["graph"]) {
             p.remember(s.edit.root());
             s.store();
-            self.internal = None;
+            s.edit.mark_saved();
             return;
         }
         let args = json!({"graph":p.proposed,"node_patch":true,"inventory_generation":p.inventory,"selection_generation":p.snapshot["selection_generation"]});
@@ -216,14 +246,127 @@ impl Dashboard {
         {
             p.pending = false;
             match reply {
-                Err(m) => s.message = m,
+                Err(m) => {
+                    s.message = m;
+                    crate::failure::report(None, &s.message);
+                    self.internal = None;
+                }
                 Ok(_) => {
                     p.remember(s.edit.root());
+                    p.rev = Value::Null;
                     s.store();
-                    self.internal = None;
+                    s.edit.mark_saved();
                 }
             }
             cx.notify();
         }
+    }
+}
+
+impl Dashboard {
+    pub(crate) fn node_context(&mut self, target: &ActionSpec, cx: &mut Context<Self>) -> bool {
+        let Some(s) = self.internal.as_mut().filter(|s| s.inline()) else {
+            return false;
+        };
+        let event = match target {
+            ActionSpec::Device(key) | ActionSpec::Card(key) | ActionSpec::Port(key)
+                if key.starts_with("node:") =>
+            {
+                let id = &key[5..];
+                if !s.layout.draft_selection.contains(id) {
+                    s.layout.draft_selection.clear();
+                    s.layout.draft_selection.insert(id.to_owned());
+                }
+                json!({"op":"menu","id":id})
+            }
+            ActionSpec::Item("segment", id) => json!({"op":"menu","edge":id}),
+            _ => return false,
+        };
+        self.internal_action(event, cx);
+        true
+    }
+    pub(crate) fn add_processing(
+        &mut self,
+        kind: &str,
+        index: Option<usize>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(s) = self.internal.as_ref().filter(|s| s.inline()) else {
+            crate::failure::report(None, "先に配線の下書きを確定してください。");
+            return;
+        };
+        if kind == "nested" {
+            if self
+                .tx
+                .try_send(("local.patch_catalog".into(), Value::Null, Value::Null))
+                .is_err()
+            {
+                crate::failure::report(None, "操作が混み合っています。");
+            }
+            return;
+        }
+        let e = if let Some(i) = index {
+            let edge = format!("route_{i}");
+            if !s.edit.root().edges.iter().any(|e| e.id == edge) {
+                return;
+            }
+            json!({"op":"insert","kind":kind,"edge":edge})
+        } else {
+            json!({"op":"add","kind":kind})
+        };
+        self.internal_action(e, cx);
+    }
+    pub(crate) fn dispatch_node_action(&mut self, a: &ActionSpec, cx: &mut Context<Self>) -> bool {
+        let Some(s) = self.internal.as_mut().filter(|s| s.inline()) else {
+            return false;
+        };
+        match a {
+            ActionSpec::Item("node-edit", id) => {
+                self.internal_action(json!({"op":"edit","id":id}), cx)
+            }
+            ActionSpec::Item("segment", _) => return self.node_context(a, cx),
+            ActionSpec::Connect(from, to)
+                if from.starts_with("node:") || to.starts_with("node:") || s.edit.dirty() =>
+            {
+                let mut pair = Vec::new();
+                for (side, handle) in [("$in", from), ("$out", to)] {
+                    if let Some(id) = handle.strip_prefix("node:") {
+                        pair.push(id.to_owned());
+                        continue;
+                    }
+                    let p = s.live.as_ref().unwrap();
+                    let Some(key) = p
+                        .bindings
+                        .iter()
+                        .find(|(k, v)| k.starts_with(side) && *v == handle)
+                        .map(|(k, _)| k.clone())
+                    else {
+                        crate::failure::report(None, "機器の接続先を特定できません。");
+                        return true;
+                    };
+                    let ports = if side == "$in" {
+                        &s.edit.root().inputs
+                    } else {
+                        &s.edit.root().outputs
+                    };
+                    if !ports.iter().any(|v| key == format!("{side}:{}", v.id)) {
+                        let Some(device) = p.devices.iter().find(|v| {
+                            v["side"] == side
+                                && key == format!("{side}:{}", strval(&v["port"]["id"]))
+                        }) else {
+                            return true;
+                        };
+                        if let Err(m) = s.edit.action(device) {
+                            crate::failure::report(None, &m);
+                            return true;
+                        }
+                    }
+                    pair.push(key);
+                }
+                self.internal_action(json!({"op":"connect","from":pair[0],"to":pair[1]}), cx);
+            }
+            _ => return false,
+        }
+        true
     }
 }

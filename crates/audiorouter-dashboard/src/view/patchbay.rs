@@ -4,6 +4,7 @@ mod flow;
 mod folds;
 #[cfg(native_forms)]
 mod internal;
+mod processing;
 pub(super) fn reduced_motion() -> bool {
     flow::reduced_motion()
 }
@@ -95,7 +96,7 @@ pub(crate) struct Layout {
     pub(crate) locked: bool,
 }
 impl Layout {
-    fn locate(&mut self, key: String) {
+    pub(super) fn locate(&mut self, key: String) {
         self.clear_card();
         if let Some(id) = self.folds.owner(&key) {
             self.folds.open = Some(id);
@@ -722,6 +723,12 @@ fn hit_route(curves: &[(Curve, u32)], p: Point<f32>) -> Option<usize> {
         .map(|(i, _)| i)
 }
 
+fn remap(a: ActionSpec, lanes: &[usize]) -> ActionSpec {
+    match a {
+        ActionSpec::Focus(i) => ActionSpec::Focus(lanes[i]),
+        _ => a,
+    }
+}
 fn wire_target(
     curves: &[(Curve, u32)],
     position: Point<Pixels>,
@@ -919,6 +926,26 @@ impl Dashboard {
         }
         body
     }
+    fn node_selected(&self, _name: &str) -> bool {
+        #[cfg(native_forms)]
+        if let Some(id) = _name.strip_prefix("node:") {
+            return self
+                .internal
+                .as_ref()
+                .is_some_and(|s| s.layout.draft_selection.contains(id));
+        }
+        false
+    }
+    fn inline_canvas(&self) -> bool {
+        #[cfg(native_forms)]
+        {
+            self.internal.as_ref().is_some_and(|s| s.inline())
+        }
+        #[cfg(not(native_forms))]
+        {
+            false
+        }
+    }
     pub(super) fn patchbay(&mut self, routes: &[Value], edge: &Value, cx: &Context<Self>) -> Div {
         let mut refs = Vec::new();
         edge_refs(edge, &mut refs);
@@ -954,11 +981,21 @@ impl Dashboard {
             .folds
             .selection
             .retain(|k| cards.contains_key(k));
-        let view = Rc::new(self.layout.folds.project(&mut cards, links));
+        let wiring = processing::Wiring::project(self, &mut cards, links);
+        let view = self.layout.folds.project(&mut cards, wiring.links.clone());
+        let has_nodes = cards.keys().any(|k| k.starts_with("node:"));
+        let wiring = Rc::new(wiring);
+        let view = Rc::new(view);
         let links = &view.links;
         let (mut positions, triple) = place(links, &cards, compact, width);
         let multi = (native_canvas || triple) && positions.values().any(|p| p.y > 0.);
-        let (card, lane) = dimensions(&mut positions, triple, multi, width, height, 1.);
+        let (card, lane) = if has_nodes {
+            let (pos, w) = processing::arrange_nodes(links, &cards, width, height);
+            positions = pos;
+            (w, 0.)
+        } else {
+            dimensions(&mut positions, triple, multi, width, height, 1.)
+        };
         self.layout.fit_once(
             &positions,
             card,
@@ -971,7 +1008,9 @@ impl Dashboard {
         let content_h = positions.values().map(|p| p.y * z + h).fold(0., f32::max);
         // Only pan and scale the contents. Growing this element would
         // push draft actions out of the viewport.
-        let content_w = if cards.len() == 1 {
+        let content_w = if has_nodes {
+            positions.values().map(|p| p.x * z + w).fold(0., f32::max)
+        } else if cards.len() == 1 {
             w + if links.is_empty() { 0. } else { 280. * z }
         } else if triple {
             3. * w + 2. * gap
@@ -1043,10 +1082,18 @@ impl Dashboard {
         let running = active(self.data());
         let mut endpoints = HashMap::new();
         let mut chips = vec![];
+        let mut lanes = Vec::new();
         let mut occupied = Vec::new();
         // Only admitted routes reach the audio engine, in graph order.
         for (lane, &i) in view.routes.iter().enumerate() {
-            let r = &routes[i];
+            let segment = i;
+            let route = if wiring.edges.is_empty() {
+                Some(i)
+            } else {
+                wiring.routes[i]
+            };
+            let i = route.unwrap_or(routes.len() + segment);
+            let r = routes.get(i).unwrap_or(&Value::Null);
             let [from, to] = &links[lane];
             let a = positions[from];
             let b = positions[to];
@@ -1055,11 +1102,15 @@ impl Dashboard {
             let sink_right = sink_side[to.as_str()];
             let start = point(
                 a.x + if source_right { w } else { 0. },
-                a.y + port_y(from, &cards[from], true),
+                a.y + wiring
+                    .wire_y(segment, from, true, h)
+                    .unwrap_or_else(|| port_y(from, &cards[from], true)),
             );
             let end = point(
                 b.x + if sink_right { w } else { 0. },
-                b.y + port_y(to, &cards[to], false),
+                b.y + wiring
+                    .wire_y(segment, to, false, h)
+                    .unwrap_or_else(|| port_y(to, &cards[to], false)),
             );
             let reciprocal = from != to && links.iter().any(|[u, v]| u == to && v == from);
             let lift = if reciprocal {
@@ -1068,7 +1119,10 @@ impl Dashboard {
             } else {
                 0.
             };
-            let (c1, c2, mid) = wire(
+            if self.inline_canvas() {
+                occupied.clear();
+            }
+            let (mut c1, mut c2, mid) = wire(
                 start,
                 end,
                 source_right,
@@ -1079,14 +1133,17 @@ impl Dashboard {
             );
             let reason = &self.data()["route_reasons"][i]["code"];
             let disabled = reason.is_string();
-            let dim = self.route_muted(i, r) || disabled || !running;
+            let dim = (route.is_some() && self.route_muted(i, r))
+                || disabled
+                || !running
+                || wiring.pending;
             let route_id = self.route_id(i, r);
             let adjusting = self
                 .gesture
                 .as_ref()
                 .is_some_and(|g| g.route.as_ref() == Some(&route_id));
             let selected = matches!(self.panel, "selected" | "channels") && self.focus == i;
-            let hovered = self.layout.hover == Some(i) && self.layout.cable.is_none();
+            let hovered = self.layout.hover == Some(segment) && self.layout.cable.is_none();
             let bright = selected || adjusting;
             let color = if hovered && !bright {
                 if dim { 0x6699b6 } else { 0x65d7ff }
@@ -1107,12 +1164,33 @@ impl Dashboard {
                     }
                 }
             }
+            if self.inline_canvas() && source_right && !sink_right && end.x > start.x {
+                let bend = (end.x - start.x) * 0.42;
+                c1.x = start.x + bend;
+                c2.x = end.x - bend;
+                if let Some(path) = processing::bypass(start, end, a, b, w, h) {
+                    for segment in path {
+                        lanes.push(lane);
+                        curves.push((segment, color));
+                        inks.push(flow::Ink {
+                            width,
+                            running: !dim,
+                            selected: bright,
+                        });
+                    }
+                    continue;
+                }
+            }
+            lanes.push(lane);
             inks.push(flow::Ink {
                 width,
                 running: !dim,
                 selected: bright,
             });
             curves.push(([start, c1, c2, end], color));
+            if cfg!(native_forms) && self.inline_canvas() {
+                continue;
+            }
             let above = mid.y >= 74. && (mid.y <= height * 0.5 || mid.y + 60. > height);
             let controls = self.controls(i, r, edge, Some(above), cx);
             if let Some(badge) = route_fx::badge(&self.data()["graph"], r) {
@@ -1250,7 +1328,12 @@ impl Dashboard {
             },
         )
         .size_full();
+        let lanes = Rc::new(lanes);
+        let menu_lanes = lanes.clone();
+        let hover_lanes = lanes.clone();
         let menu_view = view.clone();
+        let menu_nodes = wiring.clone();
+        let press_nodes = wiring.clone();
         let hover_view = view.clone();
         let press_view = view.clone();
         let menu_curves = curves.clone();
@@ -1306,7 +1389,7 @@ impl Dashboard {
                             let p = e.position - hover_origin.get();
                             this.set_wire_hover(
                                 hit_route(&hover_curves, point(f32::from(p.x), f32::from(p.y)))
-                                    .map(|lane| hover_view.routes[lane]),
+                                    .map(|lane| hover_view.routes[hover_lanes[lane]]),
                                 cx,
                             );
                         }
@@ -1315,15 +1398,25 @@ impl Dashboard {
                         &self.state.status["revision"],
                         cx,
                         show_mute,
-                        move |position| {
-                            menu_view.action(wire_target(&menu_curves, position, menu_origin.get()))
+                        move |position| match menu_view.action(remap(
+                            wire_target(&menu_curves, position, menu_origin.get()),
+                            &menu_lanes,
+                        )) {
+                            ActionSpec::Focus(i) => menu_nodes.action(i),
+                            a => a,
                         },
                     )
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, e: &MouseDownEvent, _, _| {
-                            let action =
-                                press_view.action(wire_target(&curves, e.position, origin.get()));
+                            let action = press_view.action(remap(
+                                wire_target(&curves, e.position, origin.get()),
+                                &lanes,
+                            ));
+                            let action = match action {
+                                ActionSpec::Focus(i) => press_nodes.action(i),
+                                a => a,
+                            };
                             this.layout.begin(e.position, None, this.layout.pan, action);
                         }),
                     )
@@ -1439,6 +1532,16 @@ impl Dashboard {
             let source_right = source_side.get(name.as_str()).copied().unwrap_or(true);
             let source = info.input.handle.clone();
             let target = info.output.handle.clone();
+            let gain = name
+                .strip_prefix("node:gain_")
+                .and_then(|id| {
+                    list(&self.snapshot()["routes"])
+                        .iter()
+                        .position(|r| r["id"] == id)
+                })
+                .filter(|&i| i < routes.len() && !wiring.pending);
+            let gain_control =
+                gain.map(|i| self.controls(i, &routes[i], &Value::Null, Some(true), cx));
             let line = |side: &group::Side, input: bool, y: f32| {
                 let (caption, id) = if input {
                     ("入力", "input")
@@ -1468,7 +1571,9 @@ impl Dashboard {
                         .when(!running, |bar| bar.opacity(0.48)),
                     )
             };
-            let selected = active.as_ref() == Some(&key)
+            let node = name.starts_with("node:");
+            let selected = self.node_selected(&name)
+                || active.as_ref() == Some(&key)
                 || self.layout.folds.selection.contains(&key)
                 || self
                     .layout
@@ -1478,6 +1583,11 @@ impl Dashboard {
             let mut port_view = |id: String, input: bool, right: bool, y: f32, channels: u64| {
                 let side = if input { 0 } else { 1 };
                 let kind = if input { "source" } else { "sink" };
+                let port_key = if node {
+                    format!("{kind}:{id}")
+                } else {
+                    format!("{kind}:{name}")
+                };
                 let port = Port {
                     id,
                     source: input,
@@ -1500,12 +1610,12 @@ impl Dashboard {
                     16.
                 };
                 let action = match ports.get(&(name.as_str(), side)) {
-                    Some(Some(i)) => ActionSpec::Focus(view.routes[*i]),
+                    Some(Some(i)) => wiring.action(view.routes[*i]),
                     Some(None) => ActionSpec::Device(name.clone()),
                     None => ActionSpec::Port(String::new()),
                 };
                 div()
-                    .id(SharedString::from(format!("{kind}:{name}")))
+                    .id(SharedString::from(port_key))
                     .debug_selector(|| format!("{kind}:{name}"))
                     .absolute()
                     .top(px(y - diameter * 0.5 - 1.))
@@ -1572,6 +1682,32 @@ impl Dashboard {
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, e: &MouseDownEvent, _, cx| {
+                        #[cfg(native_forms)]
+                        if let Some(id) = key.strip_prefix("node:") {
+                            if let Some(s) = this.internal.as_mut() {
+                                let sel = &mut s.layout.draft_selection;
+                                if e.modifiers.shift || e.modifiers.platform {
+                                    if !sel.remove(id) {
+                                        sel.insert(id.into());
+                                    }
+                                    cx.stop_propagation();
+                                    cx.notify();
+                                    return;
+                                }
+                                if !sel.contains(id) {
+                                    sel.clear();
+                                    sel.insert(id.into());
+                                }
+                            }
+                            this.layout.begin(
+                                e.position,
+                                Some(key.clone()),
+                                loc,
+                                ActionSpec::Item("node-edit", id.into()),
+                            );
+                            cx.notify();
+                            return;
+                        }
                         if e.modifiers.shift {
                             this.layout.toggle_selection(key.clone());
                             cx.stop_propagation();
@@ -1591,7 +1727,17 @@ impl Dashboard {
                     |card| card.opacity(0.6),
                 )
                 .child(head)
-                .when_some(info.subtitle, |card, actual| {
+                .when_some(gain_control, |card, control| {
+                    card.child(
+                        div()
+                            .absolute()
+                            .left(px(0.))
+                            .right(px(0.))
+                            .top(px(h * 0.58 - 14.))
+                            .child(control),
+                    )
+                })
+                .when_some(info.subtitle.filter(|_| gain.is_none()), |card, actual| {
                     card.child(
                         div()
                             .text_size(px(12. * z))
@@ -1601,16 +1747,43 @@ impl Dashboard {
                             .child(actual),
                     )
                 })
-                .when(source.is_some(), |card| {
+                .when(node, |mut card| {
+                    for source in [false, true] {
+                        if let Some(pins) = wiring.ports.get(&(name.clone(), source)) {
+                            for (idx, pin) in pins.iter().enumerate() {
+                                let y = wiring.y(&name, source, idx, h).unwrap();
+                                let right = if source { source_right } else { sink_right };
+                                card = card.child(port_view(
+                                    format!("{name}:{pin}"),
+                                    source,
+                                    right,
+                                    y,
+                                    1,
+                                ));
+                                if pins.len() > 1 {
+                                    card = card.child(
+                                        label(pin.clone())
+                                            .absolute()
+                                            .top(px(y - 9.))
+                                            .when(right, |d| d.right(px(13.)))
+                                            .when(!right, |d| d.left(px(13.))),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    card
+                })
+                .when(source.is_some() && !node, |card| {
                     card.child(line(&info.input, true, source_y))
                 })
-                .when(target.is_some(), |card| {
+                .when(target.is_some() && !node, |card| {
                     card.child(line(&info.output, false, sink_y))
                 })
-                .when_some(target, |card, to| {
+                .when_some(target.filter(|_| !node), |card, to| {
                     card.child(port_view(to, false, sink_right, sink_y, info.output.total))
                 })
-                .when_some(source, |card, from| {
+                .when_some(source.filter(|_| !node), |card, from| {
                     card.child(port_view(
                         from,
                         true,

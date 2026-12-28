@@ -1118,29 +1118,13 @@ impl Dashboard {
         let glass = cfg!(all(target_os = "macos", not(test))) && compact::active(self.snapshot());
         let mut root = col().flex_1().min_w_0().when(!glass, |d| d.bg(rgb(BG)));
         #[cfg(native_forms)]
-        {
-            root = root.child(
-                row()
-                    .px_2()
-                    .py_1()
-                    .bg(rgb(PANEL))
-                    .child(
-                        div()
-                            .id("patch-nodes")
-                            .rounded_md()
-                            .bg(rgb(ACTIVE))
-                            .text_color(rgb(ACCENT))
-                            .px_2()
-                            .py_1()
-                            .text_size(px(13.))
-                            .cursor_pointer()
-                            .child("ノードを配置・配線…")
-                            .on_click(cx.listener(|this, _, w, cx| this.open_nodes(w, cx))),
-                    )
-                    .child(label("Gain  ·  Mix  ·  Koe  ·  複合デバイス")),
-            );
-        }
-        let empty = routes.is_empty() && self.layout.pins.is_empty();
+        let has_nodes = self
+            .internal
+            .as_ref()
+            .is_some_and(|s| s.live.is_some() && !s.edit.root().nodes.is_empty());
+        #[cfg(not(native_forms))]
+        let has_nodes = false;
+        let empty = !has_nodes && routes.is_empty() && self.layout.pins.is_empty();
         if empty {
             self.layout.clear_canvas();
             root = root.patch_menu(&self.state.status["revision"], cx, false, |_| {
@@ -1666,7 +1650,19 @@ impl Render for Dashboard {
         self.serial = 0;
         self.layout.flowing = false;
         #[cfg(native_forms)]
-        if self.internal.is_some() {
+        {
+            self.sync_nodes();
+            if let Some(menu) = self
+                .internal
+                .as_mut()
+                .filter(|s| s.inline())
+                .and_then(|s| s.menu.take())
+            {
+                Self::draft_menu(window, menu);
+            }
+        }
+        #[cfg(native_forms)]
+        if self.internal.as_ref().is_some_and(|s| !s.inline()) {
             self.viewport = point(
                 window.viewport_size().width.into(),
                 window.viewport_size().height.into(),
