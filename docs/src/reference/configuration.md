@@ -249,7 +249,7 @@ view with `audiorouter view reset`.
 
 Use a stable logical ID for each endpoint. The local registry assigns a
 device UUID, allowing display names to change independently of the ID.
-The AudioRouter driver is required to publish endpoints.
+The VirtualMix driver is required to publish endpoints.
 
 ```toml
 [[virtual_devices]]
@@ -261,7 +261,7 @@ limiter = true
 ```
 
 Set `input_only = true` to publish a microphone without a public playback
-endpoint (AudioRouter.driver 0.8.0 or later). AudioRouter writes to a hidden
+endpoint (VirtualMix.driver). AudioRouter writes to a hidden
 companion device using the same clock and sample buffer. The mix remains a
 destination in the patchbay. Other apps can select the microphone, including
 browsers using echo cancellation. The hidden sink is not an access control.

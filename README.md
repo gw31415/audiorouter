@@ -6,8 +6,8 @@ the same local service. Closing the dashboard leaves audio running.
 - Route and mix audio with per-connection gain, mute and channel maps.
   Compatible macOS devices can use Inline or Direct monitoring.
 - Switch Luau or TOML presets and save adjustments as scenes.
-- Manage devices from one dashboard. On macOS, use built-in virtual mixes,
-  or install AppCapture for app inputs and Koe for voice processing.
+- Manage devices from one dashboard. On macOS, install VirtualMix for virtual mixes,
+  AppCapture for app inputs and Koe for voice processing.
 
 ## Install on macOS
 
@@ -19,7 +19,7 @@ open /Applications/AudioRouter.app
 ```
 
 Optional providers have independent releases and drivers. Install only the
-ones you need.
+ones you need. For virtual mixes, install [VirtualMix](https://github.com/gw31415/virtualmix) and its HAL driver. The dashboard detects the signed app in /Applications automatically.
 
 ```sh
 brew install --cask gw31415/tap/appcapture
@@ -60,7 +60,7 @@ Open its settings and check the source apps. Create or reuse a stereo
 the microphone in the call app. For a microphone-only endpoint, turn on
 **入力専用（マイク）** in the mix settings. This keeps the mix available as
 an AudioRouter destination while hiding its playback side from macOS output
-pickers. It requires AudioRouter.driver 0.8.0 or later.
+pickers. It requires VirtualMix.driver.
 
 ```text
 Microphone → Koe → AU WET

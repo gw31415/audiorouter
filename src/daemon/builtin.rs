@@ -2,15 +2,6 @@
 //! virtuals(), including its file, routing, default-device and HAL checks.
 use super::*;
 use sha2::{Digest, Sha256};
-use std::sync::LazyLock;
-
-static MANIFEST: LazyLock<Value> = LazyLock::new(|| {
-    serde_json::from_str(include_str!(
-        "../../apps/virtual-device/AudioRouterDeviceProvider.json"
-    ))
-    .expect("invalid bundled provider")
-});
-
 // A snapshot of this registry, independent of unrelated graph/meter changes.
 // Keep the integer exact even for clients decoding JSON numbers as doubles.
 fn revision(c: &Controller) -> u64 {
@@ -20,7 +11,7 @@ fn revision(c: &Controller) -> u64 {
 
 fn device(d: &Value, rev: u64, rate: u32) -> Value {
     let mut row = d.clone();
-    row["kind"] = MANIFEST["kinds"][0]["id"].clone();
+    row["kind"] = json!("virtual");
     row["revision"] = json!(rev);
     row["inputs"] = d["channels"].clone();
     row["outputs"] = d["channels"].clone();
@@ -29,8 +20,7 @@ fn device(d: &Value, rev: u64, rate: u32) -> Value {
     row
 }
 
-pub(super) fn catalog(c: &Controller) -> Value {
-    let mut provider = MANIFEST.clone();
+pub(super) fn catalog(c: &Controller, mut provider: Value) -> Value {
     let rev = revision(c);
     provider["devices"] = Value::Array(
         c.virtual_devices
@@ -55,8 +45,8 @@ fn auto_id(c: &Controller, name: &str) -> String {
     id
 }
 
-fn prepare(c: &Controller, op: &str, a: &Value) -> Result<(&'static str, Value)> {
-    ensure!(a["provider"] == MANIFEST["id"], "unexpected provider");
+fn prepare(c: &Controller, manifest: &Value, op: &str, a: &Value) -> Result<(&'static str, Value)> {
+    ensure!(a["provider"] == manifest["id"], "unexpected provider");
     let create = op == "provider.create";
     let action = match op {
         "provider.create" => "virtual.create",
@@ -67,7 +57,7 @@ fn prepare(c: &Controller, op: &str, a: &Value) -> Result<(&'static str, Value)>
     let mut args = json!({});
     if create {
         ensure!(
-            a["kind"] == MANIFEST["kinds"][0]["id"]
+            a["kind"] == manifest["kinds"][0]["id"]
                 && a.get("uid").is_none()
                 && a.get("revision").is_none(),
             "invalid create target"
@@ -100,7 +90,7 @@ fn prepare(c: &Controller, op: &str, a: &Value) -> Result<(&'static str, Value)>
         }
     }
     let fields = if create { "createFields" } else { "settings" };
-    let values = providers::values(&MANIFEST["kinds"][0][fields], &a["values"], create)?;
+    let values = providers::values(&manifest["kinds"][0][fields], &a["values"], create)?;
     let values = values.as_object().context("expected values")?;
     ensure!(!values.is_empty(), "empty values");
     ensure!(
@@ -131,8 +121,8 @@ fn prepare(c: &Controller, op: &str, a: &Value) -> Result<(&'static str, Value)>
     Ok((action, args))
 }
 
-pub(super) fn command(c: &mut Controller, op: &str, a: &Value) -> Result<Value> {
-    let (action, args) = prepare(c, op, a)?;
+pub(super) fn command(c: &mut Controller, manifest: &Value, op: &str, a: &Value) -> Result<Value> {
+    let (action, args) = prepare(c, manifest, op, a)?;
     c.virtuals(action, &args)?;
     if action == "virtual.remove" {
         return Ok(json!({"uid":args["uid"],"removed":true}));
@@ -151,6 +141,8 @@ mod tests {
 
     #[test]
     fn provider_edits_preserve_identity_and_check_snapshot_and_file() {
+        let manifest: Value =
+            serde_json::from_str(include_str!("../../protocol/VirtualMix.fixture.json")).unwrap();
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("config");
         fs::create_dir(&root).unwrap();
@@ -158,25 +150,27 @@ mod tests {
         let mut c = Controller::new(dir.path().to_owned()).unwrap();
         c.safety.paused = true;
         let edit = |c: &mut Controller, op: &str, a: &Value| -> Result<Value> {
-            let (action, args) = prepare(c, op, a)?;
+            let (action, args) = prepare(c, &manifest, op, a)?;
             c.edit_virtuals(action, &args, |_, _| Ok(|| {}))
         };
-        let mut create = json!({"provider":"dev.amas.audiorouter","kind":"virtual","request_id":"unit","values":{"id":"record","name":"収録","channels":6,"input_only":true,"low_latency":false,"limiter":true}});
+        let mut create = json!({"provider":"dev.amas.virtualmix","kind":"virtual","request_id":"unit","values":{"id":"record","name":"収録","channels":6,"input_only":true,"low_latency":false,"limiter":true}});
         edit(&mut c, "provider.create", &create).unwrap();
-        let d = catalog(&c)["devices"][0].clone();
+        let d = catalog(&c, manifest.clone())["devices"][0].clone();
         assert_eq!(d["outputs"], 6);
         assert_eq!(d["values"]["low_latency"], false);
         let mut q = json!({"provider":create["provider"],"uid":d["uid"],"revision":d["revision"],"values":{"name":"配信"}});
         edit(&mut c, "provider.rename", &q).unwrap();
-        assert!(prepare(&c, "provider.update", &q).is_err());
-        let renamed = catalog(&c)["devices"][0].clone();
+        assert!(prepare(&c, &manifest, "provider.update", &q).is_err());
+        let renamed = catalog(&c, manifest.clone())["devices"][0].clone();
         assert_eq!(renamed["uid"], d["uid"]);
         assert_eq!(renamed["id"], "record");
         assert_eq!(renamed["limiter"], true);
         assert_eq!(renamed["values"]["input_only"], true);
         create["values"] = json!({"name":"record"});
         assert_eq!(
-            prepare(&c, "provider.create", &create).unwrap().1["id"],
+            prepare(&c, &manifest, "provider.create", &create)
+                .unwrap()
+                .1["id"],
             "record-2"
         );
         q["revision"] = renamed["revision"].clone();
@@ -187,7 +181,7 @@ mod tests {
             json!({"limiter":1}),
         ] {
             q["values"] = invalid;
-            assert!(prepare(&c, "provider.update", &q).is_err());
+            assert!(prepare(&c, &manifest, "provider.update", &q).is_err());
         }
         q["values"] = json!({});
         let file = root.join("virtual.toml");
@@ -205,6 +199,6 @@ mod tests {
         assert!(c.virtual_devices.is_empty());
         edit(&mut c, "provider.create", &create).unwrap();
         q["revision"] = json!(revision(&c));
-        assert!(prepare(&c, "provider.remove", &q).is_err());
+        assert!(prepare(&c, &manifest, "provider.remove", &q).is_err());
     }
 }

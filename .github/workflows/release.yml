@@ -119,8 +119,9 @@ jobs:
           if [ "$RUNNER_OS" = macOS ]; then
             check=$(mktemp -d)
             tar xzf audiorouter-${{ matrix.target }}.tar.gz -C "$check"
-            cmp scripts/install-driver.sh "$check/scripts/install-driver.sh"
-            "$check/scripts/install-driver.sh" --verify-only
+            test ! -e "$check/AudioRouter.driver"
+            test ! -e "$check/VirtualMix.driver"
+            test ! -e "$check/VirtualMix.app"
             test ! -e "$check/AppCapture.app"
             test ! -e "$check/AppCapture.driver"
           fi

@@ -17,13 +17,8 @@ zip="$temp/AudioRouter-macos-arm64.zip"
 ditto -c -k --keepParent --noextattr "$stage" "$zip"
 ditto -x -k "$zip" "$temp/check"
 expanded="$temp/check/AudioRouter"
-test -f "$expanded/scripts/require-developer-id"
-cmp scripts/install-driver.sh "$expanded/scripts/install-driver.sh"
-"$expanded/scripts/install-driver.sh" --audiorouter --verify-only
-for item in AudioRouter.app AudioRouter.driver; do
-    diff -qr "$stage/$item" "$expanded/$item"
-    codesign --verify --deep --strict --all-architectures "$expanded/$item"
-done
+diff -qr "$stage/AudioRouter.app" "$expanded/AudioRouter.app"
+codesign --verify --deep --strict --all-architectures "$expanded/AudioRouter.app"
 xcrun notarytool submit "$zip" --keychain-profile "$profile" --wait --output-format plist > "$temp/notary.plist"
 plutil -p "$temp/notary.plist"
 test "$(plutil -extract status raw "$temp/notary.plist")" = Accepted

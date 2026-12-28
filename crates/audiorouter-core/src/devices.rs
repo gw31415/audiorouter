@@ -381,7 +381,7 @@ pub fn resolve_with_sources(
             |id| d.id().is_ok_and(|key| key.to_string() == id),
         )) && (!plan.config.virtual_devices.iter().any(|v| v.name == name)
             || d.id()
-                .is_ok_and(|uid| uid.id().starts_with("dev.amas.audiorouter.")))
+                .is_ok_and(|uid| uid.id().starts_with("dev.amas.virtualmix.")))
     };
     let sample_rate = plan.config.engine.sample_rate;
 
@@ -674,7 +674,7 @@ pub fn is_virtual_mic(device: &Device) -> bool {
     cfg!(target_os = "macos")
         && device
             .id()
-            .is_ok_and(|id| id.id().starts_with("dev.amas.audiorouter."))
+            .is_ok_and(|id| id.id().starts_with("dev.amas.virtualmix."))
         && !device.supports_output()
         && device.supports_input()
 }

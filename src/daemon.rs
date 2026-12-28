@@ -2357,7 +2357,7 @@ impl Controller {
                 #[cfg(not(target_os = "macos"))]
                 let available = false;
                 return Ok(
-                    json!({"supported":cfg!(target_os="macos"),"available":available,"protocol":"arv2","install_requires_admin":true,"install_command":"scripts/install-driver.sh"}),
+                    json!({"supported":cfg!(target_os="macos"),"available":available,"protocol":"arv2","install_requires_admin":true,"provider":"VirtualMix","install_url":"https://github.com/gw31415/virtualmix"}),
                 );
             }
             "processor.get" => return self.processor(a),
@@ -3221,7 +3221,7 @@ mod safety_tests {
         c.devices = policy::with_system_devices(&json!({"all":[
             {"id":"mic","name":"MacBook Airのマイク","uid":"BuiltInMic","maxInputChannels":1},
             {"id":"fx","name":"Koe","uid":"Koe_UID","maxInputChannels":1,"maxOutputChannels":1},
-            {"id":"mix","uid":"dev.amas.audiorouter.mix","maxOutputChannels":2}
+            {"id":"mix","uid":"dev.amas.virtualmix.mix","maxOutputChannels":2}
         ]}));
         c.manual = Some(json!({"routes":[
             {"from":"mic","to":"fx","from_channels":[1],"to_channels":[1],"gain_db":-3.0},
@@ -3355,7 +3355,7 @@ mod safety_tests {
         let mut c = Controller::new(dir.path().to_owned()).unwrap();
         c.devices = policy::with_system_devices(&json!({"all":[
             {"id":"a","uid":"Koe_UID","maxInputChannels":1,"maxOutputChannels":2,"isDefaultInput":true},
-            {"id":"b","uid":"dev.amas.audiorouter.mix","maxInputChannels":2,"maxOutputChannels":2}
+            {"id":"b","uid":"dev.amas.virtualmix.mix","maxInputChannels":2,"maxOutputChannels":2}
         ]}));
         let graph = json!({"routes":[
             {"from":"id:system:input","to":"b","from_channels":[1],"to_channels":[1]},
@@ -3378,11 +3378,11 @@ mod safety_tests {
         })).unwrap();
         let config = validate_config(config).unwrap().config;
         let mut published = Publication::default();
-        published.insert("player".into(), "dev.amas.audiorouter.read".into());
-        published.insert("mix".into(), "dev.amas.audiorouter.write".into());
+        published.insert("player".into(), "dev.amas.virtualmix.read".into());
+        published.insert("mix".into(), "dev.amas.virtualmix.write".into());
         let mut inv = json!({
-            "inputs":[{"id":"other","name":"player","uid":"unowned"},{"id":"a","name":"player","uid":"dev.amas.audiorouter.read"}],
-            "outputs":[{"id":"b","name":"mix","uid":"dev.amas.audiorouter.write"}]
+            "inputs":[{"id":"other","name":"player","uid":"unowned"},{"id":"a","name":"player","uid":"dev.amas.virtualmix.read"}],
+            "outputs":[{"id":"b","name":"mix","uid":"dev.amas.virtualmix.write"}]
         });
         let mut physical = config.clone();
         physical.virtual_devices.retain(|v| v.name != "player");
@@ -4142,7 +4142,7 @@ channels=2
     fn reject_virtual_cycles_without_rejecting_duplex_headsets() {
         let inventory = json!({"all":[
             {"id":"a","uid":"Koe_UID"},
-            {"id":"b","uid":"dev.amas.audiorouter.123"},
+            {"id":"b","uid":"dev.amas.virtualmix.123"},
             {"id":"h","uid":"headset","name":"Koe","physical":true,"maxInputChannels":1,"maxOutputChannels":2},
             {"id":"v","uid":"org.example.duplex","physical":false,"maxInputChannels":2,"maxOutputChannels":2}
         ]});

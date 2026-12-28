@@ -69,7 +69,7 @@ On Apple Silicon, install each app and its driver separately with
 `brew install --cask gw31415/tap/audiorouter` and
 `brew install --cask gw31415/tap/appcapture`.
 
-The macOS release tarballs contain AudioRouter.app and AudioRouter.driver.
+The macOS release tarballs contain AudioRouter.app without a HAL driver.
 Use the Developer ID signed distribution for integration with external providers.
 The top-level `audiorouter` and `audiorouter-dashboard`
 commands are relative links into that bundle. Keep the extracted directory
@@ -110,9 +110,9 @@ capture device fails.
 
 ## Optional macOS components
 
-From the source tree or extracted macOS archive, run
+From the [VirtualMix](https://github.com/gw31415/virtualmix) source tree or extracted VirtualMix archive, run
 `scripts/install-driver.sh --verify-only` as the login user to check
-AudioRouter.driver. Omit `--verify-only` to install it. Installation requires
+VirtualMix.driver. Omit `--verify-only` to install it. Installation requires
 administrator access and restarts Core Audio if the driver changes. Manage mixes with
 `audiorouter virtual list`, `audiorouter virtual create Stream --channels 2`
 and `audiorouter virtual remove Stream`.

@@ -194,7 +194,7 @@ pub(super) fn restore(model: &Model, inventory: &Value, s: &mut Value) -> Result
                 {
                     let uid = device["uid"].as_str().unwrap_or("");
                     let loopback = uid
-                        .strip_prefix("dev.amas.audiorouter.")
+                        .strip_prefix("dev.amas.virtualmix.")
                         .is_some_and(|uuid| {
                             uuid.len() == 32 && uuid.bytes().all(|b| b.is_ascii_hexdigit())
                         });

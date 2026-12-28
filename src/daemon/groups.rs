@@ -293,8 +293,8 @@ mod tests {
         let inv = policy::with_system_devices(&json!({"all":[
             {"id":"app","uid":uid,"maxInputChannels":2},
             {"id":"voice","uid":"Koe_UID","maxInputChannels":2},
-            {"id":"mix","uid":"dev.amas.audiorouter.mix","maxInputChannels":2,"maxOutputChannels":2},
-            {"id":"bus","uid":"dev.amas.audiorouter.bus","maxInputChannels":2,"maxOutputChannels":2}
+            {"id":"mix","uid":"dev.amas.virtualmix.mix","maxInputChannels":2,"maxOutputChannels":2},
+            {"id":"bus","uid":"dev.amas.virtualmix.bus","maxInputChannels":2,"maxOutputChannels":2}
         ]}));
         let pairs = vec![
             (0, ("voice".into(), "mix".into())),
@@ -305,8 +305,8 @@ mod tests {
         assert_eq!(
             next[uid],
             BTreeSet::from([
-                "dev.amas.audiorouter.mix".into(),
-                "dev.amas.audiorouter.bus".into()
+                "dev.amas.virtualmix.mix".into(),
+                "dev.amas.virtualmix.bus".into()
             ])
         );
         assert!(
@@ -316,7 +316,7 @@ mod tests {
         );
         assert_eq!(
             protection(&inv, &pairs, &BTreeSet::from([1])).unwrap()[uid],
-            BTreeSet::from(["dev.amas.audiorouter.mix".into()])
+            BTreeSet::from(["dev.amas.virtualmix.mix".into()])
         );
     }
 
@@ -451,7 +451,7 @@ mod tests {
         c.devices = policy::with_system_devices(&json!({"all":[
             {"id":"app","name":"Music","uid":uid,"maxInputChannels":2},
             {"id":"voice","uid":"Koe_UID","maxInputChannels":2},
-            {"id":"mix","uid":"dev.amas.audiorouter.mix","maxInputChannels":2,"maxOutputChannels":2,"isDefaultOutput":true}
+            {"id":"mix","uid":"dev.amas.virtualmix.mix","maxInputChannels":2,"maxOutputChannels":2,"isDefaultOutput":true}
         ]}));
         assert!(endpoint(&c.devices, "Music", true).is_err());
         let config: Config = serde_json::from_value(
@@ -470,7 +470,7 @@ mod tests {
                 args["downstream"]["dev.amas.appcapture.00000000000000000000000000000001"]
                     .as_array()
                     .unwrap()
-                    .contains(&json!("dev.amas.audiorouter.mix"))
+                    .contains(&json!("dev.amas.virtualmix.mix"))
             );
             Ok(json!({}))
         });

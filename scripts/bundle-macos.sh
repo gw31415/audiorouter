@@ -1,5 +1,5 @@
 #!/bin/sh
-# Assemble a development app from existing binaries. Sign only the embedded options library.
+# Assemble a development app from existing binaries.
 set -eu
 root=$(CDPATH="" cd "$(dirname "$0")/.." && pwd)
 if [ "$#" -gt 2 ]; then
@@ -68,6 +68,5 @@ cat > "$app/Contents/Info.plist" <<PLIST
 </dict>
 </plist>
 PLIST
-"$root/apps/virtual-device/build.sh" "$app"
 plutil -lint -s "$app/Contents/Info.plist"
 printf '%s\n' "$app"

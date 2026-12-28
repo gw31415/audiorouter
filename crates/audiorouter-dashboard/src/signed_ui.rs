@@ -36,7 +36,7 @@ fn valid(p: &Value) -> bool {
 pub(crate) fn allowed(p: &Value) -> bool {
     let (bundle, module) = match p["id"].as_str() {
         Some("dev.amas.koe") => ("Koe.app", "KoeUI"),
-        Some("dev.amas.audiorouter") => ("AudioRouter.app", "AudioRouterUI"),
+        Some("dev.amas.virtualmix") => ("VirtualMix.app", "VirtualMixUI"),
         Some("dev.amas.appcapture") => ("AppCapture.app", "AppCaptureUI"),
         _ => return false,
     };

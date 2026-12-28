@@ -1168,13 +1168,13 @@ mod tests {
 
     #[test]
     fn virtual_return_requires_verified_terminal_mix() {
-        let uid = "dev.amas.audiorouter.0123456789abcdef0123456789abcdef";
+        let uid = "dev.amas.virtualmix.0123456789abcdef0123456789abcdef";
         let driver = Some(crate::virtual_devices::BUNDLE_ID);
         let inputs = || {
             [
                 Some("mic"),
                 Some("Koe_UID"),
-                Some("dev.amas.audiorouter.tap.1"),
+                Some("dev.amas.virtualmix.tap.1"),
             ]
             .into_iter()
         };
@@ -1182,11 +1182,7 @@ mod tests {
         assert!(!terminal_mix(uid, Some("unrelated.driver"), inputs()));
         assert!(!terminal_mix(uid, None, inputs()));
         assert!(!terminal_mix("Koe_UID", driver, inputs()));
-        assert!(!terminal_mix(
-            "dev.amas.audiorouter.tap.1",
-            driver,
-            inputs()
-        ));
+        assert!(!terminal_mix("dev.amas.virtualmix.tap.1", driver, inputs()));
         assert!(!terminal_mix(uid, driver, inputs().chain([Some(uid)])));
         assert!(!terminal_mix(uid, driver, inputs().chain([None])));
     }

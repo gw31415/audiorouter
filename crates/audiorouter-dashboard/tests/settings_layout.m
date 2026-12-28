@@ -121,7 +121,7 @@ static void unexpectedEvent(void *token,const char *data) { assert(0); }
 #endif
 static void managerLayout(ARDeviceForm *manager, NSString *folder) {
     NSArray *key=@[@"app",@"line"];
-    NSDictionary *panel=@{@"uid":@"dev.amas.audiorouter.fixture",@"name":@"配信用ミックス",@"key":key,@"renameOp":@"provider.rename",@"nameBytes":@127,@"republish":@YES,
+    NSDictionary *panel=@{@"uid":@"dev.amas.virtualmix.fixture",@"name":@"配信用ミックス",@"key":key,@"renameOp":@"provider.rename",@"nameBytes":@127,@"republish":@YES,
         @"title":@"仮想デバイス",@"source":@"AudioRouter",@"inputs":@2,@"outputs":@2,
         @"status":@"接続済み",@"hasSettings":@YES,@"panel":@YES,@"panelSize":@[@364,@238],@"managerSize":@[@320,@160],@"remove":@YES,@"revision":@4};
     NSDictionary *mic=@{@"uid":@"microphone",@"name":@"MacBook Proのマイク",@"key":@[@"",@"connected"],
@@ -210,8 +210,8 @@ static void managerLayout(ARDeviceForm *manager, NSString *folder) {
     void *handle=audio_device_ui_create_v1((__bridge void *)manager.panelContainer,[panel[@"uid"] UTF8String],unexpectedEvent,NULL);
     assert(handle);
     ARManagerBind((__bridge void *)manager.panelContainer,handle,audio_device_ui_frame_v1);
-    audio_device_ui_update_v1(handle,"{\"presentation\":\"manager\",\"provider_id\":\"dev.amas.audiorouter\",\"uid\":\"dev.amas.audiorouter.fixture\","
-        "\"revision\":4,\"processor_id\":null,\"busy\":false,\"device\":{\"uid\":\"dev.amas.audiorouter.fixture\","
+    audio_device_ui_update_v1(handle,"{\"presentation\":\"manager\",\"provider_id\":\"dev.amas.virtualmix\",\"uid\":\"dev.amas.virtualmix.fixture\","
+        "\"revision\":4,\"processor_id\":null,\"busy\":false,\"device\":{\"uid\":\"dev.amas.virtualmix.fixture\","
         "\"revision\":4,\"name\":\"配信用ミックス\",\"id\":\"stream-mix\",\"channels\":2,\"low_latency\":true,\"limiter\":false}}");
     NSView *original=manager.panelContainer;
     manager.search.stringValue=@"配信";

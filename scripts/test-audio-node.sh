@@ -18,5 +18,3 @@ for fixture in host_layout settings_layout preset_layout route_actions; do
         "crates/audiorouter-dashboard/tests/$fixture.m" -o "$tmp/$fixture"
     "$tmp/$fixture"
 done
-CODE_SIGN_IDENTITY=- driver/test.sh
-apps/virtual-device/test.sh

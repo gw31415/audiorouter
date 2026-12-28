@@ -77,9 +77,9 @@ static void setup(Target *target, const char *path, const char *name) {
     void *bundle = dlopen(path, RTLD_NOW | RTLD_LOCAL);
     if (!bundle)
         errx(1, "%s", dlerror());
-    bool router = !strcmp(name, "AudioRouter");
+    bool router = !strcmp(name, "VirtualMix");
     void *(*factory)(CFAllocatorRef, CFUUIDRef) =
-        dlsym(bundle, router ? "AudioRouterDriverFactory" : "BlackHole_Create");
+        dlsym(bundle, router ? "VirtualMixDriverFactory" : "BlackHole_Create");
     if (!factory)
         errx(1, "%s", dlerror());
     Driver driver = factory(NULL, kAudioServerPlugInTypeUUID);
@@ -236,7 +236,7 @@ static void mixed_schedule(Target *target, unsigned w, unsigned r) {
         unsigned adv = 0;
         while (adv <= 2 * MaxFrames && src[2 * (off + adv)] != dst[0])
             ++adv;
-        bool router = !strcmp(target->name, "AudioRouter");
+        bool router = !strcmp(target->name, "VirtualMix");
         if ((router && !adv) || adv > 2 * MaxFrames ||
             memcmp(src + 2 * (off + adv), dst, 8 * (read - off)))
             errx(1, "%s error %u:%u phase %u", target->name, w, r, off);

@@ -41,17 +41,9 @@ codesign --force --options runtime "$timestamp" --sign "$identity" \
     --entitlements scripts/audiorouter.entitlements "$menu"
 codesign --display --xml --entitlements - "$menu" > "$temp/menu-entitlements.plist"
 test "$(/usr/libexec/PlistBuddy -c 'Print :com.apple.security.device.audio-input' "$temp/menu-entitlements.plist")" = true
-for item in AudioRouter.app AudioRouter.driver; do
-    codesign --force --options runtime "$timestamp" --sign "$identity" "$stage/$item"
-    codesign --verify --strict "$stage/$item"
-done
-touch "$stage/scripts/require-developer-id"
-"$stage/scripts/install-driver.sh" --verify-only
-codesign --verify --strict --all-architectures \
-        -R='anchor apple generic and certificate leaf[subject.OU] = "P5X9736J6B" and certificate leaf[field.1.2.840.113635.100.6.1.13] exists' \
-        "$stage/AudioRouter.driver"
+codesign --force --options runtime "$timestamp" --sign "$identity" "$stage/AudioRouter.app"
+codesign --verify --strict "$stage/AudioRouter.app"
 codesign --verify --deep --strict "$stage/AudioRouter.app"
-apps/virtual-device/verify.sh "$stage/AudioRouter.app" --developer-id
 codesign --verify --strict -R='anchor apple generic and certificate leaf[subject.OU] = "P5X9736J6B" and identifier "dev.amas.audiorouter.menu"' "$menu"
 test "$("$menu/Contents/MacOS/AudioRouterMenu" --version)" = "audiorouter $version"
 codesign --display --xml --entitlements - "$daemon" > "$temp/daemon-entitlements.plist"

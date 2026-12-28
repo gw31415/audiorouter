@@ -81,11 +81,13 @@ pub(crate) fn verify_declaration(
     }
     let driver = v["driver"].as_str()?;
     let official = match id.as_str() {
-        "dev.amas.audiorouter" => {
+        "dev.amas.virtualmix" => {
             signer == TEAM
-                && driver == "dev.amas.audiorouter.driver"
+                && driver == "dev.amas.virtualmix.driver"
                 && v["transport"] == "builtin"
-                && app.file_name()? == "AudioRouter.app"
+                && v["kinds"][0]["id"] == "virtual"
+                && v["kinds"][0]["uidPrefix"] == crate::virtual_devices::UID_PREFIX
+                && app.file_name()? == "VirtualMix.app"
         }
         EFFECT_ID => {
             signer == TEAM
@@ -155,7 +157,7 @@ pub(crate) fn panel_role(p: &Value) -> bool {
     let (bundle, module) = match p["id"].as_str() {
         Some(EFFECT_ID) => (EFFECT_APP, "KoeUI"),
         Some("dev.amas.appcapture") => ("AppCapture.app", "AppCaptureUI"),
-        Some("dev.amas.audiorouter") => ("AudioRouter.app", "AudioRouterUI"),
+        Some("dev.amas.virtualmix") => ("VirtualMix.app", "VirtualMixUI"),
         _ => return false,
     };
     let m = &p["panelInfo"];
@@ -344,6 +346,22 @@ fn control_fields(manifest: &Dict) -> Option<Value> {
 mod tests {
     use super::*;
     use objc2_core_foundation::CFArray;
+
+    #[test]
+    #[ignore = "requires a staged Developer ID signed VirtualMix distribution"]
+    fn staged_virtualmix() {
+        let root = PathBuf::from(std::env::var_os("VIRTUALMIX_STAGE").unwrap());
+        let mut p = verify_declaration(
+            &root.join("VirtualMix.app"),
+            std::iter::once(root.join("VirtualMix.driver")),
+        )
+        .unwrap();
+        let fixture: Value =
+            serde_json::from_str(include_str!("../../protocol/VirtualMix.fixture.json")).unwrap();
+        assert_eq!(p["kinds"], fixture["kinds"]);
+        p["appPath"] = json!("/Applications/VirtualMix.app");
+        assert!(panel_role(&p));
+    }
 
     #[test]
     fn control_fixture_requires_exact_identity_and_preserves_wire_order() {

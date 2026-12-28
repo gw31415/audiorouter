@@ -9,7 +9,7 @@ identities for each native role.
 
 | App | Provider ID | HAL bundle | Device |
 | --- | --- | --- | --- |
-| AudioRouter | `dev.amas.audiorouter` | AudioRouter.driver | Built-in virtual mixes |
+| VirtualMix | `dev.amas.virtualmix` | VirtualMix.driver | Virtual mixes |
 | AppCapture | `dev.amas.appcapture` | AppCapture.driver | Named 48 kHz stereo inputs, zero output channels |
 | Koe (separate distribution) | `dev.amas.koe` | Koe.driver | Fixed processor, UID `Koe_UID` |
 
@@ -68,15 +68,13 @@ scripts/test-audio-node.sh
 APP_VERSION="$(awk -F'"' '/^version = / {print $2; exit}' Cargo.toml)" cargo build --workspace --release --locked
 stage="$(mktemp -d)/AudioRouter"
 scripts/stage-cask.sh "$stage"
-"$stage/scripts/install-driver.sh" --verify-only
 ```
 
 The stage signs the nested CLI as `audiorouter` and
 `AudioRouter.app/Contents/Helpers/AudioRouterMenu.app` as
 `dev.amas.audiorouter.menu` before sealing the dashboard. Both receive
 the audio-input entitlement. In a normal bundled GUI session the menu
-process owns the service and status icon. Staging checks AudioRouter.app and
-AudioRouter.driver without installing them. To test interoperability with
+process owns the service and status icon. Staging checks AudioRouter.app without installing it. To test interoperability with
 an independently built, signed AppCapture distribution, run
 
 ```sh
@@ -95,11 +93,15 @@ the separate signed tests. OS prompts, real readers and latency require
 AudioRouter distribution, verifies the extracted ZIP and submits it for
 notarization. Use the SHA-256 of the final accepted
 `target/AudioRouter-macos-arm64.zip`. The external cask must install
-`AudioRouter.app` and `AudioRouter.driver` from `AudioRouter/`, set the
-driver to root:wheel, then restart Core Audio. Keep the CLI links and
+`AudioRouter.app` from `AudioRouter/`. Keep the CLI links and
 completions. Quit the app and stop older services before upgrading.
 Installation must leave app launch and OS permission prompts to the user.
-The installer handles AudioRouter.driver only.
+VirtualMix ships its app, panel and HAL driver separately. To check the signed
+distribution without installing it, run:
+
+```sh
+VIRTUALMIX_STAGE=../virtualmix/build/VirtualMix cargo test --locked --bin audiorouter staged_virtualmix -- --ignored
+```
 
 AppCapture has its own archive. `scripts/package.sh` in the AppCapture
 repository tests, signs and notarizes `AppCapture/` into

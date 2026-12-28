@@ -772,13 +772,11 @@ pub(super) fn list(c: &Controller) -> (Vec<Value>, bool) {
         let r = registry();
         (r.entries.clone(), r.scanning || r.last.is_none())
     };
-    let mut result = vec![builtin::catalog(c)];
+    let mut result = Vec::new();
     for mut p in entries {
         match p["transport"].as_str() {
             Some("builtin") => {
-                for key in ["appPath", "teamID", "panel", "panelInfo"] {
-                    result[0][key] = p[key].clone();
-                }
+                result.insert(0, builtin::catalog(c, p));
                 continue;
             }
             Some("service") => {
@@ -1088,7 +1086,7 @@ pub(super) fn command(c: &mut Controller, op: &str, a: &Value) -> Result<Value> 
                 "conflict: device unavailable"
             );
         }
-        return builtin::command(c, op, a);
+        return builtin::command(c, p, op, a);
     }
     let job = prepare(p, action, a)?;
     match p["transport"].as_str() {

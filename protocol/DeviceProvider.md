@@ -25,7 +25,7 @@ A missing or incompatible panel does not remove the audio endpoint.
 
 See [third-party example](tests/device-provider.json),
 [fixed-format inputs](https://github.com/gw31415/appcapture/blob/main/AudioRouterDeviceProvider.json)
-and [mixes](../apps/virtual-device/AudioRouterDeviceProvider.json).
+and [mixes](VirtualMix.fixture.json).
 The example digest is a placeholder for a signed helper.
 
 ## Declaration and host requests

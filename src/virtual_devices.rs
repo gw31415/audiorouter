@@ -30,7 +30,7 @@ pub fn published_ids(dir: &Path, root: &Path) -> AnyResult<BTreeMap<String, Stri
 
 pub(crate) use audiorouter::virtual_config::valid_id;
 
-pub const UID_PREFIX: &str = "dev.amas.audiorouter.";
+pub const UID_PREFIX: &str = "dev.amas.virtualmix.";
 #[derive(Clone, Serialize, Deserialize, Default)]
 pub struct Registry {
     owner: [u8; 8],
@@ -194,7 +194,7 @@ mod mac {
     use std::ptr::{NonNull, null};
     use std::time::{Duration, Instant};
 
-    pub const BUNDLE_ID: &str = "dev.amas.audiorouter.driver";
+    pub const BUNDLE_ID: &str = "dev.amas.virtualmix.driver";
 
     const LIST: u32 = u32::from_be_bytes(*b"arv2");
     const RECORD: usize = 160;
@@ -203,7 +203,7 @@ mod mac {
     const INPUT_ONLY: u32 = 1 << 30;
     const MAX: usize = 32;
     type Owner = [u8; 8];
-    const INSTALL: &str = "AudioRouter.driver unavailable. Install the macOS driver with scripts/install-driver.sh before using [[virtual_devices]].";
+    const INSTALL: &str = "VirtualMix.driver unavailable. Install VirtualMix from https://github.com/gw31415/virtualmix before using [[virtual_devices]].";
 
     pub fn installed() -> bool {
         plugin().is_some()
@@ -256,7 +256,7 @@ mod mac {
 
     fn previous(key: Owner, table: &[u8]) -> Result<Vec<u8>, AppError> {
         if !table.len().is_multiple_of(RECORD) || table.len() > MAX * RECORD {
-            return Err(AppError::runtime("invalid AudioRouter.driver response"));
+            return Err(AppError::runtime("invalid VirtualMix.driver response"));
         }
         let mut bytes = key.to_vec();
         for record in table
@@ -289,7 +289,7 @@ mod mac {
             Ok(())
         } else {
             Err(AppError::runtime(format!(
-                "AudioRouter.driver rejected the update ({status:#x}). Check for duplicate names, busy format changes or the {MAX}-device limit."
+                "VirtualMix.driver rejected the update ({status:#x}). Check for duplicate names, busy format changes or the {MAX}-device limit."
             )))
         }
     }
@@ -329,7 +329,7 @@ mod mac {
         };
         let key = path.owner;
         let table = data_property(id, LIST, MAX * RECORD)
-            .ok_or_else(|| AppError::runtime("cannot read AudioRouter.driver device list"))?;
+            .ok_or_else(|| AppError::runtime("cannot read VirtualMix.driver device list"))?;
         let old = previous(key, &table)?;
         let new = packet(path, plan)?;
         if old == new && devices.is_empty() {

@@ -87,13 +87,13 @@ mod tests {
     use super::mac::*;
     #[test]
     fn unrelated_devices_cannot_claim_official_roles() {
-        let uid = "dev.amas.audiorouter.0123456789abcdef0123456789abcdef";
+        let uid = "dev.amas.virtualmix.0123456789abcdef0123456789abcdef";
         assert!(fixed_effect("Koe_UID", EFFECT_DRIVER));
         assert!(!fixed_effect("Koe_UID", "org.example.driver"));
         assert!(!fixed_effect("org.example.mic", EFFECT_DRIVER));
         assert!(!builtin_mix(uid, EFFECT_DRIVER));
         assert!(!builtin_mix(
-            "dev.amas.audiorouter.tap.1",
+            "dev.amas.virtualmix.tap.1",
             crate::virtual_devices::BUNDLE_ID
         ));
         assert!(!builtin_mix("Koe_UID", crate::virtual_devices::BUNDLE_ID));

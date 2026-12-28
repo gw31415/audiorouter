@@ -246,7 +246,7 @@ int main(int argc, char **argv) {
     if ((argc == 3 && !strcmp(argv[1], "idle")) || (argc == 4 && !strcmp(argv[1], "restore"))) {
         Probe *p = &probe;
         if (strcmp(argv[2], "blackhole") &&
-            (strncmp(argv[2], "dev.amas.audiorouter.", 21) || !getenv("AR_BENCH_UID") || strcmp(argv[2], getenv("AR_BENCH_UID"))))
+            (strncmp(argv[2], "dev.amas.virtualmix.", 20) || !getenv("AR_BENCH_UID") || strcmp(argv[2], getenv("AR_BENCH_UID"))))
             return 2;
         p->id = !strcmp(argv[2], "blackhole") ? blackhole() : find_uid(argv[2]);
         UInt32 busy;
@@ -263,7 +263,7 @@ int main(int argc, char **argv) {
     }
     if (argc != 6 || (strcmp(argv[1], "writer") && strcmp(argv[1], "reader")) ||
         (strcmp(argv[2], "blackhole") &&
-         (strncmp(argv[2], "dev.amas.audiorouter.", 21) || !getenv("AR_BENCH_UID") || strcmp(argv[2], getenv("AR_BENCH_UID")))) ||
+         (strncmp(argv[2], "dev.amas.virtualmix.", 20) || !getenv("AR_BENCH_UID") || strcmp(argv[2], getenv("AR_BENCH_UID")))) ||
         (strcmp(argv[5], "0") && strcmp(argv[5], "1")))
         return 2;
     Probe *p = &probe;
