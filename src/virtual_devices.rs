@@ -1064,6 +1064,7 @@ pub(crate) mod publication {
             let mut registry = Registry::default();
             registry.reconcile_file(&file.virtual_devices).unwrap();
             let config = crate::config::Config {
+                output_fx: Default::default(),
                 engine: file.engine,
                 devices: vec![],
                 routes: vec![],

@@ -903,6 +903,7 @@ mod tests {
             ("other", "sink"),
         ];
         let config = crate::Config {
+            output_fx: Default::default(),
             virtual_devices: vec![],
             engine: Default::default(),
             devices: vec![],

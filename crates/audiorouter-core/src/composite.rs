@@ -148,6 +148,7 @@ impl Definition {
             ("$out", (self.outputs[0].id.as_str(), "")),
         ]);
         let mut params = BTreeMap::new();
+        let mut gains = BTreeMap::new();
         for node in &self.nodes {
             let pair = match (
                 node.builtin.as_deref(),
@@ -159,6 +160,7 @@ impl Definition {
                         node.gain_db.is_some_and(|v| (-120.0..=24.0).contains(&v)),
                         "gain out of range"
                     );
+                    gains.insert(&node.id, node.gain_db.unwrap());
                     ("in", "out")
                 }
                 (Some("mix"), None, None) => ("in", "out"),
@@ -202,7 +204,7 @@ impl Definition {
                     && c.min.is_finite()
                     && c.max.is_finite()
                     && c.min < c.max
-                    && c.unit == "semitone",
+                    && matches!(c.unit.as_str(), "semitone" | "dB"),
                 "invalid control"
             );
             let val = values.get(&c.id).copied().unwrap_or(c.default);
@@ -215,6 +217,20 @@ impl Definition {
                     matches!(t.param, 1 | 2) && targets.insert((&t.node, t.param)),
                     "duplicate or invalid target"
                 );
+                let map = |x: f32| x * t.scale + t.offset;
+                if c.unit == "dB" {
+                    ensure!(
+                        t.param == 1
+                            && [c.min, c.max, val]
+                                .into_iter()
+                                .all(|x| (-120.0..=24.0).contains(&map(x))),
+                        "gain control out of range"
+                    );
+                    *gains
+                        .get_mut(&t.node)
+                        .context("gain control requires a gain node")? = map(val);
+                    continue;
+                }
                 let param = params.get_mut(&t.node).context("unknown control target")?;
                 ensure!(
                     !self
@@ -300,7 +316,7 @@ impl Definition {
                 }
                 let (operation, delay) = if n.plugin.is_some() {
                     (Operation::Koe(params[&n.id]), KOE_DELAY)
-                } else if let Some(g) = n.gain_db {
+                } else if let Some(g) = gains.get(&n.id) {
                     (Operation::Gain(10f32.powf(g / 20.0)), 0)
                 } else {
                     (Operation::Mix, 0)

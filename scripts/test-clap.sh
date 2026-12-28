@@ -8,7 +8,7 @@ xcrun clang -std=c11 -Wall -Wextra -Werror -Isrc -Ivendor/clap/include \
 "$tmp/clap"
 cargo test --locked --profile "${AR_TEST_PROFILE:-test}" --bin audiorouter
 cargo test --locked --profile "${AR_TEST_PROFILE:-test}" -p audiorouter-dashboard --bin audiorouter-dashboard
-for fixture in host_layout settings_layout preset_layout route_actions; do
+for fixture in host_layout settings_layout preset_layout route_actions library_layout; do
     xcrun clang -fobjc-arc -fblocks -framework AppKit -Iprotocol/include \
         "crates/audiorouter-dashboard/tests/$fixture.m" -o "$tmp/$fixture"
     "$tmp/$fixture"

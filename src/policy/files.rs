@@ -134,6 +134,17 @@ fn verify(root: &Path, name: &str, expected: &str) -> Result<()> {
 pub fn put(root: &Path, name: &str, src: &str, expected: Option<&str>) -> Result<()> {
     let p = path(root, name)?;
     ensure!(src.len() <= 512 * 1024, "file too large");
+    if name.starts_with("composites/") {
+        let d = crate::library::parse(src)?;
+        ensure!(
+            crate::library::path(&d) == name,
+            "composite filename must match ID and revision"
+        );
+        ensure!(
+            expected.is_none(),
+            "conflict: save a new revision instead of replacing a definition"
+        );
+    }
     let tmp = prepare(&p, src.as_bytes())?;
     if let Some(token) = expected {
         verify(root, name, token)?;
@@ -181,5 +192,45 @@ pub fn init(root: &Path) -> Result<()> {
             write(root, name, source, false)?
         }
     }
+    Ok(())
+}
+
+// A reference can be in an inactive preset, an accepted snapshot, a saved
+// scene, or a live edit which has not yet been committed to a scene.
+pub(super) fn allow_delete(root: &Path, name: &str, model: &Model, snapshot: &Value) -> Result<()> {
+    if !name.starts_with("composites/") {
+        return Ok(());
+    }
+    let disk = collect(root)?;
+    let mut hashes = vec![hash(disk.get(name).context("missing composite")?)];
+    if let Some(accepted) = model.files.get(name) {
+        hashes.push(hash(accepted))
+    }
+    for (file, source) in disk.iter().chain(&model.files) {
+        if file != name && hashes.iter().any(|h| source.contains(h)) {
+            bail!("conflict: definition used by {file}");
+        }
+    }
+    let edits = serde_json::to_string(&model.fx)?;
+    ensure!(
+        !hashes.iter().any(|h| edits.contains(h)),
+        "conflict: definition in use by live edits"
+    );
+    let in_use = |fx: &Value| {
+        let d = &fx["definition"];
+        d["id"]
+            .as_str()
+            .is_some_and(|id| format!("composites/{id}-{}.toml", d["revision"]) == name)
+    };
+    let g = &snapshot["graph"];
+    ensure!(
+        !g["routes"]
+            .as_array()
+            .is_some_and(|rs| rs.iter().any(|r| in_use(&r["composite"])))
+            && !g["output_fx"]
+                .as_object()
+                .is_some_and(|fx| fx.values().any(in_use)),
+        "conflict: definition still active"
+    );
     Ok(())
 }

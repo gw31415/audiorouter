@@ -55,6 +55,8 @@ pub(crate) fn hardware() {
     publish();
     gate.allowed.store(1, Ordering::Release);
     let mut input = InputState {
+        bank: None,
+        requires_bank: false,
         taps: vec![Tap {
             processor,
             session: 0,
@@ -78,6 +80,7 @@ pub(crate) fn hardware() {
         meters: StreamMeters::silent(&bank, 1),
     };
     let mut output = OutputState {
+        fx: None,
         alternates: vec![Alternate {
             index: 0,
             other: consumer,

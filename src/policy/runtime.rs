@@ -266,29 +266,17 @@ pub fn evaluate(model: &Model, inventory: &Value, patch: &Value, preview: bool) 
             let Some(fx) = route.get_mut("composite") else {
                 continue;
             };
-            let reference = &fx["ref"];
-            let key = format!(
-                "composites/{}-{}.toml",
-                text(reference, "id")?,
-                reference["revision"].as_u64().context("invalid revision")?
-            );
-            let src = model
-                .files
-                .get(&key)
-                .context("missing composite revision")?;
-            ensure!(
-                files::hash(src) == text(reference, "digest")?,
-                "composite digest mismatch"
-            );
-            expanded += src.len();
-            ensure!(expanded <= 1024 * 1024, "composite expansion too large");
-            let def: audiorouter_core::composite::Definition = toml::from_str(src)?;
-            let values = if fx["values"] == json!([]) {
-                json!({})
-            } else {
-                fx["values"].take()
-            };
-            *fx = json!({"id":text(fx,"id")?,"definition":def,"values":values});
+            expand(model, fx, &mut expanded)?;
+        }
+    }
+    if let Some(outputs) = out["graph"].get("output_fx").cloned() {
+        out["output_fx"] = outputs;
+        for fx in out["graph"]["output_fx"]
+            .as_object_mut()
+            .context("expected output FX table")?
+            .values_mut()
+        {
+            expand(model, fx, &mut expanded)?;
         }
     }
     let mut config: Config = serde_json::from_value(out["graph"].clone())?;
@@ -331,6 +319,134 @@ pub fn evaluate(model: &Model, inventory: &Value, patch: &Value, preview: bool) 
     out["roles"] = roles;
     out["selection"] = model.selection.clone();
     out["startup"] = model.startup.clone();
+    if let Some(scene) = out["scene"].as_str() {
+        let data = parse(
+            model
+                .files
+                .get(&scene_path(scene)?)
+                .context("missing scene")?,
+        )?;
+        if let Some(required) = data.get("required_output_fx") {
+            ensure!(
+                output_pins(&out)?.as_ref() == Some(required),
+                "conflict: scene output FX changed"
+            );
+        }
+    }
     overlay::restore(model, inventory, &mut out)?;
+    overlay::restore_fx(model, &mut out, &mut expanded)?;
     Ok(out)
+}
+
+pub(super) fn expand(model: &Model, fx: &mut Value, expanded: &mut usize) -> Result<()> {
+    let reference = &fx["ref"];
+    let key = format!(
+        "composites/{}-{}.toml",
+        text(reference, "id")?,
+        reference["revision"].as_u64().context("invalid revision")?
+    );
+    let src = model
+        .files
+        .get(&key)
+        .context("missing composite revision")?;
+    ensure!(
+        files::hash(src) == text(reference, "digest")?,
+        "composite digest mismatch"
+    );
+    *expanded += src.len();
+    ensure!(*expanded <= 1024 * 1024, "composite expansion too large");
+    let def: audiorouter_core::composite::Definition = toml::from_str(src)?;
+    let values = if fx["values"] == json!([]) {
+        json!({})
+    } else {
+        fx["values"].take()
+    };
+    *fx = json!({"id":text(fx,"id")?,"definition":def,"values":values});
+    Ok(())
+}
+
+// Scene parameters can still drive controls. Pin only the instance and source,
+// so changing a preset cannot silently turn a saved output into a dry one.
+pub(super) fn output_pins(snapshot: &Value) -> Result<Option<Value>> {
+    let Some(outputs) = snapshot["output_fx"].as_object() else {
+        return Ok(None);
+    };
+    let mut pins = json!({});
+    for (alias, instance) in outputs {
+        pins[alias] = json!({"id":text(instance,"id")?,"ref":instance["ref"]});
+    }
+    Ok((!outputs.is_empty()).then_some(pins))
+}
+
+// Clients send expanded configs. Persist only references to accepted sources,
+// the same shape consumed by the Luau evaluator and the static TOML loader.
+pub(super) fn static_preset(model: &Model, cfg: &Config) -> Result<String> {
+    let mut graph = json!(cfg);
+    let pin = |fx: &mut Value| -> Result<()> {
+        let definition = &fx["definition"];
+        let key = format!(
+            "composites/{}-{}.toml",
+            text(definition, "id")?,
+            definition["revision"]
+        );
+        let source = model
+            .files
+            .get(&key)
+            .context("missing accepted FX source")?;
+        let parsed: audiorouter_core::composite::Definition = toml::from_str(source)?;
+        ensure!(json!(parsed) == *definition, "conflict: changed FX source");
+        *fx = json!({"id":fx["id"],"ref":{"id":parsed.id,"revision":parsed.revision,"digest":files::hash(source)},"values":fx["values"]});
+        Ok(())
+    };
+    for row in graph["routes"].as_array_mut().unwrap() {
+        if let Some(fx) = row.get_mut("composite") {
+            pin(fx)?;
+        }
+    }
+    if let Some(outputs) = graph.get_mut("output_fx").and_then(Value::as_object_mut) {
+        for fx in outputs.values_mut() {
+            pin(fx)?;
+        }
+    }
+    let version = if cfg.output_fx.is_empty() { 1 } else { 2 };
+    Ok(toml::to_string_pretty(
+        &json!({"version":version,"graph":graph}),
+    )?)
+}
+
+// Legacy graph forms drop unknown fields. Structural FX changes must use an
+// explicit edit rather than silently replacing a processed cable with dry PCM.
+pub(super) fn retain_static_fx(old: &str, new: &str) -> Result<()> {
+    let old = parse(old)?;
+    let before = old.get("graph").unwrap_or(&old);
+    let new = parse(new)?;
+    let after = &new["graph"];
+    for (alias, fx) in before["output_fx"].as_object().into_iter().flatten() {
+        ensure!(
+            after["output_fx"][alias] == *fx,
+            "conflict: retain output FX on {alias}"
+        );
+    }
+    let mut matched = std::collections::BTreeSet::new();
+    for row in before["routes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|r| r["composite"].is_object())
+    {
+        let (index, _) = after["routes"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .enumerate()
+            .find(|(i, r)| {
+                !matched.contains(i)
+                    && r["from"] == row["from"]
+                    && r["to"] == row["to"]
+                    && r["composite"] == row["composite"]
+            })
+            .context("conflict: retain input FX")?;
+        matched.insert(index);
+    }
+    Ok(())
 }

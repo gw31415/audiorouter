@@ -3,6 +3,7 @@
 mod builtin;
 #[cfg(target_os = "macos")]
 mod control;
+mod effects;
 mod groups;
 pub(crate) mod providers;
 mod services;
@@ -78,6 +79,11 @@ const METHODS: &[&str] = &[
     "startup.get",
     "doctor",
     "capabilities",
+    "composite.inspect",
+    "composite.validate",
+    "instance.set",
+    "instance.reset",
+    "publication.bind",
     "schema",
     "service.status",
     "provider.ui_status",
@@ -153,6 +159,15 @@ pub fn operations() -> Vec<&'static str> {
 }
 fn describe(op: &str) -> Value {
     let args = match op {
+        "composite.inspect" => "id:string revision:integer",
+        "composite.validate" => "source:string values?:object",
+        "instance.set" => "id:string set:object",
+        "live.reset" => "reset_fx?:boolean",
+        "instance.reset" => "id:string",
+        "publication.bind" => "id:string uid:string index:integer from:string to:string",
+        "composite.apply" => {
+            "position:input|output index:integer from:string to:string instance?:string id?:string revision?:integer digest?:string values?:object remove?:boolean reset?:boolean inventory_generation?:integer selection_generation?:integer"
+        }
         "batch" => "operations:array selection_generation?:integer",
         "operation.wait" => "id:string stage?:accepted|applied|flowing",
         "config.use" => "id:path",
@@ -981,6 +996,12 @@ impl Controller {
                 devices: config.devices.clone(),
                 virtual_devices: config.virtual_devices.clone(),
                 routes: vec![r.clone()],
+                output_fx: config
+                    .output_fx
+                    .get(&r.to)
+                    .map(|fx| (r.to.clone(), fx.clone()))
+                    .into_iter()
+                    .collect(),
             };
             let reason = match self
                 .check_virtual_rate(&single)
@@ -1067,6 +1088,9 @@ impl Controller {
                 .filter(|(_, reason)| reason.is_null())
                 .map(|(route, _)| route.clone()),
         );
+        available
+            .output_fx
+            .retain(|alias, _| available.routes.iter().any(|r| &r.to == alias));
         Ok((available, groups))
     }
     fn check_virtual_rate(&self, config: &Config) -> Result<()> {
@@ -1133,6 +1157,11 @@ impl Controller {
                 continue;
             };
             let output = destinations.entry(id).or_insert_with(|| route.to.clone());
+            ensure!(
+                route.to == *output
+                    || (!c.output_fx.contains_key(output) && !c.output_fx.contains_key(&route.to)),
+                "ambiguous output FX: use one alias for a published device"
+            );
             route.to.clone_from(output);
         }
         for (id, alias) in destinations {
@@ -1362,6 +1391,7 @@ impl Controller {
                 refreshed = Instant::now();
             }
             if slow {
+                engine.retry_failed_fx();
                 #[cfg(target_os = "macos")]
                 {
                     #[cfg(feature = "route-profile")]
@@ -1698,7 +1728,7 @@ impl Controller {
                     args[field] = value.clone();
                 }
             }
-            self.command("graph.apply", &args)?;
+            self.execute_edit("graph.apply", &args, None, true)?;
         }
         Ok(json!({"id":id,"uid":uid,"disconnected":removed,"registered":true}))
     }
@@ -1867,6 +1897,7 @@ impl Controller {
             engine: file.engine.clone(),
             devices: vec![],
             routes: vec![],
+            output_fx: Default::default(),
             virtual_devices: devices.iter().map(|d| d.device.clone()).collect(),
         })
         .map_err(|e| anyhow::anyhow!(e.join("; ")))?;
@@ -2064,6 +2095,10 @@ impl Controller {
             s["key"],
             s["graph"]["devices"],
             s["graph"]["virtual_devices"],
+            s["graph"]["output_fx"].as_object().map(|map| map
+                .iter()
+                .map(|(alias, fx)| json!([alias, fx["id"], fx["definition"]]))
+                .collect::<Vec<_>>()),
             routes,
             processors
         ])
@@ -2075,17 +2110,36 @@ impl Controller {
             self.manual = None;
             return;
         }
-        let s = self.policy.snapshot();
-        for r in self.manual.as_mut().unwrap()["routes"]
-            .as_array_mut()
-            .unwrap()
-        {
+        Self::refresh_bindings(self.manual.as_mut().unwrap(), self.policy.snapshot());
+    }
+    fn refresh_bindings(manual: &mut Value, s: &Value) {
+        if let Some(outputs) = s["graph"].get("output_fx") {
+            manual["output_fx"] = outputs.clone();
+        } else {
+            manual.as_object_mut().unwrap().remove("output_fx");
+        }
+        for r in manual["routes"].as_array_mut().unwrap() {
+            if let Some(shared) = r["shared_from"].as_str() {
+                if let Some(i) = s["routes"].as_array().and_then(|rows| {
+                    rows.iter()
+                        .position(|row| row["id"] == shared && row["from"] == r["from"])
+                }) && let Some(fx) = s["graph"]["routes"][i].get("composite")
+                {
+                    r["composite"] = fx.clone();
+                } else {
+                    // Detaching a shared processor must never expose the dry microphone.
+                    r["mute"] = json!(true);
+                }
+                continue;
+            }
             if let Some((n, original)) = s["routes"]
                 .as_array()
                 .and_then(|list| list.iter().enumerate().find(|(_, v)| v["id"] == r["id"]))
             {
                 if let Some(fx) = s["graph"]["routes"][n].get("composite") {
                     r["composite"] = fx.clone();
+                } else {
+                    r.as_object_mut().unwrap().remove("composite");
                 }
                 for key in ["mute", "gain_db"] {
                     if original["bindings"][key].is_string() {
@@ -2120,6 +2174,13 @@ impl Controller {
     }
     fn prepare_edit(&self, graph: &mut Value) -> Result<Option<Value>> {
         let snap = self.policy.snapshot();
+        if self.graph()["output_fx"].is_object() || self.uses_policy() && snap["preset"].is_string()
+        {
+            ensure!(
+                graph["output_fx"] == self.graph()["output_fx"],
+                "conflict: use composite.apply for output FX"
+            );
+        }
         // A declared processor can own the menu with no live send.
         // Only a send present in the preset graph constrains cable edits.
         let has_send = |p: &Value| {
@@ -2166,9 +2227,11 @@ impl Controller {
                 .as_array()
                 .is_some_and(|v| !v.is_empty());
         let has_composite = self.uses_policy()
-            && snap["graph"]["routes"]
-                .as_array()
-                .is_some_and(|rows| rows.iter().any(|r| r["composite"].is_object()));
+            && (snap["graph"]["output_fx"].is_object()
+                || snap["fx"].is_object()
+                || snap["graph"]["routes"]
+                    .as_array()
+                    .is_some_and(|rows| rows.iter().any(|r| r["composite"].is_object())));
         if (!managed && !references_virtual && !has_composite)
             || (g.routes.is_empty() && (managed || g.virtual_devices.is_empty()))
         {
@@ -2205,15 +2268,28 @@ impl Controller {
                 }
                 r["id"] = orig["id"].clone();
                 r["bindings"] = orig["bindings"].clone();
+                if let Some(origin) = orig.get("shared_from") {
+                    r["shared_from"] = origin.clone();
+                }
             } else {
                 ensure!(
-                    r.get("composite").is_none()
-                        && !base.iter().enumerate().any(|(n, o)| !matched.contains(&n)
-                            && o["from"] == r["from"]
-                            && o["to"] == r["to"]
-                            && o["composite"].is_object()),
+                    !base.iter().enumerate().any(|(n, o)| !matched.contains(&n)
+                        && o["from"] == r["from"]
+                        && o["to"] == r["to"]
+                        && snap["graph"]["routes"][n]["composite"].is_object()),
                     "conflict: composite mismatch"
                 );
+                if let Some(fx) = r.get("composite") {
+                    let origin = base
+                        .iter()
+                        .enumerate()
+                        .find(|(n, orig)| {
+                            orig["from"] == r["from"]
+                                && snap["graph"]["routes"][*n].get("composite") == Some(fx)
+                        })
+                        .context("conflict: unknown shared input FX")?;
+                    r["shared_from"] = origin.1["id"].clone();
+                }
                 let mut id = format!("edit:{i}");
                 while base.iter().any(|r| r["id"] == id) {
                     id.push('_');
@@ -2249,6 +2325,17 @@ impl Controller {
         self.command_checked(op, a, None)
     }
     fn command_checked(&mut self, op: &str, a: &Value, expected: Option<&Value>) -> Result<Value> {
+        self.execute_edit(op, a, expected, false)
+    }
+    // Only disconnect_virtual may drop sends to an explicitly verified UID.
+    // An IPC argument must never be able to set this flag.
+    fn execute_edit(
+        &mut self,
+        op: &str,
+        a: &Value,
+        expected: Option<&Value>,
+        disconnecting: bool,
+    ) -> Result<Value> {
         ensure!(
             a.get("overlay").is_none(),
             "invalid_request: overlay is daemon-managed"
@@ -2271,7 +2358,10 @@ impl Controller {
         }
         let id = a["id"].as_str().unwrap_or("");
         // Check again when executing a plan. Device hotplug need not change revision.
-        if matches!(op, "route.add" | "route.remove" | "graph.apply") {
+        if matches!(
+            op,
+            "route.add" | "route.remove" | "graph.apply" | "composite.apply"
+        ) {
             ensure!(
                 self.draft.is_none(),
                 "conflict: apply or discard the pending routing draft first"
@@ -2279,7 +2369,12 @@ impl Controller {
         }
         if matches!(
             op,
-            "graph.apply" | "route.add" | "route.remove" | "route.set" | "route.draft_add"
+            "composite.apply"
+                | "graph.apply"
+                | "route.add"
+                | "route.remove"
+                | "route.set"
+                | "route.draft_add"
         ) {
             ensure!(
                 a.get("inventory_generation")
@@ -2292,6 +2387,24 @@ impl Controller {
                 ),
                 "conflict: stale selection"
             );
+        }
+        if op == "graph.apply" && !disconnecting {
+            // A full replacement from an older editor must never flatten a
+            // processed branch. Explicit route.remove remains available.
+            let rows = a["graph"]["routes"].as_array();
+            for old in self.graph()["routes"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|r| r["composite"].is_object())
+            {
+                ensure!(
+                    rows.is_some_and(|rows| rows.iter().any(|r| r["from"] == old["from"]
+                        && r["to"] == old["to"]
+                        && r["composite"] == old["composite"])),
+                    "conflict: retain input FX or explicitly remove its route"
+                );
+            }
         }
         if a["dry_run"] == true {
             ensure!(
@@ -2336,6 +2449,8 @@ impl Controller {
             }
             "status" | "doctor" => return Ok(self.status()),
             "schema" | "capabilities" => return Ok(schema()),
+            "composite.inspect" | "composite.validate" | "instance.set" | "instance.reset"
+            | "publication.bind" => return self.effect_command(op, a),
             "operation.wait" => return self.observe(id, a),
             "batch" => {
                 let ops = a["operations"]
@@ -2590,6 +2705,47 @@ impl Controller {
                         && r["mute"] != true
                 );
                 return Ok(r);
+            }
+            "composite.apply" => {
+                let mut args = a.clone();
+                let i = a["index"].as_u64().context("expected route index")? as usize;
+                let rows = self.routes();
+                let row = rows.get(i).context("unknown route")?;
+                ensure!(
+                    row["from"] == a["from"] && row["to"] == a["to"],
+                    "conflict: stale route"
+                );
+                if self.uses_policy() && self.policy.snapshot()["key"].is_string() {
+                    let index = self.policy.snapshot()["routes"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .position(|r| r["id"] == row["id"])
+                        .context("save the new cable to a scene and apply it before adding FX")?;
+                    args["index"] = json!(index);
+                    let mut policy = self.policy.clone();
+                    policy.call(op, &args).map_err(anyhow::Error::msg)?;
+                    if self.overlay.is_some() {
+                        let mut graph = self.graph().clone();
+                        for route in graph["routes"].as_array().unwrap() {
+                            if let Some(shared) = route["shared_from"].as_str() {
+                                ensure!(policy.snapshot()["routes"].as_array().unwrap().iter().enumerate().any(|(j,r)|
+                                    r["id"]==shared && policy.snapshot()["graph"]["routes"][j]["composite"].is_object()),
+                                    "disconnect shared sends before removing the processor");
+                            }
+                        }
+                        Self::refresh_bindings(&mut graph, policy.snapshot());
+                        graph_checked(&graph)?;
+                        self.manual = Some(graph);
+                        self.overlay = Some(Self::snapshot_topology(policy.snapshot()));
+                    }
+                    self.policy = policy;
+                } else {
+                    let graph = self
+                        .policy
+                        .edit_manual_fx(self.effective_snapshot(), &args)?;
+                    self.manual = Some(graph);
+                }
             }
             "draft.show" => return Ok(self.draft.clone().unwrap_or_else(|| self.graph().clone())),
             "draft.discard" => {
@@ -2916,6 +3072,13 @@ impl Controller {
                     return Ok(result.clone());
                 }
             }
+            ensure!(
+                !matches!(
+                    op,
+                    "composite.apply" | "instance.set" | "instance.reset" | "publication.bind"
+                ) || request.get("if_revision").is_some(),
+                "conflict: FX and publication edits require if_revision"
+            );
             if let Some(rev) = request.get("if_revision") {
                 ensure!(
                     rev.as_u64() == Some(self.revision),
@@ -3847,6 +4010,18 @@ channels=2
         );
         assert_eq!(c.graph()["routes"][0]["to"], "monitor");
         assert_eq!(c.publication["voice"], uid);
+        let fx = json!({"id":"one","definition":audiorouter::library::parse(audiorouter::library::EXAMPLE).unwrap()});
+        c.manual.as_mut().unwrap()["routes"][0]["composite"] = fx.clone();
+        c.devices = json!({"all":[],"inputs":[],"outputs":[{"id":"coreaudio:voice","uid":uid,"maxOutputChannels":1}]});
+        let attach = json!({"id":"voice","uid":uid,"index":0,"from":"mic","to":"monitor"});
+        c.command("publication.bind", &attach).unwrap();
+        assert_eq!(c.graph()["routes"][1]["composite"]["id"], "one");
+        assert!(c.command("publication.bind", &attach).is_err());
+        assert_eq!(
+            c.command("virtual.disconnect", &args).unwrap()["disconnected"],
+            1
+        );
+        assert_eq!(c.graph()["routes"][0]["composite"]["id"], "one");
         assert_eq!(
             fs::read(dir.path().join("virtual-registry.json")).unwrap(),
             before
@@ -4199,6 +4374,27 @@ end}"#
         c.update_inventory(json!({"all":[],"inputs":[],"outputs":[]}), false);
         c.command("config.reload", &json!({})).unwrap();
         c.command("preset.apply", &json!({"id":"board"})).unwrap();
+        let inspected = c
+            .command("composite.inspect", &json!({"id":"voice","revision":1}))
+            .unwrap();
+        assert_eq!(inspected["digest"], hash);
+        assert_eq!(inspected["plan"]["latency"], 88);
+        let args = json!({"id":"talk","set":{"pitch":-5}});
+        assert_eq!(
+            c.respond(json!({"op":"instance.set","args":args}))["ok"],
+            false
+        );
+        c.command("instance.set", &args).unwrap();
+        assert_eq!(c.graph()["routes"][0]["composite"]["values"]["pitch"], -5.);
+        c.command("instance.reset", &json!({"id":"talk"})).unwrap();
+        assert_eq!(c.graph()["routes"][0]["composite"]["values"]["pitch"], 3.);
+        assert!(
+            c.command(
+                "route.add",
+                &json!({"route":{"from":"mic","to":"phones","from_channels":[1],"to_channels":[1]}})
+            )
+            .is_err()
+        );
         let mut legacy = c.graph().clone();
         legacy["routes"][0]
             .as_object_mut()
@@ -4228,6 +4424,33 @@ end}"#
             4.
         );
         assert_eq!(c.routes().len(), 2);
+        let mut send = c.graph()["routes"][0].clone();
+        send["to"] = json!("id:publish");
+        c.command("route.add", &json!({"route":send})).unwrap();
+        c.command("route.set", &json!({"id":"wet","set":{"mute":false}}))
+            .unwrap();
+        c.command("route.set", &json!({"id":"wet","set":{"mute":true}}))
+            .unwrap();
+        let args = json!({"position":"output","index":0,"from":"mic","to":"phones","instance":"post","id":"voice","revision":1,"digest":hash,"values":{"pitch":2}});
+        assert_eq!(
+            c.respond(json!({"op":"composite.apply","args":args}))["ok"],
+            false
+        );
+        c.command("composite.apply", &args).unwrap();
+        assert_eq!(c.graph()["output_fx"]["phones"]["id"], "post");
+        assert_eq!(c.routes().len(), 3);
+        let mut old = c.graph().clone();
+        old.as_object_mut().unwrap().remove("output_fx");
+        assert!(c.command("graph.apply", &json!({"graph":old})).is_err());
+        c.command("scene.save", &json!({"id":"post"})).unwrap();
+        c.command("scene.apply", &json!({"id":"post"})).unwrap();
+        assert_eq!(c.graph()["output_fx"]["phones"]["id"], "post");
+        assert_eq!(c.graph()["routes"][0]["mute"], true);
+        assert_eq!(
+            c.graph()["routes"][2]["composite"],
+            c.graph()["routes"][0]["composite"]
+        );
+        assert_eq!(c.routes().len(), 3);
     }
     #[test]
     fn managed_scene_saves_only_applied_routes_and_preserves_bindings() {

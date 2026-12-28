@@ -142,7 +142,11 @@ pub fn run(tokens: Vec<String>) -> Result<Value> {
         println!("audiorouter {}", env!("APP_VERSION"));
         return Ok(Value::Null);
     }
-    if tokens.first().is_some_and(|s| s == "composite") {
+    if tokens.first().is_some_and(|s| s == "composite")
+        && tokens
+            .get(1)
+            .is_some_and(|s| matches!(s.as_str(), "plan" | "verify"))
+    {
         ensure!(
             matches!(tokens.len(), 3 | 4)
                 && matches!(tokens[1].as_str(), "plan" | "verify")
@@ -151,7 +155,7 @@ pub fn run(tokens: Vec<String>) -> Result<Value> {
         );
         let src = input(&tokens[2])?;
         ensure!(src.len() <= 1024 * 1024, "definition too large");
-        let definition: audiorouter_core::composite::Definition = toml::from_str(&src)?;
+        let definition = audiorouter::library::parse(&src)?;
         let instance = audiorouter_core::composite::Instance {
             id: definition.id.clone(),
             definition,

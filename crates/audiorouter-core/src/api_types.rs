@@ -53,6 +53,9 @@ pub struct DashboardConfig {
     pub devices: Vec<DashboardDeviceConfig>,
     #[serde(default)]
     pub routes: Vec<RouteConfig>,
+    /// One prepared chain per physical channel, after summing and before limiting.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub output_fx: std::collections::BTreeMap<String, Box<crate::composite::Instance>>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -86,6 +89,7 @@ impl From<DashboardConfig> for Config {
                 })
                 .collect(),
             routes: value.routes,
+            output_fx: value.output_fx,
         }
     }
 }
@@ -196,7 +200,17 @@ pub fn stringify_dashboard_config(config: &DashboardConfig) -> anyhow::Result<St
         root.insert("devices".to_string(), toml::Value::Array(devices));
     }
 
-    let routes: Vec<toml::Value> = config.routes.iter().map(route_to_toml).collect();
+    if !config.output_fx.is_empty() {
+        root.insert(
+            "output_fx".into(),
+            toml::Value::try_from(&config.output_fx)?,
+        );
+    }
+    let routes = config
+        .routes
+        .iter()
+        .map(route_to_toml)
+        .collect::<anyhow::Result<Vec<_>>>()?;
     if !routes.is_empty() {
         root.insert("routes".to_string(), toml::Value::Array(routes));
     }
@@ -225,7 +239,7 @@ fn device_to_toml(device: &DashboardDeviceConfig) -> toml::Value {
     toml::Value::Table(table)
 }
 
-fn route_to_toml(route: &RouteConfig) -> toml::Value {
+fn route_to_toml(route: &RouteConfig) -> anyhow::Result<toml::Value> {
     let mut table = toml::Table::new();
     table.insert("from".to_string(), toml::Value::String(route.from.clone()));
     table.insert("to".to_string(), toml::Value::String(route.to.clone()));
@@ -246,7 +260,10 @@ fn route_to_toml(route: &RouteConfig) -> toml::Value {
     if route.mute {
         table.insert("mute".to_string(), toml::Value::Boolean(true));
     }
-    toml::Value::Table(table)
+    if let Some(fx) = &route.composite {
+        table.insert("composite".into(), toml::Value::try_from(fx)?);
+    }
+    Ok(toml::Value::Table(table))
 }
 
 fn usize_vec_to_toml_array(values: &[usize]) -> toml::Value {
@@ -441,6 +458,7 @@ low_latency = false
     #[test]
     fn stringify_omits_engine_when_defaults() {
         let config = DashboardConfig {
+            output_fx: Default::default(),
             virtual_devices: Vec::new(),
             engine: EngineConfig::default(),
             devices: Vec::new(),
@@ -456,6 +474,7 @@ low_latency = false
     #[test]
     fn stringify_keeps_only_non_default_engine_keys() {
         let config = DashboardConfig {
+            output_fx: Default::default(),
             virtual_devices: Vec::new(),
             engine: EngineConfig {
                 sample_rate: 96_000,
@@ -474,6 +493,7 @@ low_latency = false
     #[test]
     fn stringify_omits_implicit_devices_but_keeps_custom_or_non_default_devices() {
         let config = DashboardConfig {
+            output_fx: Default::default(),
             virtual_devices: Vec::new(),
             engine: EngineConfig::default(),
             devices: vec![
@@ -519,6 +539,7 @@ low_latency = false
         non_default.gain_db = -6.0;
         non_default.mute = true;
         let config = DashboardConfig {
+            output_fx: Default::default(),
             virtual_devices: Vec::new(),
             engine: EngineConfig::default(),
             devices: Vec::new(),
@@ -535,6 +556,7 @@ low_latency = false
     #[test]
     fn minified_output_round_trips_through_runtime_validation() {
         let config = DashboardConfig {
+            output_fx: Default::default(),
             virtual_devices: Vec::new(),
             engine: EngineConfig::default(),
             devices: vec![DashboardDeviceConfig {

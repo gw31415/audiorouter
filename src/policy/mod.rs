@@ -54,6 +54,7 @@ pub const OPS: &[&str] = &[
     "scene.list",
     "scene.show",
     "scene.apply",
+    "composite.apply",
     "scene.save",
     "scene.param_clear",
     "scene.rename",
@@ -91,6 +92,8 @@ struct Model {
     selection: Value,
     #[serde(skip)]
     live: Value,
+    #[serde(skip)]
+    fx: BTreeMap<String, Value>,
 }
 impl Default for Model {
     fn default() -> Self {
@@ -100,6 +103,7 @@ impl Default for Model {
             startup: json!({}),
             selection: json!({}),
             live: json!({}),
+            fx: BTreeMap::new(),
         }
     }
 }
@@ -170,6 +174,7 @@ fn view_source(m: &Model) -> &str {
 }
 impl Model {
     fn retire_scene(&mut self, id: &str) {
+        self.fx.remove(&format!("scene:{id}"));
         if let Some(live) = self.live.as_object_mut() {
             live.remove(&format!("scene:{id}"));
         }
@@ -189,7 +194,12 @@ impl Model {
                 .all(|ext| unchanged(&format!("presets/{id}.{ext}")))
         };
         if let Some(live) = self.live.as_object_mut() {
-            for key in live.keys().cloned().collect::<Vec<_>>() {
+            for key in live
+                .keys()
+                .chain(self.fx.keys())
+                .cloned()
+                .collect::<std::collections::BTreeSet<_>>()
+            {
                 let keep = if let Some(id) = key.strip_prefix("preset:") {
                     same_preset(id)
                 } else if let Some(id) = key.strip_prefix("scene:") {
@@ -204,6 +214,10 @@ impl Model {
                     false
                 };
                 if !keep {
+                    ensure!(
+                        !self.fx.contains_key(&key),
+                        "conflict: {key} has live FX. Save them to a scene and explicitly reset FX before replacing its source"
+                    );
                     live.remove(&key);
                 }
             }
@@ -333,6 +347,12 @@ impl Policy {
     }
     pub fn snapshot(&self) -> &Value {
         &self.snapshot
+    }
+    pub fn edit_manual_fx(&self, mut snapshot: Value, args: &Value) -> Result<Value> {
+        let mut edits = Value::Null;
+        overlay::edit_fx(&snapshot, args, &mut edits)?;
+        overlay::apply_fx(&self.model, &mut snapshot, &mut 0, edits)?;
+        Ok(snapshot["graph"].take())
     }
     pub fn config(&self) -> Option<Config> {
         serde_json::from_value(self.snapshot["graph"].clone()).ok()
@@ -482,6 +502,7 @@ impl Policy {
                         let mut startup = m.clone();
                         startup.selection = m.startup.clone();
                         startup.live = json!({});
+                        startup.fx.clear();
                         runtime::evaluate(
                             &startup,
                             a.get("inventory").unwrap_or(&self.inventory),
@@ -510,6 +531,7 @@ impl Policy {
                 return Ok(json!({"pending":true,"hash":files::hash(src),"path":root.join(id)}));
             }
             "source.delete" => {
+                files::allow_delete(root, id, &m, s)?;
                 files::delete(
                     root,
                     id,
@@ -569,6 +591,7 @@ impl Policy {
                 // adjustments are masking them. Never copy those into TOML.
                 if mode == "scene" {
                     target.live = json!({});
+                    target.fx.clear();
                 }
                 let current = runtime::evaluate(&target, &self.inventory, &json!({}), false)?;
                 if op == "settings.form" {
@@ -603,8 +626,10 @@ impl Policy {
                     let src = toml::to_string_pretty(&data)?;
                     target.files.insert(path.clone(), src.clone());
                     // Validate the saved result both with and without overrides.
-                    for live in [json!({}), m.live.clone()] {
+                    for (live, fx) in [(json!({}), BTreeMap::new()), (m.live.clone(), m.fx.clone())]
+                    {
                         target.live = live;
+                        target.fx = fx;
                         let restored =
                             runtime::evaluate(&target, &self.inventory, &json!({}), false)?;
                         ensure!(
@@ -693,8 +718,13 @@ impl Policy {
                     }
                     audiorouter_core::validate_config(cfg.clone())
                         .map_err(|e| anyhow!("{}", e.join("; ")))?;
-                    let src = toml::to_string_pretty(&json!({"version":1,"graph":cfg}))?;
+                    let src = runtime::static_preset(&m, &cfg)?;
                     let path = format!("presets/{id}.toml");
+                    if op == "preset.update"
+                        && let Some(old) = m.files.get(&path)
+                    {
+                        runtime::retain_static_fx(old, &src)?;
+                    }
                     files::put(root, &path, &src, expected(&path)?.as_deref())?;
                     return Ok(json!({"pending":true}));
                 }
@@ -739,7 +769,15 @@ impl Policy {
                 };
                 let mut test = m.clone();
                 test.selection = m.startup.clone();
-                runtime::evaluate(&test, &self.inventory, &json!({}), true)?;
+                test.live = json!({});
+                test.fx.clear();
+                let boot = runtime::evaluate(&test, &self.inventory, &json!({}), true)?;
+                ensure!(
+                    !boot["key"]
+                        .as_str()
+                        .is_some_and(|key| m.fx.contains_key(key)),
+                    "conflict: startup cannot retain live FX. Save a scene and select it for startup"
+                );
                 persist = true
             }
             "scene.list" => return Ok(s["scenes"].clone()),
@@ -778,9 +816,35 @@ impl Policy {
                 staged = Some((path, toml::to_string_pretty(&data)?, true));
                 persist = true
             }
+            "composite.apply" => {
+                let key = selected(s)?.to_owned();
+                let mut edits = overlay::current_fx(&m, s)?;
+                if a["reset"] == true {
+                    m.fx.remove(&key);
+                    let saved = overlay::current_fx(&m, s)?;
+                    let original = runtime::evaluate(&m, &self.inventory, &json!({}), false)?;
+                    overlay::reset_fx(s, a, &mut edits, &original, &saved)?;
+                    if edits != saved {
+                        m.fx.insert(key, edits);
+                    }
+                } else {
+                    overlay::edit_fx(s, a, &mut edits)?;
+                    m.fx.insert(key, edits);
+                }
+            }
             "scene.save" => {
                 selected(s)?;
                 let mut data = json!({"preset":s["preset"],"version":1,"params":s["params"]});
+                let fx = overlay::current_fx(&m, s)?;
+                if fx.is_object() {
+                    data["version"] = json!(2);
+                    data["fx"] = fx;
+                }
+                if let Some(outputs) = runtime::output_pins(s)? {
+                    // 0.11 rejects v2 at catalog evaluation, including on startup.
+                    data["version"] = json!(2);
+                    data["required_output_fx"] = outputs;
+                }
                 overlay::save(&m, s, a.get("overlay"), &mut data)?;
                 m.retire_scene(id);
                 staged = Some((
@@ -819,6 +883,9 @@ impl Policy {
             "param.reset" | "live.reset" => {
                 let key = selected(s)?;
                 if id.is_empty() {
+                    if op == "live.reset" && a["reset_fx"] == true {
+                        m.fx.remove(key);
+                    }
                     m.live[key] = json!({})
                 } else if let Some(obj) = m.live[key].as_object_mut() {
                     obj.remove(id);
@@ -883,6 +950,7 @@ impl Policy {
             let mut startup = m.clone();
             startup.selection = m.startup.clone();
             startup.live = json!({});
+            startup.fx.clear();
             runtime::evaluate(&startup, &self.inventory, &json!({}), false)?;
         }
         if let Some((path, src, replace)) = &staged {
@@ -893,7 +961,9 @@ impl Policy {
             m.files.insert(path.clone(), src.clone());
         }
         if op == "scene.save"
-            && let Some(graph) = a.get("overlay")
+            && let Some(graph) = a.get("overlay").or_else(|| {
+                (s["fx"].is_object() || s["graph"]["output_fx"].is_object()).then_some(&s["graph"])
+            })
         {
             // Check round-trip equivalence before writing even an inactive scene.
             let mut test = m.clone();
@@ -904,6 +974,7 @@ impl Policy {
             let actual = &restored["graph"];
             ensure!(
                 actual["routes"] == json!(expected.routes)
+                    && actual["output_fx"] == json!(expected)["output_fx"]
                     && actual["engine"] == json!(expected.engine)
                     && actual["virtual_devices"] == json!(expected.virtual_devices)
                     && expected.devices.iter().all(|device| actual["devices"]

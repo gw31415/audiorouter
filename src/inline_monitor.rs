@@ -1422,6 +1422,7 @@ mod tests {
         dry.producer.push_slice(&[0.25, 0.5]);
         wet.producer.push_slice(&[1., 2.]);
         let mut output = OutputState {
+            fx: None,
             alternates: vec![Alternate {
                 index: 0,
                 other: normal,
@@ -1469,6 +1470,7 @@ mod tests {
             gain: 1.,
         };
         let mut output = OutputState {
+            fx: None,
             alternates: vec![Alternate {
                 index: 1,
                 other: wet,

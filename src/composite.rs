@@ -1,4 +1,4 @@
-//! Prepared, bounded input-side DSP. One render per instance, shared across sinks.
+//! Bounded DSP for shared input instances and independent post-mix channels.
 use anyhow::{Context, Result, bail, ensure};
 use audiorouter_core::composite::{Instance, Operation, Plan};
 
@@ -95,7 +95,10 @@ impl Prepared {
     pub fn process(&mut self, input: &[f32]) -> &[f32] {
         let frames = input.len();
         self.blocks[0][..frames].copy_from_slice(input);
-        self.failed |= input.iter().any(|x| !x.is_finite());
+        self.render_loaded(frames)
+    }
+    fn render_loaded(&mut self, frames: usize) -> &[f32] {
+        self.failed |= self.blocks[0][..frames].iter().any(|x| !x.is_finite());
         for (i, step) in self.steps.iter_mut().enumerate() {
             if self.failed {
                 break;
@@ -179,7 +182,81 @@ impl Cost {
     }
 }
 
+/// The output callback owns one state per physical channel. Reuse the first
+/// planar block of each processor for deinterleaving, even on short periods.
+pub(crate) struct OutputFx {
+    processors: Vec<Prepared>,
+    block_samples: usize,
+    pub failed: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+impl OutputFx {
+    pub fn prepare(
+        instance: &Instance,
+        frames: usize,
+        channels: usize,
+        budget: &mut usize,
+        voices: &mut usize,
+    ) -> Result<Self> {
+        Self::build(instance.compile()?, frames, channels, budget, || {
+            *voices = voices
+                .checked_sub(1)
+                .context("Koe instance budget exceeded")?;
+            open_voice(frames)
+        })
+    }
+    fn build(
+        plan: Plan,
+        frames: usize,
+        channels: usize,
+        budget: &mut usize,
+        mut voice: impl FnMut() -> Result<Box<dyn Voice>>,
+    ) -> Result<Self> {
+        ensure!(
+            channels > 0 && (1..=8192).contains(&frames),
+            "invalid output FX format"
+        );
+        let block_samples = frames.checked_mul(channels).context("output FX width")?;
+        ensure!(block_samples <= *budget, "output FX buffer budget exceeded");
+        let mut processors = Vec::new();
+        for _ in 0..channels {
+            processors.push(Prepared::prepare(plan.clone(), frames, budget, &mut voice)?);
+        }
+        Ok(Self {
+            processors,
+            block_samples,
+            failed: Default::default(),
+        })
+    }
+    pub fn process(&mut self, data: &mut [f32]) -> bool {
+        use std::sync::atomic::Ordering;
+        let channels = self.processors.len();
+        if !data.len().is_multiple_of(channels) || self.failed.load(Ordering::Relaxed) {
+            self.failed.store(true, Ordering::Release);
+            data.fill(0.);
+            return false;
+        }
+        for chunk in data.chunks_mut(self.block_samples) {
+            for (channel, p) in self.processors.iter_mut().enumerate() {
+                for (dst, frame) in p.blocks[0].iter_mut().zip(chunk.chunks_exact(channels)) {
+                    *dst = frame[channel];
+                }
+                let processed = p.render_loaded(chunk.len() / channels);
+                for (frame, sample) in chunk.chunks_exact_mut(channels).zip(processed) {
+                    frame[channel] = *sample;
+                }
+                if p.failed() {
+                    self.failed.store(true, Ordering::Release);
+                    data.fill(0.);
+                    return false;
+                }
+            }
+        }
+        true
+    }
+}
+
 pub struct Bank {
+    pub(crate) failed: std::sync::Arc<std::sync::atomic::AtomicBool>,
     routes: Vec<Option<usize>>,
     pub block_samples: usize,
     channels: usize,
@@ -204,6 +281,7 @@ impl Bank {
             .context("composite stream width")?;
         let mut unique: Vec<&Instance> = vec![];
         let mut bank = Self {
+            failed: Default::default(),
             routes: vec![],
             block_samples,
             channels,
@@ -258,6 +336,10 @@ impl Bank {
         if self.channels == 1 {
             for p in &mut self.processors {
                 p.process(src);
+                if p.failed() {
+                    self.failed
+                        .store(true, std::sync::atomic::Ordering::Release);
+                }
             }
             return;
         }
@@ -273,6 +355,10 @@ impl Bank {
                 .zip(processor.process(mono))
             {
                 frame[0] = *value;
+            }
+            if processor.failed() {
+                self.failed
+                    .store(true, std::sync::atomic::Ordering::Release);
             }
         }
     }
@@ -313,6 +399,39 @@ mod tests {
             true
         }
     }
+    #[test]
+    fn output_channels_keep_separate_history_and_fail_as_a_unit() {
+        let plan = example().compile().unwrap();
+        let mut fx =
+            OutputFx::build(plan, 15, 2, &mut 1024, || Ok(Box::new(Delay([0.; 88], 0)))).unwrap();
+        let mut data = [0.; 2 * 90];
+        data[..2].copy_from_slice(&[1., -0.5]);
+        assert!(fx.process(&mut data));
+        assert_eq!(&data[..176], &[0.; 176]);
+        assert!(data[176] > 0.);
+        assert_eq!(data[177], -0.5 * data[176]);
+        data.fill(1.);
+        data[179] = f32::NAN;
+        assert!(!fx.process(&mut data));
+        assert_eq!(data, [0.; 180]);
+        data.fill(1.);
+        assert!(!fx.process(&mut data));
+        assert_eq!(data, [0.; 180]);
+    }
+
+    #[test]
+    fn output_reserves_all_channels_before_render() {
+        let plan = example().compile().unwrap();
+        let mut budget = (plan.steps.len() + 1) * 15;
+        assert!(
+            OutputFx::build(plan, 15, 2, &mut budget, || Ok(Box::new(Delay(
+                [0.; 88], 0
+            ))))
+            .is_err()
+        );
+        assert!(OutputFx::prepare(&example(), 15, 1, &mut 1024, &mut 0).is_err());
+    }
+
     #[test]
     fn parallel_paths_align_across_odd_blocks() {
         let mut fx = example();
@@ -426,6 +545,15 @@ mod tests {
         let src = [1., f32::NAN];
         bank.render(&src);
         assert_eq!(bank.output(0, &src), [gain, 0.]);
+        let failed = bank.failed.clone();
+        assert!(!failed.load(std::sync::atomic::Ordering::Acquire));
+        let src = [f32::INFINITY, 1.];
+        bank.render(&src);
+        assert!(failed.load(std::sync::atomic::Ordering::Acquire));
+        assert_eq!(bank.output(0, &src), [0., 0.]);
+        assert_eq!(bank.output(1, &src), src);
+        bank.render(&input[..4]);
+        assert_eq!(bank.output(2, &input[..4]), [0.; 4]);
     }
     #[test]
     fn nested_groups_flatten_and_share() {

@@ -1083,14 +1083,170 @@ end}
         4.
     );
     p.call("preset.apply", &json!({"id":"board"})).unwrap();
-    put(
-        &mut p,
-        "composites/voice-1.toml",
-        &source.replace("-3.0", "-2.0"),
-    );
+    std::fs::write(
+        _tmp.path().join("config/composites/voice-1.toml"),
+        source.replace("-3.0", "-2.0"),
+    )
+    .unwrap();
     assert!(p.call("config.reload", &json!({})).is_err());
     assert_eq!(
         p.config().unwrap().routes[0].composite,
         config.routes[0].composite
     );
+}
+
+#[test]
+fn library_fx_persist_only_on_scene_save_and_recheck_pins() {
+    use sha2::{Digest, Sha256};
+    let (tmp, mut p) = init();
+    let source = include_str!("../design/graph/voice.toml");
+    let digest = format!("sha256:{:x}", Sha256::digest(source.as_bytes()));
+    put(&mut p, "composites/voice-1.toml", source);
+    put(
+        &mut p,
+        "presets/dual.luau",
+        &r#"
+return {params={amount={type="number",default=2}},build=function(ctx,p)
+ local g=ctx:graph({sample_rate=48000,buffer="auto"})
+ local ref={id="voice",revision=1,digest="HASH"}
+ g:output_fx("phones",g:composite("left",ref,{pitch=g:bind("amount")}))
+ g:output_fx("stream",g:composite("right",ref,{}))
+ g:route("one","mic","phones",{channels={{1,1}}})
+ g:route("two","mic","stream",{channels={{1,1}}})
+ return g
+end}"#
+            .replace("HASH", &digest),
+    );
+    put(
+        &mut p,
+        "main.luau",
+        "return {select=function(ctx) return ctx:preset('dual') end}",
+    );
+    p.call("config.reload", &json!({})).unwrap();
+    p.call("preset.apply", &json!({"id":"dual"})).unwrap();
+    let edit = |pos: &str, index: usize, name: &str, pitch: i32| json!({"position":pos,"index":index,"from":"mic","to":(["phones","stream"][index]),"instance":name,"id":"voice","revision":1,"digest":digest,"values":{"pitch":pitch}});
+    assert_eq!(p.config().unwrap().output_fx.len(), 2);
+    let mut bad = edit("output", 1, "replace", 2);
+    bad["digest"] = json!("wrong");
+    assert!(p.call("composite.apply", &bad).is_err());
+    p.call("composite.apply", &edit("input", 0, "shared", 1))
+        .unwrap();
+    p.call("composite.apply", &edit("input", 1, "shared", 1))
+        .unwrap();
+    p.call("composite.apply", &edit("input", 0, "shared", 4))
+        .unwrap();
+    assert_eq!(
+        p.config().unwrap().routes[1]
+            .composite
+            .as_ref()
+            .unwrap()
+            .values["pitch"],
+        4.
+    );
+    p.call("composite.apply", &edit("input", 0, "independent", 3))
+        .unwrap();
+    p.call("composite.apply", &edit("output", 1, "replace", 5))
+        .unwrap();
+    let mut graph = p.snapshot()["graph"].clone();
+    graph["routes"][1]["mute"] = json!(true);
+    p.call("scene.save", &json!({"id":"wet","overlay":graph}))
+        .unwrap();
+    let scene = p.call("scene.show", &json!({"id":"wet"})).unwrap();
+    assert_eq!(scene["fx"]["outputs"]["stream"]["ref"]["digest"], digest);
+    assert!(scene["fx"]["inputs"]["two"].get("definition").is_none());
+    assert_eq!(scene["version"], 2);
+    assert!(
+        p.call("startup.set", &json!({"mode":"preset","id":"dual"}))
+            .unwrap_err()
+            .contains("live FX")
+    );
+    p.call("live.reset", &json!({})).unwrap();
+    assert!(p.config().unwrap().routes[0].composite.is_some());
+    let path = tmp.path().join("config/presets/dual.luau");
+    let original = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(&path, format!("-- unrelated source change\n{original}")).unwrap();
+    assert!(
+        p.call("config.reload", &json!({}))
+            .unwrap_err()
+            .contains("live FX")
+    );
+    assert!(p.config().unwrap().routes[0].composite.is_some());
+    p.call("live.reset", &json!({"reset_fx":true})).unwrap();
+    assert!(p.config().unwrap().routes[0].composite.is_none());
+    p.call("config.reload", &json!({})).unwrap();
+    p.call("startup.set", &json!({"mode":"scene","id":"wet"}))
+        .unwrap();
+    drop(p);
+    let mut p = Policy::new(tmp.path().join("config"), tmp.path().join("state"));
+    p.inventory(&json!({"all":[]})).unwrap();
+    assert_eq!(p.snapshot()["graph"], graph);
+    p.call("composite.apply", &edit("output", 1, "replace", 3))
+        .unwrap();
+    p.call(
+        "composite.apply",
+        &json!({"position":"output","index":1,"from":"mic","to":"stream","reset":true}),
+    )
+    .unwrap();
+    assert_eq!(p.snapshot()["graph"], graph);
+    p.call("composite.apply", &edit("output", 0, "left", 6))
+        .unwrap();
+    p.call(
+        "composite.apply",
+        &json!({"position":"output","index":0,"from":"mic","to":"phones","reset":true}),
+    )
+    .unwrap();
+    p.call("param.set", &json!({"set":{"amount":4}})).unwrap();
+    assert_eq!(p.config().unwrap().output_fx["phones"].values["pitch"], 4.);
+    p.call(
+        "composite.apply",
+        &json!({"position":"output","index":1,"from":"mic","to":"stream","remove":true}),
+    )
+    .unwrap();
+    p.call("scene.save", &json!({"id":"single"})).unwrap();
+    p.call("scene.apply", &json!({"id":"single"})).unwrap();
+    assert_eq!(p.config().unwrap().output_fx.len(), 1);
+}
+
+#[test]
+fn static_output_fx_require_a_new_loader_and_a_pinned_scene_cannot_go_dry() {
+    let (tmp, mut p) = init();
+    let source = include_str!("../design/graph/voice.toml");
+    put(&mut p, "composites/voice-1.toml", source);
+    put(
+        &mut p,
+        "main.luau",
+        "return {select=function(ctx) return ctx:preset('record') end}",
+    );
+    p.call("config.reload", &json!({})).unwrap();
+    let d: audiorouter_core::composite::Definition = toml::from_str(source).unwrap();
+    let graph = json!({"engine":{"sample_rate":48000},"routes":[{"from":"mic","to":"phones","from_channels":[1],"to_channels":[1]}],"output_fx":{"phones":{"id":"post","definition":d,"values":{"pitch":3.0}}}});
+    p.call("preset.create", &json!({"graph":graph,"id":"post"}))
+        .unwrap();
+    let path = tmp.path().join("config/presets/post.toml");
+    let source = std::fs::read_to_string(&path).unwrap();
+    let mut saved: serde_json::Value = toml::from_str(&source).unwrap();
+    assert_eq!(saved["version"], 2);
+    assert!(saved["graph"]["output_fx"]["phones"]["ref"]["digest"].is_string());
+    p.call("config.reload", &json!({})).unwrap();
+    p.call("preset.apply", &json!({"id":"post"})).unwrap();
+    assert_eq!(p.config().unwrap().output_fx["phones"].id, "post");
+    let mut legacy = graph.clone();
+    legacy.as_object_mut().unwrap().remove("output_fx");
+    assert!(
+        p.call("preset.update", &json!({"id":"post","graph":legacy}))
+            .is_err()
+    );
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), source);
+    p.call("scene.save", &json!({"id":"post_scene"})).unwrap();
+    let scene = p.call("scene.show", &json!({"id":"post_scene"})).unwrap();
+    assert_eq!(scene["version"], 2);
+    assert_eq!(scene["required_output_fx"]["phones"]["id"], "post");
+    p.call("scene.apply", &json!({"id":"post_scene"})).unwrap();
+    saved["version"] = json!(1);
+    std::fs::write(&path, toml::to_string(&saved).unwrap()).unwrap();
+    assert!(p.call("config.reload", &json!({})).is_err());
+    saved["graph"].as_object_mut().unwrap().remove("output_fx");
+    std::fs::write(&path, toml::to_string(&saved).unwrap()).unwrap();
+    assert!(p.call("config.reload", &json!({})).is_err());
+    assert_eq!(p.config().unwrap().output_fx["phones"].id, "post");
 }

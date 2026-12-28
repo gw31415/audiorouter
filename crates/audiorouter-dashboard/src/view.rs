@@ -98,7 +98,7 @@ pub(crate) fn route_description(
         side("from", "from_channels", "入力"),
         side("to", "to_channels", "出力")
     );
-    if let Some(badge) = route_fx::badge(route) {
+    if let Some(badge) = route_fx::badge(graph, route) {
         text.push_str("  ·  ");
         text.push_str(&badge);
     }
@@ -1506,7 +1506,7 @@ impl Dashboard {
                                     self.device_label(strval(&r["from"])),
                                     self.device_label(strval(&r["to"]))
                                 ))
-                                .when_some(route_fx::badge(r), |d, badge| {
+                                .when_some(route_fx::badge(&self.state.draft, r), |d, badge| {
                                     d.child(label(badge).text_color(rgb(ACCENT)))
                                 })
                                 .child(label(format!("ch  {ch}"))),

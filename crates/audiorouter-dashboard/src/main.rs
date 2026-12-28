@@ -9,6 +9,8 @@ mod input;
 
 #[cfg(native_forms)]
 mod native_forms;
+#[cfg(native_forms)]
+mod native_library;
 #[cfg(target_os = "macos")]
 mod signed_ui;
 mod view;
@@ -122,6 +124,8 @@ enum Update {
     Sync(Box<State>, Option<Result<u64, String>>),
     Levels(Value),
     Flow,
+    #[cfg(native_forms)]
+    Library(Value),
     Message(String),
     DeviceCreated(String, String),
     #[cfg(target_os = "macos")]
@@ -458,6 +462,12 @@ fn worker(
                     return;
                 }
                 continue;
+            }
+            #[cfg(native_forms)]
+            Ok((op, args, rev)) if op == "local.library" => {
+                let reply = native_library::execute(args, rev);
+                device_reply = Some(Update::Library(reply));
+                true
             }
             Ok((op, request, _)) if op == "refresh" => {
                 activation = (!request.is_null()).then_some(request);
@@ -907,6 +917,8 @@ impl Dashboard {
                                 this.check_matrix(cx);
                                 this.flush_deferred();
                             }
+                            #[cfg(native_forms)]
+                            Update::Library(reply) => native_library::present(&reply),
                             #[cfg(native_forms)]
                             Update::VirtualReview(serial, rev, plan) => {
                                 this.receive_virtual_plan(serial, rev, plan)

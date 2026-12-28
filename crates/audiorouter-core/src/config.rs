@@ -19,6 +19,9 @@ pub struct Config {
     pub devices: Vec<DeviceConfig>,
     #[serde(default)]
     pub routes: Vec<RouteConfig>,
+    /// One prepared chain per physical channel, after summing and before limiting.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub output_fx: std::collections::BTreeMap<String, Box<crate::composite::Instance>>,
 }
 
 /// A macOS loopback device managed by audiorouter.

@@ -284,7 +284,7 @@ impl Dashboard {
             .zip(list(&r["to_channels"]))
             .map(|(a, b)| format!("{a} → {b}"))
             .collect::<Vec<_>>();
-        json!({"target":[id,r["from"],r["to"],r["from_channels"],r["to_channels"],s["selection_generation"],self.data()["inventory_generation"],target,route["bindings"],i,r["composite"]],
+        json!({"target":[id,r["from"],r["to"],r["from_channels"],r["to_channels"],s["selection_generation"],self.data()["inventory_generation"],target,route["bindings"],i,r["composite"],graph["output_fx"][strval(&r["to"])]],
           "fx":route_fx::details(graph, r).unwrap_or_default(),
           "name":format!("{} → {}",self.device_label(strval(&r["from"])),self.device_label(strval(&r["to"]))),
           "status":self.route_label(i),"gain":value,"min":f["min"].as_f64().unwrap_or(-60.),"max":f["max"].as_f64().unwrap_or(20.),"step":f["step"].as_f64().unwrap_or(0.5),
@@ -354,6 +354,10 @@ impl Dashboard {
         }
     }
     fn native_event(&mut self, e: &Value, w: &mut Window, cx: &mut Context<Self>) {
+        if e["library"] == true {
+            self.library_event(e);
+            return;
+        }
         if e["context"] == true {
             self.layout.context_open = false;
             if e["op"].is_string() && self.context_available() {
@@ -408,6 +412,10 @@ impl Dashboard {
         }
         let action = match strval(&e["op"]) {
             "close" => ActionSpec::Panel(""),
+            "library" => {
+                self.open_library(Some(i));
+                return;
+            }
             "channels" if state["channelsEnabled"] == true => ActionSpec::Panel("channels"),
             "remove" if state["removeEnabled"] == true => self.remove_action(i),
             "mute"

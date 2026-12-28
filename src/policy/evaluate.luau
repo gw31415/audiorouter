@@ -62,7 +62,8 @@ return function(main,presets,scenes,roles,inventory,selection,live,patch,preview
         offered[entry.id]=entry
     end
     for id,s in pairs(scenes) do
-        assert(not s.version or s.version==1,"unsupported scene version")
+        local needsFX=s.fx~=nil or s.required_output_fx~=nil
+        assert((needsFX and s.version==2) or (not needsFX and (not s.version or s.version==1)),"unsupported scene version")
         assert(presets[s.preset],"missing preset for "..id)
         table.insert(sceneList,{id=id,preset=s.preset})
     end
@@ -77,7 +78,7 @@ return function(main,presets,scenes,roles,inventory,selection,live,patch,preview
     local choice=assert(offered[id],"preset not in catalog")
     assert(choice.enabled~=false and choice.available~=false,choice.reason or "unavailable preset")
     local p=presets[id]
-    assert(not p.version or p.version==1,"unsupported preset version")
+    assert(not p.version or p.version==1 or p.version==2,"unsupported preset version")
     local key=chosen.scene and "scene:"..chosen.scene or "preset:"..id
     local fields=type(p.params)=="function" and p.params(ctx) or p.params or {}
     local values,form={},{}
@@ -225,6 +226,7 @@ return function(main,presets,scenes,roles,inventory,selection,live,patch,preview
         if type(v)=="table" and v.binding then bindings[name]=v.binding;return values[v.binding] end
         return v
     end
+    local outputEffects={}
     function ctx:graph(opts)
         opts=opts or {}
         local g={engine={sample_rate=opts.sample_rate,buffer_size=opts.buffer~="auto" and opts.buffer or nil},routes=routes}
@@ -258,6 +260,12 @@ return function(main,presets,scenes,roles,inventory,selection,live,patch,preview
             for k,v in pairs(values or {}) do params[k]=unpackValue(v,{},k) end
             return {id=name,ref=ref,values=params}
         end
+        function methods:output_fx(alias,instance)
+            assert(type(alias)=="string" and type(instance)=="table","expected output and composite")
+            outputEffects[g]=outputEffects[g] or {}
+            assert(not outputEffects[g][alias],"duplicate output FX")
+            outputEffects[g][alias]=instance
+        end
         function methods:route(name,from,to,spec)
             assert(not seen[name],"duplicate route");seen[name]=true
             local a,b,bindings={},{},{}
@@ -268,7 +276,10 @@ return function(main,presets,scenes,roles,inventory,selection,live,patch,preview
         function methods:inactive(name,reason) table.insert(inactive,{id=name,reason=reason}) end
         return setmetatable(g,{__index=methods})
     end
-    result.graph=p.build and p.build(ctx,values) or p.graph or {routes=p.routes,engine=p.engine,devices=p.devices,virtual_devices=p.virtual_devices}
+    result.graph=p.build and p.build(ctx,values) or p.graph or {routes=p.routes,engine=p.engine,devices=p.devices,virtual_devices=p.virtual_devices,output_fx=p.output_fx}
+    -- Old daemons fail on g:output_fx, but ignore an unknown static graph key.
+    if rawget(result.graph,"output_fx")~=nil then assert(p.version==2,"static output FX require preset version 2") end
+    if outputEffects[result.graph] then result.graph.output_fx=outputEffects[result.graph] end
     if next(endpoints) then
         local graph=result.graph
         graph.devices=graph.devices or {}

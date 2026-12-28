@@ -75,6 +75,11 @@ pub fn validate_config(config: Config) -> Result<ValidatedConfig, Vec<String>> {
             )]);
         }
     }
+    for alias in config.output_fx.keys() {
+        if !config.routes.iter().any(|r| &r.to == alias) {
+            return Err(vec![format!("output_fx {alias:?} has no incoming route")]);
+        }
+    }
     validate_pinned_config(config)
 }
 
@@ -199,6 +204,54 @@ pub fn validate_pinned_config(mut config: Config) -> Result<ValidatedConfig, Vec
             } else if let Err(err) = fx.compile() {
                 errors.push(format!("route[{i}] {err}"))
             }
+        }
+    }
+    // Check both configuration aliases and the pinned physical endpoints.
+    // An old editor adding a parallel cable must not expose the original
+    // signal on a destination already receiving this input through FX.
+    if !instances.is_empty() {
+        let mut endpoints = HashMap::new();
+        for r in &config.routes {
+            if let (Some(src), Some(dst)) =
+                (name_map.get(r.from.as_str()), name_map.get(r.to.as_str()))
+            {
+                let wet = r.composite.is_some();
+                if endpoints
+                    .insert((&src.device, &dst.device), wet)
+                    .is_some_and(|old| old != wet)
+                {
+                    errors.push(format!("conflict: raw and processed routes share {} → {}; use a Mix inside the definition",r.from,r.to));
+                }
+            }
+        }
+    }
+    // Reduced engine plans may temporarily omit all routes for an unavailable sink.
+    config
+        .output_fx
+        .retain(|alias, _| config.routes.iter().any(|r| &r.to == alias));
+    let mut output_ids = std::collections::HashSet::new();
+    for (alias, fx) in &config.output_fx {
+        if config.engine.sample_rate != crate::composite::RATE {
+            errors.push(format!("output_fx {alias:?} requires 48 kHz"));
+        }
+        if instances.contains_key(&fx.id) || !output_ids.insert(&fx.id) {
+            errors.push(format!("output_fx {alias:?} needs a distinct instance ID"));
+        }
+        if let Err(err) = fx.compile() {
+            errors.push(format!("output_fx {alias:?}: {err}"))
+        }
+        // Every contributor to this physical output must pass through the same sum.
+        if let Some(d) = name_map.get(alias.as_str())
+            && config.routes.iter().any(|r| {
+                r.to != *alias
+                    && name_map
+                        .get(r.to.as_str())
+                        .is_some_and(|other| other.device == d.device)
+            })
+        {
+            errors.push(format!(
+                "output_fx {alias:?} shares a destination with another alias"
+            ));
         }
     }
     // Return early if there are structural errors.

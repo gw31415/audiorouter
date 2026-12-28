@@ -61,6 +61,10 @@ unsafe extern "C-unwind" fn render(
                 |s| s.process(data),
             )
         }
+        // A panic can arrive during a long DSP block.
+        if crate::daemon::blocked() {
+            data.fill(0.);
+        }
     }
     0
 }

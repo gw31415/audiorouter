@@ -74,7 +74,8 @@ pub struct AudioEngine {
     inline: Vec<inline_monitor::Control>,
     // Cost of the last committed edit per input, including edits still
     // queued for the callback. HAL may report a different period after open.
-    bank_costs: HashMap<String, crate::composite::Cost>,
+    bank_costs: HashMap<String, (crate::composite::Cost, Arc<AtomicBool>)>,
+    output_costs: HashMap<String, (crate::composite::Cost, Arc<AtomicBool>)>,
     input_streams: HashMap<String, Live<InputState>>,
     output_streams: HashMap<String, Live<OutputState>>,
     meter_bank: Arc<MeterBank>,
@@ -148,6 +149,7 @@ impl AudioEngine {
             #[cfg(target_os = "macos")]
             inline: Vec::new(),
             bank_costs: HashMap::new(),
+            output_costs: HashMap::new(),
             input_streams: HashMap::new(),
             output_streams: HashMap::new(),
             meter_bank,
@@ -229,6 +231,16 @@ impl AudioEngine {
             self.resolved.unavailable_outputs.iter().cloned().collect();
         unavailable_outputs.sort();
         let mut warnings = self.plan.warnings.clone();
+        for (alias, (_, failed)) in &self.bank_costs {
+            if failed.load(Ordering::Acquire) {
+                warnings.push(format!("input {alias}: FX failed, affected routes muted"));
+            }
+        }
+        for (alias, (_, failed)) in &self.output_costs {
+            if failed.load(Ordering::Acquire) {
+                warnings.push(format!("output {alias}: FX failed, muted"));
+            }
+        }
         warnings.extend(self.resolved.connect_warnings.iter().cloned());
         #[cfg(target_os = "macos")]
         warnings.extend(
@@ -281,6 +293,24 @@ impl AudioEngine {
             self.committed_lease.clone_from(&self.lease_endpoint);
         }
         result
+    }
+
+    fn fx_failed(&self) -> bool {
+        self.output_costs
+            .values()
+            .chain(self.bank_costs.values())
+            .any(|(_, failed)| failed.load(Ordering::Acquire))
+    }
+
+    // Run on the slow control tick. Reuse live devices without triggering
+    // inventory invalidation (which would tear down unrelated streams).
+    pub fn retry_failed_fx(&mut self) {
+        if self.fx_failed()
+            && !crate::daemon::blocked()
+            && let Err(error) = self.replace_streams(self.plan.clone(), self.resolved.clone())
+        {
+            tracing::warn!(%error, "FX recovery failed");
+        }
     }
 
     pub fn collect_retired(&mut self) {
@@ -344,6 +374,8 @@ impl AudioEngine {
         if same_engine
             && self.lease_endpoint == self.committed_lease
             && self.plan.routes == plan.routes
+            && self.plan.config.output_fx == plan.config.output_fx
+            && !self.fx_failed()
             && self.resolved.same_streams(&resolved)
             && self.plan.devices.iter().all(|d| {
                 plan.device_by_name(&d.name)
@@ -412,7 +444,7 @@ impl AudioEngine {
     ) -> Result<Vec<String>, crate::error::AppError> {
         let new_resolved = resolve_plan(&self.plan)?;
         let events = self.resolved.connectivity_events(&new_resolved, &self.plan);
-        if !invalidated && self.resolved.same_streams(&new_resolved) {
+        if !invalidated && !self.fx_failed() && self.resolved.same_streams(&new_resolved) {
             self.resolved.unavailable_inputs = new_resolved.unavailable_inputs;
             self.resolved.unavailable_outputs = new_resolved.unavailable_outputs;
             self.resolved.connect_warnings = new_resolved.connect_warnings;
@@ -457,6 +489,7 @@ impl AudioEngine {
         self.output_streams.clear();
         self.input_streams.clear();
         self.bank_costs.clear();
+        self.output_costs.clear();
     }
 
     fn try_open_streams(
@@ -544,7 +577,13 @@ impl AudioEngine {
                         self.lease_endpoint.get(&d.device) != self.committed_lease.get(&d.device)
                     })
                 });
+            let failed_input = route.composite.is_some()
+                && self
+                    .bank_costs
+                    .get(&route.from)
+                    .is_some_and(|(_, failed)| failed.load(Ordering::Acquire));
             if !lease_boundary
+                && !failed_input
                 && let (Some(src), Some(dst)) =
                     (keep_inputs.get(&route.from), keep_outputs.get(&route.to))
                 && let Some((a, &old)) = src.iter().enumerate().find(|(_, j)| {
@@ -615,12 +654,13 @@ impl AudioEngine {
             let config_error =
                 |err: anyhow::Error| AppError::config(format!("input {alias}: {err}"));
             let cost = if let Some(old) = keep_inputs.get(alias)
-                && same_input_slots(old, indices, &previous)
-                && let Some(&cost) = self.bank_costs.get(alias)
+                && same_stream_slots(old, indices, &previous)
+                && let Some((cost, failed)) = self.bank_costs.get(alias)
+                && !failed.load(Ordering::Acquire)
             {
                 cost.reserve(&mut remaining_samples, &mut voices)
                     .map_err(config_error)?;
-                cost
+                (*cost, failed.clone())
             } else {
                 let settings = resolved.devices[alias].input_config.as_ref().unwrap();
                 let before = (remaining_samples, voices);
@@ -633,14 +673,74 @@ impl AudioEngine {
                 )
                 .map_err(config_error)?
                 .ok_or_else(|| AppError::config("missing composite processor"))?;
+                let failed = bank.failed.clone();
                 prepared_banks.insert(alias.clone(), bank);
-                crate::composite::Cost::used(before, (remaining_samples, voices))
+                (
+                    crate::composite::Cost::used(before, (remaining_samples, voices)),
+                    failed,
+                )
             };
             bank_costs.insert(alias.clone(), cost);
+        }
+        let mut output_costs = HashMap::new();
+        let mut prepared_outputs = HashMap::new();
+        for (alias, instance) in &plan.config.output_fx {
+            let indices: Vec<_> = plan
+                .routes
+                .iter()
+                .enumerate()
+                .filter(|(i, r)| resolved.route_enabled(*i) && &r.to == alias)
+                .map(|(i, _)| i)
+                .collect();
+            if indices.is_empty() {
+                continue;
+            }
+            let settings = resolved.devices[alias].output_config.as_ref().unwrap();
+            if settings.config.sample_rate() != audiorouter_core::composite::RATE {
+                return Err(AppError::config(format!("output {alias}: FX requires 48 kHz")).into());
+            }
+            let config_error =
+                |err: anyhow::Error| AppError::config(format!("output {alias}: {err}"));
+            // A replaced source or lease must not inherit delayed audio.
+            if let Some(old) = keep_outputs.get(alias)
+                && same_stream_slots(old, &indices, &previous)
+                && self.plan.config.output_fx.get(alias) == Some(instance)
+                && let Some((cost, failed)) = self.output_costs.get(alias)
+                && !failed.load(Ordering::Acquire)
+            {
+                cost.reserve(&mut remaining_samples, &mut voices)
+                    .map_err(config_error)?;
+                output_costs.insert(alias.clone(), (*cost, failed.clone()));
+            } else {
+                let before = (remaining_samples, voices);
+                let fx = crate::composite::OutputFx::prepare(
+                    instance,
+                    settings.frames as usize,
+                    settings.config.channels() as usize,
+                    &mut remaining_samples,
+                    &mut voices,
+                )
+                .map_err(config_error)?;
+                let cost = crate::composite::Cost::used(before, (remaining_samples, voices));
+                output_costs.insert(alias.clone(), (cost, fx.failed.clone()));
+                prepared_outputs.insert(alias.clone(), fx);
+            }
         }
         #[cfg(target_os = "macos")]
         let monitors = {
             let mut monitors = crate::direct_monitor::prepare(plan, resolved, &self.lease_endpoint);
+            // Inline recreates a bridge's premix in the source callback. Only
+            // its normal HAL return carries the bridge's output FX history.
+            for alias in output_costs.keys() {
+                if let Some(monitor) = monitors.get_mut(alias)
+                    && monitor.inline
+                {
+                    resolved.connect_warnings.push(format!(
+                        "output {alias}: output FX requires the HAL return; Inline disabled for this bridge"
+                    ));
+                    monitor.inline = false;
+                }
+            }
             // Retained inline returns must obey the same eligibility as
             // newly discovered ones. An alternate must never bypass DSP.
             for (i, r) in plan.routes.iter().enumerate() {
@@ -780,6 +880,9 @@ impl AudioEngine {
                     RouteMixMeta::guarded(route, plan, &self.lease_endpoint)
                 })
                 .collect();
+            let mut fx = prepared_outputs.remove(alias);
+            let replace_fx = fx.is_some()
+                || (self.output_costs.contains_key(alias) && !output_costs.contains_key(alias));
             let limiter = plan.device_by_name(alias).is_some_and(|d| d.limiter);
             #[cfg(target_os = "macos")]
             let (same_inline, mut alternates) = retained.alternates(
@@ -793,6 +896,7 @@ impl AudioEngine {
                 && preserve.contains(alias)
                 && routes.unchanged
                 && same_inline
+                && !replace_fx
                 && self
                     .plan
                     .device_by_name(alias)
@@ -823,6 +927,9 @@ impl AudioEngine {
                 if let Some(w) = writers.as_mut() {
                     std::mem::swap(w, &mut state.meters);
                 }
+                if replace_fx {
+                    std::mem::swap(&mut fx, &mut state.fx);
+                }
                 state.update_limiter(limiter, &mut fresh);
             };
             if old.is_some() {
@@ -836,6 +943,7 @@ impl AudioEngine {
                     consumers: vec![],
                     routes: vec![],
                     channels,
+                    fx: None,
                     limiter: None,
                     buffer_frames: settings.frames as usize,
                     meters: StreamMeters::silent(&meters, channels),
@@ -962,6 +1070,7 @@ impl AudioEngine {
         outputs.commit(&mut self.output_streams);
         inputs.commit(&mut self.input_streams);
         self.bank_costs = bank_costs;
+        self.output_costs = output_costs;
         self.meter_bank = meters;
         for (alias, input, requested, actual) in actual_sizes {
             let device = resolved.devices.get_mut(&alias).unwrap();
@@ -1184,7 +1293,7 @@ impl RouteProducer {
     }
 }
 
-fn same_input_slots(old: &[usize], new: &[usize], previous: &HashMap<usize, usize>) -> bool {
+fn same_stream_slots(old: &[usize], new: &[usize], previous: &HashMap<usize, usize>) -> bool {
     old.len() == new.len()
         && new
             .iter()
@@ -1338,6 +1447,7 @@ struct OutputState {
     routes: Vec<RouteMixMeta>,
     channels: usize,
     meters: StreamMeters,
+    fx: Option<crate::composite::OutputFx>,
     limiter: Option<PeakLimiter>,
     buffer_frames: usize,
 }
@@ -1684,6 +1794,17 @@ impl OutputState {
         if !initialized {
             data.fill(0.);
         }
+        if let Some(fx) = &mut self.fx {
+            complete &= fx.process(data);
+            // A stateful mix may still contain a revoked source even when
+            // its consumer is empty. Rebuild before resuming the mix.
+            #[cfg(target_os = "macos")]
+            if self.routes.iter().any(|meta| !meta.valid()) {
+                fx.failed.store(true, Ordering::Release);
+                data.fill(0.);
+                complete = false;
+            }
+        }
         if let Some(limiter) = &mut self.limiter {
             limiter.process(data, self.channels);
         }
@@ -1708,6 +1829,15 @@ impl OutputState {
             self.mix(mix);
             for (dst, src) in chunk.iter_mut().zip(mix) {
                 *dst = T::from_f32(*src);
+            }
+        }
+        if self
+            .fx
+            .as_ref()
+            .is_some_and(|fx| fx.failed.load(Ordering::Relaxed))
+        {
+            for dst in data {
+                *dst = T::from_f32(0.);
             }
         }
     }
@@ -1757,7 +1887,10 @@ fn build_output_stream(
                         data.len() / channels,
                         route_profile::nanos(_info.timestamp().playback),
                         |s| s.process_integer(data, &mut scratch)
-                    )
+                    );
+                    if blocked() {
+                        data.fill(<$ty as FromF32>::from_f32(0.));
+                    }
                 },
                 err_fn,
                 None,
@@ -1776,7 +1909,10 @@ fn build_output_stream(
                         data.len() / channels,
                         route_profile::nanos(_info.timestamp().playback),
                         |s| s.process(data)
-                    )
+                    );
+                    if blocked() {
+                        data.fill(0.);
+                    }
                 }
             },
             err_fn,
@@ -1883,6 +2019,7 @@ mod callback_tests {
                     }],
                     channels: 2,
                     meters: meters(),
+                    fx: None,
                     limiter: None,
                     buffer_frames: 4,
                 }
@@ -1894,10 +2031,10 @@ mod callback_tests {
     #[test]
     fn processor_reuse_requires_identical_local_endpoint_order() {
         let previous = HashMap::from([(1, 4), (5, 9)]);
-        assert!(same_input_slots(&[4, 9], &[1, 5], &previous));
-        assert!(!same_input_slots(&[4, 9], &[5, 1], &previous));
-        assert!(!same_input_slots(&[4, 9], &[1, 3], &previous));
-        assert!(!same_input_slots(&[4, 9], &[1], &previous));
+        assert!(same_stream_slots(&[4, 9], &[1, 5], &previous));
+        assert!(!same_stream_slots(&[4, 9], &[5, 1], &previous));
+        assert!(!same_stream_slots(&[4, 9], &[1, 3], &previous));
+        assert!(!same_stream_slots(&[4, 9], &[1], &previous));
     }
 
     #[test]
@@ -1953,6 +2090,143 @@ mod callback_tests {
             assert!(!meta.valid());
         }
     }
+    fn output_gain(db: f32, frames: usize) -> crate::composite::OutputFx {
+        use audiorouter_core::composite::Instance;
+        let mut instance = Instance {
+            id: "post".into(),
+            definition: toml::from_str(include_str!("../design/graph/voice.toml")).unwrap(),
+            values: Default::default(),
+        };
+        let def = &mut instance.definition;
+        def.controls.clear();
+        def.nodes.truncate(1);
+        def.nodes[0].gain_db = Some(db);
+        def.edges.remove(1);
+        def.edges[1].from = ["trim".into(), "out".into()];
+        crate::composite::OutputFx::prepare(&instance, frames, 2, &mut (4 * frames), &mut 0)
+            .unwrap()
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn revoked_source_closes_post_mix_until_reprepared() {
+        let (mut input, mut outputs) = streams(1);
+        let output = &mut outputs[0];
+        output.fx = Some(output_gain(0., 4));
+        output.routes[0].leased[0] = Some(crate::provider::RouteControl {
+            clock: Default::default(),
+            shared: false,
+        });
+        let mut samples = [1.; 8];
+        input.process(&[0.75; 8]);
+        output.process(&mut samples);
+        assert_eq!(samples, [0.; 8]);
+        output.routes[0].leased[0] = None;
+        input.process(&[0.75; 8]);
+        output.process(&mut samples);
+        assert_eq!(samples, [0.; 8]);
+        output.fx = Some(output_gain(0., 4));
+        input.process(&[0.25; 8]);
+        output.process(&mut samples);
+        assert_eq!(samples, [0.25; 8]);
+    }
+
+    #[test]
+    fn output_fx_attenuates_sum_before_limiting_and_can_be_removed() {
+        let (mut input, mut outputs) = streams(2);
+        let mut other = outputs.pop().unwrap();
+        let output = &mut outputs[0];
+        output.consumers.append(&mut other.consumers);
+        output.routes.append(&mut other.routes);
+        output.limiter = Some(PeakLimiter::new(48_000));
+        output.fx = Some(output_gain(-6., 3));
+        input.process(&[0.75; 8]);
+        let mut samples = [0.; 8];
+        output.process(&mut samples);
+        assert!(
+            samples
+                .iter()
+                .all(|s| (*s - 1.5 * db_to_linear(-6.)).abs() < 1e-6)
+        );
+        let retired_flag = Arc::downgrade(&output.fx.as_ref().unwrap().failed);
+        let (mut edits, mut callback, mut retired) = live_graph::channel(outputs.pop().unwrap());
+        let mut replacement = None;
+        assert!(
+            edits
+                .try_push(Box::new(move |state| {
+                    std::mem::swap(&mut state.fx, &mut replacement);
+                }))
+                .is_ok()
+        );
+        input.process(&[0.75; 8]);
+        callback.begin().process(&mut samples);
+        assert_eq!(samples, [1.; 8]);
+        assert!(retired_flag.upgrade().is_some());
+        drop(retired.try_pop().unwrap());
+        assert!(retired_flag.upgrade().is_none());
+    }
+
+    // Exercise the actual stereo queue and output callback without HAL.
+    // Keep the bit checks and timing collection outside the measured region.
+    fn replay_output(frames: usize, blocks: usize, transparent_fx: bool) -> Vec<u64> {
+        let (mut input, mut outputs) = streams(1);
+        let output = &mut outputs[0];
+        output.buffer_frames = frames;
+        output.fx = transparent_fx.then(|| output_gain(0., frames));
+        let (producer, consumer) = HeapRb::<f32>::new(frames * 8).split();
+        input.producers[0].producer = producer;
+        output.consumers[0].consumer = consumer;
+        let mut src = vec![0.; frames * 2];
+        let mut dest = vec![0.; frames * 2];
+        let mut timing = Vec::with_capacity(blocks);
+        for block in 0..blocks {
+            for (i, sample) in src.iter_mut().enumerate() {
+                *sample = (((block + 1) * 31 + i) % 513) as f32 / 512. - 0.5;
+            }
+            let start = std::time::Instant::now();
+            input.process(std::hint::black_box(&src));
+            output.process(&mut dest);
+            timing.push(start.elapsed().as_nanos() as u64);
+            assert!(
+                src.iter()
+                    .zip(&dest)
+                    .all(|(a, b)| a.to_bits() == b.to_bits())
+            );
+        }
+        timing
+    }
+
+    #[test]
+    fn output_pcm_bit_exact_with_and_without_unity_fx() {
+        for frames in [1, 14, 15, 16, 32, 64, 128, 255, 256, 257, 480] {
+            for enabled in [false, true] {
+                replay_output(frames, 20, enabled);
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "offline post-mix callback timing"]
+    fn output_fx_replay() {
+        for frames in [15, 32, 64, 128, 256] {
+            for enabled in [false, true] {
+                let mut timing = replay_output(frames, 101_000, enabled);
+                let samples = &mut timing[1_000..];
+                samples.sort_unstable();
+                let deadline = (frames as u64 * 1_000_000_000) / 48_000;
+                let late = samples.iter().filter(|&&t| t > deadline).count();
+                println!(
+                    "frames={frames} unity_fx={enabled} p50/p95/p99/p99.9/max ns={}/{}/{}/{}/{} late={late}",
+                    samples[50_000],
+                    samples[95_000],
+                    samples[99_000],
+                    samples[99_900],
+                    samples[99_999]
+                );
+            }
+        }
+    }
+
     #[test]
     fn output_limiter_is_applied_after_aliases_are_summed() {
         for enabled in [false, true] {

@@ -8,7 +8,7 @@ fn main() {
     println!("cargo:rustc-cfg=native_forms");
     println!("cargo:rerun-if-changed=src/native_management.h");
     let mut objects = Vec::new();
-    for name in ["native", "native_forms", "native_preset"] {
+    for name in ["native", "native_forms", "native_preset", "native_library"] {
         let source = format!("src/{name}.m");
         println!("cargo:rerun-if-changed={source}");
         let obj = out.join(format!("{name}.o"));

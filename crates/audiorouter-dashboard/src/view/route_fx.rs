@@ -1,26 +1,52 @@
-//! Read-only route processing details. Use the engine's expansion for macro
+//! Route processing details. Use the engine's expansion for macro
 //! values, nested instance paths, fan-in and compensated latency.
 use super::*;
 use audiorouter::composite::{Instance, Operation, RATE};
 
-pub(super) fn badge(r: &Value) -> Option<String> {
+fn input_badge(r: &Value) -> Option<String> {
     let fx = &r["composite"];
     (!fx.is_null()).then(|| format!("FX  {}", fx["id"].as_str().unwrap_or("未確認")))
 }
 
 pub(super) fn details(graph: &Value, r: &Value) -> Option<String> {
-    let badge = badge(r)?;
-    let invalid = || Some(format!("{badge}　処理内容を確認できません"));
-    let Ok(fx) = serde_json::from_value::<Instance>(r["composite"].clone()) else {
+    let mut parts = Vec::new();
+    if let Some(label) = input_badge(r) {
+        let count = list(&graph["routes"])
+            .iter()
+            .filter(|route| route["composite"]["id"] == r["composite"]["id"])
+            .count();
+        parts.push(summary(&r["composite"], &label, count, false));
+    }
+    let output = &graph["output_fx"][strval(&r["to"])];
+    if !output.is_null() {
+        let count = list(&graph["routes"])
+            .iter()
+            .filter(|route| route["to"] == r["to"])
+            .count();
+        let label = format!("出力 FX  {}", strval(&output["id"]));
+        parts.push(summary(output, &label, count, true));
+    }
+    (!parts.is_empty()).then(|| parts.join("\n"))
+}
+
+pub(super) fn badge(graph: &Value, r: &Value) -> Option<String> {
+    let input = input_badge(r);
+    match graph["output_fx"][strval(&r["to"])]["id"].as_str() {
+        Some(id) => {
+            Some(input.map_or_else(|| format!("出力 FX  {id}"), |name| format!("{name} → {id}")))
+        }
+        None => input,
+    }
+}
+
+fn summary(fx: &Value, badge: &str, count: usize, output: bool) -> String {
+    let invalid = || format!("{badge}　処理内容を確認できません");
+    let Ok(fx) = serde_json::from_value::<Instance>(fx.clone()) else {
         return invalid();
     };
     let Ok(plan) = fx.compile() else {
         return invalid();
     };
-    let count = list(&graph["routes"])
-        .iter()
-        .filter(|route| route["composite"]["id"] == fx.id)
-        .count();
     let mut lines = vec![
         format!(
             "{badge}　{}  rev.{}",
@@ -32,7 +58,9 @@ pub(super) fn details(graph: &Value, r: &Value) -> Option<String> {
             plan.latency as f64 * 1000. / RATE as f64
         ),
     ];
-    if count > 1 {
+    if output {
+        lines.push(format!("{count} 本の接続の合流後・リミッター前"));
+    } else if count > 1 {
         lines.push(format!("{count} 本の接続で同じ処理結果を共有"));
     }
     if plan.steps.is_empty() {
@@ -52,7 +80,7 @@ pub(super) fn details(graph: &Value, r: &Value) -> Option<String> {
         };
         lines.push(format!("{name}　{operation}"));
     }
-    Some(lines.join("\n"))
+    lines.join("\n")
 }
 
 // JSON from policy scripts can omit defaults that graph.validate fills in.
@@ -67,6 +95,15 @@ fn same_instance(a: &Value, b: &Value) -> bool {
 // Local device, limiter and channel edits never add/remove/reorder routes.
 // Refuse an old daemon's lossy normalization before offering its plan.
 pub(crate) fn preserve(base: &Value, next: &Value) -> Result<(), String> {
+    for (a, b) in [(base, next), (next, base)] {
+        if a["output_fx"].as_object().is_some_and(|effects| {
+            effects
+                .iter()
+                .any(|(to, fx)| !same_instance(fx, &b["output_fx"][to]))
+        }) {
+            return Err("出力 FX が変わるため適用できません。配線を再確認してください。".into());
+        }
+    }
     let a = list(&base["routes"]);
     let b = list(&next["routes"]);
     if a.iter().chain(b).any(|r| !r["composite"].is_null())
@@ -102,7 +139,7 @@ mod tests {
     #[test]
     fn route_details_use_compiled_values_without_changing_dry_labels() {
         let dry = route("mic", "call")["route"].take();
-        assert!(badge(&dry).is_none() && details(&Value::Null, &dry).is_none());
+        assert!(badge(&Value::Null, &dry).is_none() && details(&Value::Null, &dry).is_none());
         assert_eq!(
             describe_route(&Value::Null, &dry, &Value::Null),
             "mic（1 ch） → call（1 ch）"
@@ -123,6 +160,18 @@ mod tests {
         ] {
             assert!(description.contains(value), "{description}");
         }
+    }
+    #[test]
+    fn output_effects_are_scoped_to_the_destination_and_survive_normalization() {
+        let dry = route("mic", "call")["route"].take();
+        let graph = json!({"routes":[dry,{"from":"other","to":"call"}],"output_fx":{"call":route_with_fx()["composite"]}});
+        let description = details(&graph, &dry).unwrap();
+        assert!(description.contains("出力 FX") && description.contains("2 本の接続の合流後"));
+        assert!(badge(&graph, &json!({"to":"phones"})).is_none());
+        assert!(preserve(&graph, &graph).is_ok());
+        let mut changed = graph.clone();
+        changed["output_fx"] = json!({});
+        assert!(preserve(&graph, &changed).is_err());
     }
     #[test]
     fn mapping_edits_keep_the_whole_instance_and_reject_lossy_roundtrips() {

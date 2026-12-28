@@ -641,7 +641,8 @@ static void ARPlace(NSPanel *panel, NSWindow *main) {
         put(_channels, 10, 52, 344, 32);
         _removeRoute = button(@"接続を削除…", @"remove");
         _removeRoute.contentTintColor = NSColor.systemRedColor;
-        put(_removeRoute, 10, 10, 344, 32);
+        put(_removeRoute, 10, 10, 196, 32);
+        put(button(@"FX ライブラリ…", @"library"), 212, 10, 142, 32);
         [_slider setAccessibilityLabel:@"ゲイン"];
         [_value setAccessibilityLabel:@"ゲイン dB"];
         [_mute setAccessibilityLabel:@"ミュート"];
@@ -709,7 +710,7 @@ static void ARPlace(NSPanel *panel, NSWindow *main) {
     _channels.enabled = [s[@"channelsEnabled"] boolValue];
     _channels.toolTip = s[@"channelsReason"];
     _removeRoute.enabled = [s[@"removeEnabled"] boolValue];
-    _removeRoute.title = s[@"removeTitle"];
+    _removeRoute.title = _removeRoute.enabled ? s[@"removeTitle"] : [s[@"removeTitle"] stringByReplacingOccurrencesOfString:@"接続を削除" withString:@"削除不可"];
     _removeRoute.toolTip = s[@"removeReason"];
     if (!_panel.visible)
         ARPlace(_panel, main);

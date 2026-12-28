@@ -13,6 +13,219 @@ pub(super) fn clear_virtual_limiters(cfg: &mut Config) {
     }
 }
 
+// Store references alongside (never inside) wiring. The latter must match the
+// unmodified preset before individual instances can be replaced.
+pub(super) fn current_fx(model: &Model, s: &Value) -> Result<Value> {
+    if let Some(fx) = s["key"].as_str().and_then(|k| model.fx.get(k)) {
+        return Ok(fx.clone());
+    }
+    let Some(id) = s["scene"].as_str() else {
+        return Ok(Value::Null);
+    };
+    let scene: Value = toml::from_str(model.files.get(&scene_path(id)?).context("missing scene")?)?;
+    Ok(scene["fx"].clone())
+}
+
+// Reset values without removing a newly inserted instance. When an instance
+// comes from Luau, drop the live override so its bindings become active again.
+pub(super) fn reset_fx(
+    s: &Value,
+    a: &Value,
+    edits: &mut Value,
+    original: &Value,
+    saved: &Value,
+) -> Result<()> {
+    let i = a["index"].as_u64().context("expected route index")? as usize;
+    let route = &s["routes"][i];
+    ensure!(
+        route.is_object() && route["from"] == a["from"] && route["to"] == a["to"],
+        "conflict: stale route"
+    );
+    let mut restore = |group: &str, key: &str, current: &Value, base: &Value| -> Result<()> {
+        ensure!(current.is_object(), "no active FX");
+        if current["id"] == base["id"] && current["definition"] == base["definition"] {
+            if let Some(entry) = saved[group].get(key) {
+                edits[group][key] = entry.clone();
+            } else if let Some(entries) = edits.get_mut(group).and_then(Value::as_object_mut) {
+                entries.remove(key);
+                if entries.is_empty() {
+                    edits.as_object_mut().unwrap().remove(group);
+                }
+            }
+        } else {
+            ensure!(edits[group][key].is_object(), "missing live FX");
+            edits[group][key]["values"] = json!({});
+        }
+        Ok(())
+    };
+    match text(a, "position")? {
+        "output" => {
+            let alias = text(route, "to")?;
+            restore(
+                "outputs",
+                alias,
+                &s["graph"]["output_fx"][alias],
+                &original["graph"]["output_fx"][alias],
+            )?;
+        }
+        "input" => {
+            let id = text(&s["graph"]["routes"][i]["composite"], "id")?;
+            for (n, r) in s["routes"].as_array().unwrap().iter().enumerate() {
+                let current = &s["graph"]["routes"][n]["composite"];
+                if current["id"] == id {
+                    restore(
+                        "inputs",
+                        text(r, "id")?,
+                        current,
+                        &original["graph"]["routes"][n]["composite"],
+                    )?;
+                }
+            }
+        }
+        _ => bail!("expected input or output"),
+    }
+    if *edits == json!({}) {
+        *edits = Value::Null;
+    }
+    Ok(())
+}
+
+pub(super) fn edit_fx(s: &Value, a: &Value, edits: &mut Value) -> Result<()> {
+    let i = a["index"].as_u64().context("expected route index")? as usize;
+    let route = &s["routes"][i];
+    ensure!(
+        route.is_object() && route["from"] == a["from"] && route["to"] == a["to"],
+        "conflict: stale route"
+    );
+    let remove = a
+        .get("remove")
+        .map_or(Some(false), Value::as_bool)
+        .context("expected boolean remove")?;
+    let mut edit = if remove {
+        json!({"remove":true})
+    } else {
+        let values = a.get("values").cloned().unwrap_or(json!({}));
+        ensure!(values.is_object(), "expected control values");
+        json!({"id":text(a,"instance")?,"ref":{"id":text(a,"id")?,"revision":a["revision"],"digest":text(a,"digest")?},"values":values})
+    };
+    match text(a, "position")? {
+        "output" => {
+            let alias = text(route, "to")?;
+            ensure!(
+                !remove || s["graph"]["output_fx"][alias].is_object(),
+                "no output FX"
+            );
+            edits["outputs"][alias] = edit;
+        }
+        "input" => {
+            let prior = &s["graph"]["routes"][i]["composite"];
+            ensure!(!remove || prior.is_object(), "no route FX");
+            for (n, r) in s["routes"].as_array().unwrap().iter().enumerate() {
+                if i == n
+                    || (!remove
+                        && prior["id"] == edit["id"]
+                        && s["graph"]["routes"][n]["composite"]["id"] == prior["id"])
+                {
+                    edit["from"] = r["from"].clone();
+                    edit["to"] = r["to"].clone();
+                    edits["inputs"][text(r, "id")?] = edit.clone();
+                }
+            }
+        }
+        _ => bail!("expected input or output"),
+    }
+    Ok(())
+}
+
+pub(super) fn restore_fx(model: &Model, s: &mut Value, expanded: &mut usize) -> Result<()> {
+    let fx = current_fx(model, s)?;
+    apply_fx(model, s, expanded, fx)?;
+    let rows = s["routes"].as_array().context("expected routes")?;
+    let mut graph = s["graph"].clone();
+    let mut changed = false;
+    for (i, row) in rows.iter().enumerate() {
+        if let Some(origin) = row["shared_from"].as_str() {
+            let j = rows
+                .iter()
+                .position(|r| {
+                    r["id"] == origin && r["from"] == row["from"] && r.get("shared_from").is_none()
+                })
+                .context("missing shared FX source")?;
+            let bound = graph["routes"][j]
+                .get("composite")
+                .context("missing shared processor")?
+                .clone();
+            graph["routes"][i]["composite"] = bound;
+            changed = true;
+        }
+    }
+    if changed {
+        let cfg = serde_json::from_value(graph)?;
+        let plan =
+            audiorouter_core::validate_config(cfg).map_err(|e| anyhow!("{}", e.join("; ")))?;
+        s["graph"] = json!(plan.config);
+    }
+    Ok(())
+}
+pub(super) fn apply_fx(
+    model: &Model,
+    s: &mut Value,
+    expanded: &mut usize,
+    fx: Value,
+) -> Result<()> {
+    if fx.is_null() {
+        return Ok(());
+    }
+    ensure!(
+        fx.as_object().is_some_and(
+            |o| !o.is_empty() && o.keys().all(|k| matches!(k.as_str(), "inputs" | "outputs"))
+        ),
+        "invalid scene FX"
+    );
+    let mut graph = s["graph"].clone();
+    for (group, entries) in fx.as_object().unwrap() {
+        for (id, entry) in entries.as_object().context("invalid FX entries")? {
+            let (obj, key) = if group == "inputs" {
+                let Some(i) = s["routes"].as_array().unwrap().iter().position(|r| {
+                    r["id"] == *id && r["from"] == entry["from"] && r["to"] == entry["to"]
+                }) else {
+                    wait(s, "scene_topology_unavailable");
+                    return Ok(());
+                };
+                (&mut graph["routes"][i], "composite")
+            } else {
+                if !s["routes"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|r| r["to"] == *id)
+                {
+                    wait(s, "scene_topology_unavailable");
+                    return Ok(());
+                }
+                if entry["remove"] == true && graph.get("output_fx").is_none() {
+                    continue;
+                }
+                (&mut graph["output_fx"], id.as_str())
+            };
+            if entry["remove"] == true {
+                if let Some(obj) = obj.as_object_mut() {
+                    obj.remove(key);
+                }
+            } else {
+                let mut instance = entry.clone();
+                runtime::expand(model, &mut instance, expanded)?;
+                obj[key] = instance;
+            }
+        }
+    }
+    let cfg: Config = serde_json::from_value(graph)?;
+    let plan = audiorouter_core::validate_config(cfg).map_err(|e| anyhow!("{}", e.join("; ")))?;
+    s["graph"] = json!(plan.config);
+    s["fx"] = fx;
+    Ok(())
+}
+
 fn signature(s: &Value) -> String {
     let routes: Vec<_> = s["routes"]
         .as_array()
@@ -55,6 +268,13 @@ fn signature(s: &Value) -> String {
                 .collect::<Vec<_>>()
         ));
     }
+    if let Some(outputs) = s.get("output_fx") {
+        let mut identity = outputs.clone();
+        for fx in identity.as_object_mut().unwrap().values_mut() {
+            fx.as_object_mut().unwrap().remove("values");
+        }
+        structure.as_array_mut().unwrap().push(identity);
+    }
     // Luau table iteration order can change with each VM.
     structure.sort_all_objects();
     files::hash(&structure.to_string())
@@ -88,7 +308,9 @@ pub(super) fn save(
             }
         }
         ensure!(
-            s["processors"].as_array().is_some_and(|p| !p.is_empty())
+            s["fx"].is_object()
+                || s["output_fx"].is_object()
+                || s["processors"].as_array().is_some_and(|p| !p.is_empty())
                 || s["routes"]
                     .as_array()
                     .is_some_and(|rs| rs.iter().any(|r| r["composite"].is_object())),
@@ -114,9 +336,25 @@ pub(super) fn save(
         // Keep definitions and controls in the pinned preset. Scene wiring
         // only records which instance was on each cable.
         let mut routes = json!(cfg.routes);
-        for route in routes.as_array_mut().unwrap() {
-            if let Some(fx) = route.as_object_mut().unwrap().remove("composite") {
-                route["composite_id"] = fx["id"].clone();
+        for (i, route) in routes.as_array_mut().unwrap().iter_mut().enumerate() {
+            route.as_object_mut().unwrap().remove("composite");
+            let row = &graph["routes"][i];
+            if let Some(shared) = row["shared_from"].as_str() {
+                route["shared_from"] = json!(shared);
+                route["composite_id"] = row["composite"]["id"].clone();
+                continue;
+            }
+            let orig = if row["id"].is_string() {
+                s["routes"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|r| r["id"] == row["id"])
+            } else {
+                s["routes"].get(i)
+            };
+            if let Some(id) = orig.and_then(|r| r["composite"]["id"].as_str()) {
+                route["composite_id"] = json!(id);
             }
         }
         scene["overlay"] =
@@ -139,6 +377,7 @@ fn wait(s: &mut Value, reason: &str) {
     s["reason"] = json!(reason);
     s["routes"] = json!([]);
     s["graph"]["routes"] = json!([]);
+    s["graph"].as_object_mut().unwrap().remove("output_fx");
     // Keep only the current preset's management intent. Without a send,
     // no lease is acquired and no stale overlay route can run.
 }
@@ -174,7 +413,10 @@ pub(super) fn restore(model: &Model, inventory: &Value, s: &mut Value) -> Result
     let base = s["routes"].as_array().unwrap();
     let processors = s["processors"].as_array().unwrap();
     ensure!(
-        !processors.is_empty() || base.iter().any(|r| r["composite"].is_object()),
+        current_fx(model, s)?.is_object()
+            || s["output_fx"].is_object()
+            || !processors.is_empty()
+            || base.iter().any(|r| r["composite"].is_object()),
         "missing scene processor"
     );
     let mut graph = s["graph"].clone();
@@ -209,7 +451,7 @@ pub(super) fn restore(model: &Model, inventory: &Value, s: &mut Value) -> Result
             }
         } else {
             ensure!(
-                stored.get("composite_id").is_none()
+                (stored.get("composite_id").is_none() || stored["shared_from"].is_string())
                     && !base.iter().enumerate().any(|(n, o)| !matched.contains(&n)
                         && o["from"] == r["from"]
                         && o["to"] == r["to"]
@@ -251,6 +493,14 @@ pub(super) fn restore(model: &Model, inventory: &Value, s: &mut Value) -> Result
             }
             r["id"] = json!(id);
             r["manual"] = json!(true);
+            if let Some(shared) = stored["shared_from"].as_str() {
+                ensure!(
+                    base.iter()
+                        .any(|row| row["id"] == shared && row["from"] == r["from"]),
+                    "unknown shared FX source"
+                );
+                r["shared_from"] = json!(shared);
+            }
         }
     }
     for p in processors {

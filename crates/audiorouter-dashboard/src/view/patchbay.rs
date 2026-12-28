@@ -1094,7 +1094,7 @@ impl Dashboard {
             curves.push(([start, c1, c2, end], color));
             let above = mid.y >= 74. && (mid.y <= height * 0.5 || mid.y + 60. > height);
             let controls = self.controls(i, r, edge, Some(above), cx);
-            if let Some(badge) = route_fx::badge(r) {
+            if let Some(badge) = route_fx::badge(&self.data()["graph"], r) {
                 chips.push(
                     row()
                         .absolute()
