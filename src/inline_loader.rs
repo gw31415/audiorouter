@@ -1,11 +1,10 @@
-//! Signed macOS AudioNode and legacy AudioMonitor providers. Only discovery and teardown touch the filesystem,
-//! Security.framework and dyld. The callback owns one prepared context.
+//! Signed CLAP inline effects and independent device services.
 use crate::distribution::mac::{EFFECT_APP, EFFECT_ID, builtin_mix, role};
 use std::{
     ffi::{CStr, CString, c_char, c_void},
     fs::{self, OpenOptions},
     io::{Read, Write},
-    os::unix::{ffi::OsStrExt, fs::MetadataExt, fs::OpenOptionsExt},
+    os::unix::{ffi::OsStrExt, fs::MetadataExt, fs::OpenOptionsExt, fs::PermissionsExt},
     path::{Path, PathBuf},
     ptr::{NonNull, null_mut},
 };
@@ -13,12 +12,6 @@ use std::{
 use objc2_core_foundation::{CFDictionary, CFNumber, CFRetained, CFString, CFType, CFURL};
 
 type Dict = CFDictionary<CFString, CFType>;
-type Create = unsafe extern "C" fn(u32, u32, u32) -> *mut c_void;
-type Latency = unsafe extern "C" fn(*mut c_void) -> u32;
-type Destroy = unsafe extern "C" fn(*mut c_void);
-type Process = unsafe extern "C" fn(*mut c_void, *mut f32, u32, *const u8, u32);
-
-const ABI: u32 = 1;
 const MAX_BYTES: u64 = 32 * 1024 * 1024;
 const O_NOFOLLOW_ANY: i32 = 0x2000_0000;
 const O_NONBLOCK: i32 = 0x4;
@@ -172,33 +165,6 @@ fn native_host(req: &CFType) -> Option<()> {
     .then_some(())
 }
 
-fn manifest(info: &Dict, uid: &str, driver_id: &str) -> Option<(u32, String)> {
-    // SAFETY: process-lifetime Security.framework key.
-    let plist = dictionary(info.get(unsafe { &*kSecCodeInfoPList })?)?;
-    let provider = dictionary(plist.get(&CFString::from_str("AudioMonitorProvider"))?)?;
-    let version = provider
-        .get(&CFString::from_str("ABIVersion"))?
-        .downcast::<CFNumber>()
-        .ok()?;
-    if version.as_i32()? != ABI as i32
-        || string(&provider, "DeviceUID")? != uid
-        || string(&provider, "DriverBundleID")? != driver_id
-    {
-        return None;
-    }
-    let fourcc: [u8; 4] = string(&provider, "ParameterSelector")?
-        .as_bytes()
-        .try_into()
-        .ok()?;
-    if !fourcc.iter().all(u8::is_ascii_graphic) {
-        return None;
-    }
-    Some((
-        u32::from_be_bytes(fourcc),
-        string(&provider, "LibrarySHA256")?,
-    ))
-}
-
 fn sha256(data: &[u8]) -> Option<String> {
     use std::fmt::Write;
     let mut digest = [0u8; 32];
@@ -245,7 +211,7 @@ impl Snapshot {
             let ptr = mkdtemp(name.as_mut_ptr().cast());
             CStr::from_ptr(NonNull::new(ptr)?.as_ptr()).to_str().ok()?
         };
-        let snapshot = Self(Path::new(dir).join("AudioMonitor.dylib"));
+        let snapshot = Self(Path::new(dir).join("DeviceService.dylib"));
         OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -289,40 +255,11 @@ impl Drop for Library {
     }
 }
 
-const NODE_LIBRARY: &str = "Contents/Frameworks/AudioNode.dylib";
 const TEAM: &str = "P5X9736J6B";
 
 fn signed_id(info: &Dict) -> Option<String> {
     let key = unsafe { &*kSecCodeInfoIdentifier };
     Some(info.get(key)?.downcast::<CFString>().ok()?.to_string())
-}
-fn node_manifest(info: &Dict) -> Option<CFRetained<Dict>> {
-    let plist = dictionary(info.get(unsafe { &*kSecCodeInfoPList })?)?;
-    dictionary(plist.get(&CFString::from_str("AudioNodeProvider"))?)
-}
-fn node_library(
-    app: &Path,
-    info: &Dict,
-    req: &CFType,
-    bundle: &str,
-    kind: &str,
-    node: &str,
-) -> Option<Library> {
-    let manifest = node_manifest(info)?;
-    if team(info)? != TEAM
-        || signed_id(info)? != bundle
-        || manifest
-            .get(&CFString::from_str("ABIVersion"))?
-            .downcast::<CFNumber>()
-            .ok()?
-            .as_i32()?
-            != 1
-        || string(&manifest, "Kind")? != kind
-        || string(&manifest, "NodeID")? != node
-    {
-        return None;
-    }
-    signed_library(app, req, &manifest, bundle, "AudioNode")
 }
 fn signed_library(
     app: &Path,
@@ -345,121 +282,168 @@ fn signed_library(
         dlopen(path.as_ptr(), RTLD_NOW_LOCAL_FIRST)
     })?))
 }
-// A local loopback needs the existing channel mix only. It never loads a
-// library and still uses the same exclusive-writer gate and HAL fallback.
-pub(crate) enum Processor {
-    Loopback,
-    External(ExternalProcessor),
-    Node(crate::audio_node::Effect),
+const PLUGIN: &str = "dev.amas.koe.clap";
+const AC01: u32 = u32::from_be_bytes(*b"ac01");
+
+fn clap_digest(plist: &Dict, uid: &str, driver: &str) -> Option<String> {
+    let m = dictionary(plist.get(&CFString::from_str("CLAPProvider"))?)?;
+    if string(&m, "DeviceUID")? != uid
+        || string(&m, "DriverBundleID")? != driver
+        || string(&m, "ParameterSelector")? != "ac01"
+        || string(&m, "PluginID")? != PLUGIN
+    {
+        return None;
+    }
+    string(&m, "LibrarySHA256")
 }
 
-impl Processor {
-    pub fn reset(&mut self, samples: &mut [f32]) {
-        match self {
-            Self::Node(node) => node.reset(),
-            Self::External(provider) => provider.process(samples, &[]),
-            Self::Loopback => (),
+// Copy the complete signed bundle, since validating a loose Mach-O would
+// discard its signed Info.plist and resource seal. No recursive traversal.
+fn verified_bundle(app: &Path, digest: &str, req: &CFType) -> Option<tempfile::TempDir> {
+    let source = app.join("Contents/PlugIns/Koe.clap/Contents");
+    let tmp = tempfile::Builder::new()
+        .prefix("audiorouter.")
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir_in("/private/tmp")
+        .ok()?;
+    let bundle = tmp.path().join("Koe.clap");
+    let dest = bundle.join("Contents");
+    for name in [
+        "MacOS/Koe",
+        "Info.plist",
+        "Resources/CLAP-LICENSE.txt",
+        "_CodeSignature/CodeResources",
+    ] {
+        let file = OpenOptions::new()
+            .read(true)
+            .custom_flags(O_NOFOLLOW_ANY | O_NONBLOCK)
+            .open(source.join(name))
+            .ok()?;
+        let meta = file.metadata().ok()?;
+        if !meta.is_file() || !(1..=MAX_BYTES).contains(&meta.len()) {
+            return None;
+        }
+        let mut bytes = Vec::new();
+        file.take(MAX_BYTES + 1).read_to_end(&mut bytes).ok()?;
+        if bytes.len() as u64 != meta.len() || (name == "MacOS/Koe" && sha256(&bytes)? != digest) {
+            return None;
+        }
+        let target = dest.join(name);
+        fs::create_dir_all(target.parent()?).ok()?;
+        OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o500)
+            .open(target)
+            .ok()?
+            .write_all(&bytes)
+            .ok()?;
+    }
+    let info = signing_info(&bundle, req)?;
+    let plist = dictionary(info.get(unsafe { &*kSecCodeInfoPList })?)?;
+    (team(&info)? == TEAM
+        && signed_id(&info)? == PLUGIN
+        && string(&plist, "CFBundleIdentifier")? == PLUGIN
+        && string(&plist, "CFBundleExecutable")? == "Koe")
+        .then_some(tmp)
+}
+
+unsafe extern "C" {
+    fn ar_open(
+        entry: *const c_void,
+        path: *const c_char,
+        max: u32,
+        latency: *mut u32,
+    ) -> *mut c_void;
+    fn ar_close(effect: *mut c_void);
+    fn ar_reset(effect: *mut c_void);
+    fn ar_process(
+        effect: *mut c_void,
+        data: *mut f32,
+        n: u32,
+        params: *const u8,
+        len: usize,
+    ) -> bool;
+}
+
+pub(crate) struct Effect {
+    state: NonNull<c_void>,
+    latency: u32,
+    _library: Library,
+    _bundle: tempfile::TempDir,
+}
+// Only the unique tap calls process/reset. Live graph retirement transfers
+// ownership back to the controller after the last callback.
+unsafe impl Send for Effect {}
+impl Effect {
+    fn open(tmp: tempfile::TempDir, max: u32) -> Option<Self> {
+        let bundle = tmp.path().join("Koe.clap");
+        let path = CString::new(bundle.join("Contents/MacOS/Koe").as_os_str().as_bytes()).ok()?;
+        let root = CString::new(bundle.as_os_str().as_bytes()).ok()?;
+        let mut latency = 0;
+        // SAFETY: only the verified private snapshot reaches dyld. The entry
+        // table and all callbacks are pinned until ar_close has returned.
+        unsafe {
+            let lib = Library(NonNull::new(dlopen(path.as_ptr(), RTLD_NOW_LOCAL_FIRST))?);
+            let entry = lib.symbol(c"clap_entry")?;
+            let state = NonNull::new(ar_open(entry.as_ptr(), root.as_ptr(), max, &mut latency))?;
+            Some(Self {
+                state,
+                latency,
+                _library: lib,
+                _bundle: tmp,
+            })
         }
     }
-
+}
+impl Drop for Effect {
+    fn drop(&mut self) {
+        // SAFETY: no render owner remains and the library is still live.
+        unsafe { ar_close(self.state.as_ptr()) }
+    }
+}
+pub(crate) enum Processor {
+    Loopback,
+    Clap(Effect),
+}
+impl Processor {
+    pub fn reset(&mut self, _samples: &mut [f32]) {
+        if let Self::Clap(e) = self {
+            unsafe { ar_reset(e.state.as_ptr()) }
+        }
+    }
     pub fn selector(&self) -> u32 {
         match self {
-            Self::Node(node) => node.selector,
             Self::Loopback => 0,
-            Self::External(provider) => provider.selector,
+            Self::Clap(_) => AC01,
         }
     }
-
     pub fn latency_frames(&self) -> usize {
         match self {
             Self::Loopback => 0,
-            Self::External(provider) => provider.latency as usize,
-            Self::Node(node) => node.latency_frames(),
+            Self::Clap(e) => e.latency as usize,
         }
     }
-
     pub fn process(&mut self, samples: &mut [f32], params: &[u8]) -> bool {
-        match self {
-            Self::Loopback => (),
-            Self::External(provider) => provider.process(samples, params),
-            Self::Node(node) => return node.process(samples, params),
-        }
-        if samples.iter().all(|x| x.is_finite()) {
-            true
-        } else {
-            samples.fill(0.);
-            false
-        }
-    }
-}
-
-pub(crate) struct ExternalProcessor {
-    _library: Library,
-    context: NonNull<c_void>,
-    render: Process,
-    destroy: Destroy,
-    selector: u32,
-    latency: u32,
-    channels: usize,
-    max_samples: usize,
-}
-
-// SAFETY: ABI v1 contexts allow exclusive transfer between threads.
-// Calls require &mut self and the context is never shared.
-unsafe impl Send for ExternalProcessor {}
-
-impl ExternalProcessor {
-    pub fn process(&mut self, samples: &mut [f32], params: &[u8]) {
-        let Ok(len) = u32::try_from(params.len()) else {
-            samples.fill(0.);
-            return;
-        };
-        if !samples.len().is_multiple_of(self.channels) {
-            samples.fill(0.);
-            return;
-        }
-        for chunk in samples.chunks_mut(self.max_samples) {
-            // SAFETY: validated v1 ABI. The exclusive context and both buffers
-            // are live for this call. No chunk exceeds the negotiated bound.
-            unsafe {
-                (self.render)(
-                    self.context.as_ptr(),
-                    chunk.as_mut_ptr(),
-                    (chunk.len() / self.channels) as u32,
+        if let Self::Clap(e) = self {
+            // SAFETY: Tap bounds each mono slice by the prepared u32 period;
+            // both slices are borrowed only for this call.
+            return unsafe {
+                ar_process(
+                    e.state.as_ptr(),
+                    samples.as_mut_ptr(),
+                    samples.len() as u32,
                     params.as_ptr(),
-                    len,
-                );
-            }
+                    params.len(),
+                )
+            };
         }
-    }
-}
-
-impl Drop for ExternalProcessor {
-    fn drop(&mut self) {
-        // SAFETY: unique successful create, destroyed before dropping _library.
-        unsafe {
-            (self.destroy)(self.context.as_ptr());
+        let ok = samples.iter().all(|x| x.is_finite());
+        if !ok {
+            samples.fill(0.);
         }
+        ok
     }
-}
-
-// Only a genuinely missing image AND absent declaration allow legacy.
-fn requires_node(plist: &Dict, app: &Path) -> bool {
-    plist
-        .get(&CFString::from_str("AudioNodeProvider"))
-        .is_some()
-        || !matches!(app.join(NODE_LIBRARY).symlink_metadata(),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound)
-}
-
-fn format_matches(m: &Dict, rate: u32, channels: u32) -> bool {
-    [("SampleRate", rate), ("Channels", channels)]
-        .into_iter()
-        .all(|(key, value)| {
-            m.get(&CFString::from_str(key)).is_none_or(|v| {
-                v.downcast::<CFNumber>().ok().and_then(|n| n.as_i64()) == Some(value.into())
-            })
-        })
 }
 
 pub(crate) fn load(
@@ -500,101 +484,12 @@ pub(crate) fn load(
     {
         return None;
     }
-    // Either sign of a newer node is authoritative, even if malformed.
-    if requires_node(&plist, app) {
-        let m = node_manifest(&info)?;
-        if string(&m, "DeviceUID")? != uid
-            || string(&m, "DriverBundleID")? != driver_bundle_id
-            || !format_matches(&m, rate, channels)
-        {
-            return None;
-        }
-        let selector = match policy.control {
-            Some("AC01") if string(&m, "ParameterSelector")? == "ac01" => {
-                u32::from_be_bytes(*b"ac01")
-            }
-            None if m.get(&CFString::from_str("ParameterSelector")).is_none() => 0,
-            _ => return None,
-        };
-        let lib = node_library(app, &info, &req, policy.bundle, "Effect", uid)?;
-        return crate::audio_node::Effect::new(lib, uid, selector, rate, channels, max_frames)
-            .map(Processor::Node);
-    }
-    if !policy.legacy {
+    if policy.bundle != EFFECT_ID || policy.control != Some("AC01") {
         return None;
     }
-    let max_samples = (channels as usize).checked_mul(max_frames as usize)?;
-    let (selector, _) = manifest(&info, uid, driver_bundle_id)?;
-    if selector != u32::from_be_bytes(*b"ac01") {
-        return None;
-    }
-    let legacy = dictionary(plist.get(&CFString::from_str("AudioMonitorProvider"))?)?;
-    let lib = signed_library(app, &req, &legacy, policy.bundle, "AudioMonitor")?;
-    // SAFETY: only the digest-bound legacy image may provide these symbols.
-    unsafe {
-        let version: unsafe extern "C" fn() -> u32 =
-            std::mem::transmute(lib.symbol(c"audio_monitor_abi")?);
-        if version() != ABI {
-            return None;
-        }
-        let create: Create = std::mem::transmute(lib.symbol(c"audio_monitor_create")?);
-        let destroy: Destroy = std::mem::transmute(lib.symbol(c"audio_monitor_destroy")?);
-        let render: Process = std::mem::transmute(lib.symbol(c"audio_monitor_process")?);
-        let latency_frames: Latency =
-            std::mem::transmute(lib.symbol(c"audio_monitor_latency_frames")?);
-        let context = NonNull::new(create(rate, channels, max_frames))?;
-        let latency = latency_frames(context.as_ptr());
-        if latency > rate {
-            destroy(context.as_ptr());
-            return None;
-        }
-        Some(Processor::External(ExternalProcessor {
-            _library: lib,
-            context,
-            render,
-            destroy,
-            selector,
-            latency,
-            channels: channels as usize,
-            max_samples,
-        }))
-    }
-}
-
-#[cfg(test)]
-pub(crate) fn fixture(role: u32) -> Library {
-    fixture_with_selection(role, true)
-}
-
-#[cfg(test)]
-pub(crate) fn fixture_with_selection(role: u32, selection: bool) -> Library {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("fixture.dylib");
-    assert!(
-        std::process::Command::new("clang")
-            .args([
-                "-dynamiclib",
-                "-std=c11",
-                "-Wall",
-                "-Wextra",
-                "-Werror",
-                "-Iprotocol/include",
-                "protocol/tests/fixture.c"
-            ])
-            .arg(format!("-DROLE={role}"))
-            .arg(if selection {
-                "-UNO_SELECTION"
-            } else {
-                "-DNO_SELECTION"
-            })
-            .arg("-o")
-            .arg(&path)
-            .status()
-            .unwrap()
-            .success()
-    );
-    let name = CString::new(path.as_os_str().as_bytes()).unwrap();
-    Library(NonNull::new(unsafe { dlopen(name.as_ptr(), RTLD_NOW_LOCAL_FIRST) }).unwrap())
+    let digest = clap_digest(&plist, uid, driver_bundle_id)?;
+    let tmp = verified_bundle(app, &digest, &req)?;
+    Effect::open(tmp, max_frames).map(Processor::Clap)
 }
 
 #[cfg(test)]
@@ -614,25 +509,7 @@ mod tests {
     }
 
     #[test]
-    fn malformed_new_role_never_uses_the_legacy_image() {
-        let dir = tempfile::tempdir().unwrap();
-        let legacy = Dict::from_slices(
-            &[&CFString::from_str("AudioMonitorProvider")],
-            &[&CFString::from_str("placeholder")],
-        );
-        let both = Dict::from_slices(
-            &[
-                &CFString::from_str("AudioMonitorProvider"),
-                &CFString::from_str("AudioNodeProvider"),
-            ],
-            &[&CFString::from_str("placeholder"), &CFNumber::new_i32(0)],
-        );
-        assert!(!requires_node(&legacy, dir.path()));
-        assert!(requires_node(&both, dir.path()));
-        let path = dir.path().join(NODE_LIBRARY);
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::os::unix::fs::symlink("missing", &path).unwrap();
-        assert!(requires_node(&legacy, dir.path()));
+    fn refuses_other_devices() {
         assert!(load("Koe_UID", "org.example.driver", 48000, 1, 128).is_none());
         assert!(
             load(
@@ -647,39 +524,44 @@ mod tests {
     }
 
     #[test]
-    fn rejects_unrelated_or_malformed_manifests() {
-        let manifest_for = |abi, selector| {
-            let provider = Dict::from_slices(
-                &[
-                    &CFString::from_str("ABIVersion"),
-                    &CFString::from_str("DeviceUID"),
-                    &CFString::from_str("DriverBundleID"),
-                    &CFString::from_str("ParameterSelector"),
-                    &CFString::from_str("LibrarySHA256"),
-                ],
-                &[
-                    &CFNumber::new_i32(abi),
-                    &CFString::from_str("device"),
-                    &CFString::from_str("org.example.driver"),
-                    &CFString::from_str(selector),
-                    &CFString::from_str("digest"),
-                ],
-            );
-            let plist =
-                Dict::from_slices(&[&CFString::from_str("AudioMonitorProvider")], &[&provider]);
-            // SAFETY: process-lifetime signing dictionary key.
-            Dict::from_slices(&[unsafe { &*kSecCodeInfoPList }], &[&plist])
-        };
-        let id = "org.example.driver";
-        let info = manifest_for(1, "ctrl");
-        assert_eq!(
-            manifest(&info, "device", id),
-            Some((u32::from_be_bytes(*b"ctrl"), "digest".to_owned()))
+    #[ignore = "requires a signed Koe.app stage"]
+    fn signed_clap_stage() {
+        let app = fs::canonicalize(std::env::var_os("CLAP_TEST_APP").unwrap()).unwrap();
+        let req = developer_id().unwrap();
+        let info = signing_info(&app, &req).unwrap();
+        assert_eq!(team(&info).unwrap(), TEAM);
+        assert_eq!(signed_id(&info).unwrap(), EFFECT_ID);
+        let plist = dictionary(info.get(unsafe { &*kSecCodeInfoPList }).unwrap()).unwrap();
+        let driver = crate::distribution::mac::EFFECT_DRIVER;
+        assert!(clap_digest(&plist, "wrong", driver).is_none());
+        assert!(clap_digest(&plist, "Koe_UID", "wrong").is_none());
+        let digest = clap_digest(&plist, "Koe_UID", driver).unwrap();
+        assert!(verified_bundle(&app, "wrong", &req).is_none());
+        let tmp = verified_bundle(&app, &digest, &req).unwrap();
+        assert_eq!(fs::metadata(tmp.path()).unwrap().mode() & 0o077, 0);
+        let path = tmp.path().join("Koe.clap/Contents/MacOS/Koe");
+        let path = CString::new(path.as_os_str().as_bytes()).unwrap();
+        let lib =
+            Library(NonNull::new(unsafe { dlopen(path.as_ptr(), RTLD_NOW_LOCAL_FIRST) }).unwrap());
+        assert!(lib.symbol(c"clap_entry").is_some());
+        drop(lib);
+        // Exercise the signed resource seal independently of the Mach-O hash.
+        let dir = tempfile::tempdir().unwrap();
+        let copy = dir.path().canonicalize().unwrap().join("Koe.app");
+        assert!(
+            std::process::Command::new("/usr/bin/ditto")
+                .arg(&app)
+                .arg(&copy)
+                .status()
+                .unwrap()
+                .success()
         );
-        assert!(manifest(&info, "unknown", id).is_none());
-        assert!(manifest(&info, "device", "another.driver").is_none());
-        assert!(manifest(&manifest_for(2, "ctrl"), "device", id).is_none());
-        assert!(manifest(&manifest_for(1, "abc"), "device", id).is_none());
+        let contents = copy.join("Contents/PlugIns/Koe.clap/Contents");
+        fs::write(contents.join("Resources/CLAP-LICENSE.txt"), b"changed").unwrap();
+        assert!(verified_bundle(&copy, &digest, &req).is_none());
+        assert!(signing_info(&copy, &req).is_none());
+        fs::remove_file(contents.join("MacOS/Koe")).unwrap();
+        assert!(verified_bundle(&copy, &digest, &req).is_none());
     }
 
     #[test]

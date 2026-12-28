@@ -567,7 +567,7 @@ fn pinned(
                 ensure!(
                     matched["uid"]
                         .as_str()
-                        .is_some_and(|s| s.starts_with(crate::virtual_devices::UID_PREFIX)),
+                        .is_some_and(crate::devices::mix_namespace),
                     "device_missing: {device}"
                 );
                 loopbacks.insert(device.to_owned(), format!("id:{id}"));
@@ -1513,7 +1513,7 @@ impl Controller {
             return Ok(());
         }
         let config: Config = serde_json::from_value(published["config"].clone())?;
-        let registry: virtual_devices::Registry = serde_json::from_value(saved)?;
+        let registry = virtual_devices::Registry::read(&self.dir, saved)?;
         let plan = validate_config(config).map_err(|e| anyhow::anyhow!(e.join("; ")))?;
         self.virtual_devices = registry.published_entries(&plan.config)?;
         self.virtual_sample_rate = plan.config.engine.sample_rate;
@@ -1593,7 +1593,7 @@ impl Controller {
                 published_engine =
                     serde_json::from_value(saved["published"]["config"]["engine"].clone())?;
             }
-            serde_json::from_value(saved)?
+            virtual_devices::Registry::read(&self.dir, saved)?
         } else {
             ensure!(
                 self.virtual_devices.is_empty(),

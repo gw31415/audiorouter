@@ -282,6 +282,7 @@ struct Gate {
     origin: Instant,
     allowed: AtomicU64,
     rendered: AtomicU64,
+    failed: AtomicBool,
     heartbeat: AtomicU64,
     timeout_ms: u64,
     selected: AtomicU64,
@@ -297,6 +298,7 @@ impl Gate {
             origin: Instant::now(),
             allowed: 0.into(),
             rendered: 0.into(),
+            failed: false.into(),
             heartbeat: 0.into(),
             selected: 0.into(),
             trace: tracing::enabled!(tracing::Level::TRACE),
@@ -359,7 +361,26 @@ pub(super) struct Control {
 }
 
 impl Control {
+    pub(super) fn warning(&self) -> Option<String> {
+        self.gate.failed.load(Ordering::Acquire).then(|| {
+            format!(
+                "{}: Inline の処理に失敗したため、処理済みのデバイス入力に切り替えました。",
+                self.alias
+            )
+        })
+    }
+
     pub(super) fn refresh(&mut self) -> bool {
+        if self.gate.failed.load(Ordering::Acquire) {
+            if self.gate.allowed.swap(0, Ordering::AcqRel) != 0 {
+                tracing::error!(
+                    alias = self.alias,
+                    "inline processor failed; disabled until stream rebuild, using HAL return"
+                );
+            }
+            self.last = false;
+            return false;
+        }
         // A process may disappear between the list and its properties.
         // Retry a torn inventory once before handing over to the HAL feed.
         let exclusive = exclusive_writer(self.id).or_else(|| exclusive_writer(self.id));
@@ -532,6 +553,7 @@ impl<P: Render> Tap<P> {
                 self.limiter.as_mut(),
             );
             if !self.processor.process(dst, &p.bytes[..p.len]) {
+                self.gate.failed.store(true, Ordering::Release);
                 self.gate.rendered.store(0, Ordering::Release);
                 self.session = 0;
                 return;
@@ -644,6 +666,7 @@ pub(super) struct Plan {
     pub(super) taps: HashMap<String, Vec<Tap>>,
     pub(super) returns: HashMap<usize, Alternate>,
     pub(super) controls: Vec<Control>,
+    pub(super) warnings: Vec<String>,
 }
 
 fn unique_alias(devices: &ResolvedAudioDevices, alias: &str, uid: &cpal::DeviceId) -> bool {
@@ -685,7 +708,8 @@ impl Retained {
             let index = *pos;
             *pos += 1;
             keep.previous_returns.extend(&control.returns);
-            if monitors.get(alias) != Some(&control.endpoint)
+            if control.gate.failed.load(Ordering::Acquire)
+                || monitors.get(alias) != Some(&control.endpoint)
                 || plan.device_by_name(alias).is_none_or(|d| {
                     engine.committed_lease.get(&d.device) != engine.lease_endpoint.get(&d.device)
                 })
@@ -898,6 +922,14 @@ impl Plan {
                 channels as u32,
                 src.frames,
             ) else {
+                if crate::distribution::mac::fixed_effect(uid.id(), bundle) {
+                    result.warnings.push(format!("{alias}: Koe の Inline を利用できません。Koe.app 0.6 以降と署名を確認してください。"));
+                    tracing::warn!(
+                        alias,
+                        bundle,
+                        "Koe CLAP unavailable; check Koe.app version and signature. Using the HAL return"
+                    );
+                }
                 continue;
             };
             let effect = !matches!(&processor, Processor::Loopback);
@@ -975,7 +1007,14 @@ impl Plan {
                 session: 0,
             };
             control.refresh();
-            tracing::debug!(alias, bundle, "loaded inline monitor provider");
+            tracing::info!(
+                alias,
+                bundle,
+                frames,
+                latency = processor.latency_frames(),
+                backend = if effect { "CLAP" } else { "Loopback" },
+                "loaded inline monitor provider"
+            );
             result.controls.push(control);
             result.taps.entry(source.clone()).or_default().push(Tap {
                 processor,
@@ -1092,6 +1131,19 @@ mod tests {
     }
     fn meter() -> StreamMeters {
         StreamMeters::new(&MeterBank::empty(), "test", 2, 2, false)
+    }
+
+    #[test]
+    fn failed_inline_reports_until_rebuilt() {
+        let (mut control, mut tap, _) = setup();
+        assert!(control.warning().is_none());
+        control.publish(&[1]);
+        tap.gate.failed.store(true, Ordering::Release);
+        assert!(!control.refresh());
+        assert_eq!(tap.gate.allowed.load(Ordering::Acquire), 0);
+        assert!(control.warning().unwrap().contains("Inline"));
+        tap.push(&[0.; 4], 2, &meter());
+        assert!(!tap.gate.live());
     }
 
     #[test]

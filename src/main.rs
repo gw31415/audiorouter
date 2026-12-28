@@ -1,6 +1,5 @@
 mod app_capture;
 mod audio;
-mod audio_node;
 mod cli;
 mod daemon;
 mod dashboard;

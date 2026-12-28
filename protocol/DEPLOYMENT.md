@@ -23,10 +23,7 @@ A failed native verification cannot authorize a fallback library.
 
 ## Audio and ownership
 
-[AudioNode](SPEC.md) defines the real-time ABI. Koe uses the Effect role
-at 48 kHz mono. Its AudioNodeProvider declares NodeID and DeviceUID
-`Koe_UID`, DriverBundleID `dev.amas.koe.driver` and ParameterSelector
-`ac01`. The signed library identifier is `dev.amas.koe.AudioNode`.
+The [CLAP profile](SPEC.md) specifies Koe's signed plug-in and parameters.
 Copy two potentially unaligned little-endian Float32 values from ac01
 (exactly eight bytes, finite, absolute value at most 12). Keep the
 exclusive-writer checks and HAL fallback. DM02 timing negotiation via
@@ -37,7 +34,7 @@ When the selected preset assigns Koe, `processor.set` edits the live bindings an
 stores those adjustments with the rest of the preset. Without that assignment, AudioRouterMenu can maintain standalone
 control using Koe’s separate local settings, even without live routes.
 
-AppCapture runs its Source internally and feeds [its own driver](https://github.com/gw31415/appcapture/blob/main/include/AppCapture.h).
+AppCapture reads its capture ring internally and feeds [its own driver](https://github.com/gw31415/appcapture/blob/main/include/AppCapture.h).
 AudioRouter reads the published inputs through Core Audio. The signed
 `AudioDeviceService` entry names `AppCaptureService.dylib` with identifier
 `dev.amas.appcapture.AppCaptureService`. The settings panel uses
@@ -64,7 +61,8 @@ From the repository root on Apple Silicon with Xcode and the matching
 Developer ID Application identity, run
 
 ```sh
-scripts/test-audio-node.sh
+scripts/test-clap.sh
+CLAP_TEST_APP=/Applications/Koe.app cargo test --locked --bin audiorouter signed_clap_stage -- --ignored
 APP_VERSION="$(awk -F'"' '/^version = / {print $2; exit}' Cargo.toml)" cargo build --workspace --release --locked
 stage="$(mktemp -d)/AudioRouter"
 scripts/stage-cask.sh "$stage"
@@ -78,9 +76,9 @@ process owns the service and status icon. Staging checks AudioRouter.app without
 an independently built, signed AppCapture distribution, run
 
 ```sh
-AUDIO_NODE_TEST_APP=/Applications/AppCapture.app \
+AUDIO_SERVICE_TEST_APP=/Applications/AppCapture.app \
 AUDIO_SERVICE_TEST_DRIVER=/Library/Audio/Plug-Ins/HAL/AppCapture.driver \
-cargo test --locked --bin audiorouter audio_node::tests::signed_stage -- --ignored --exact
+cargo test --locked --bin audiorouter app_capture::service::tests::signed_stage -- --ignored --exact
 ```
 
 Use `test-signed.sh` in the AppCapture repository with `CODE_SIGN_IDENTITY` for
@@ -106,3 +104,16 @@ VIRTUALMIX_STAGE=../virtualmix/build/VirtualMix cargo test --locked --bin audior
 AppCapture has its own archive. `scripts/package.sh` in the AppCapture
 repository tests, signs and notarizes `AppCapture/` into
 `build/AppCapture-macos-arm64.zip`.
+
+## Virtual mix identity
+
+Before removing a bundled driver, run `scripts/preserve-mix-uids.py`
+with the old service active. The script compares the accepted root, live
+inventory, published IDs and registry UUIDs. It writes a private
+`preserved-mix-uids.json` next to `virtual-registry.json`. Keep these together
+in backups. It never edits presets, scenes, virtual.toml or the registry.
+VirtualMix 0.1.1 recognizes bit 29 of the arv2 channel word to preserve
+the original `dev.amas.audiorouter.` prefix and its hidden writer. New mixes
+and existing VirtualMix IDs use `dev.amas.virtualmix.`. The live driver
+must be VirtualMix for both namespaces. Remove the previous HAL driver
+before restoring the original IDs. Duplicate publication is refused.

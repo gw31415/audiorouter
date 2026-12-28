@@ -209,10 +209,41 @@ fn check(rc: i32, bytes: &[u8]) -> Result<()> {
 mod tests {
     use super::*;
     #[test]
+    #[ignore = "requires a staged Developer ID build"]
+    fn signed_stage() {
+        let path =
+            std::fs::canonicalize(std::env::var_os("AUDIO_SERVICE_TEST_APP").unwrap()).unwrap();
+        let driver =
+            std::fs::canonicalize(std::env::var_os("AUDIO_SERVICE_TEST_DRIVER").unwrap()).unwrap();
+        let load = |app: &std::path::Path, driver: &std::path::Path| {
+            crate::inline_loader::registration::staged_service(app, driver)
+        };
+        assert!(load(&path, &path).is_none());
+        let library = load(&path, &driver).expect("signed service image");
+        assert!(library.symbol(c"audio_device_service_get_api").is_some());
+        crate::app_capture::verify_staged_api(library).expect("DeviceService v1 selection ABI");
+        // Modify a private copy only. Reject before reaching the ABI getter.
+        let dir = tempfile::tempdir().unwrap();
+        let copy = dir.path().canonicalize().unwrap().join("AppCapture.app");
+        assert!(
+            std::process::Command::new("/usr/bin/ditto")
+                .arg(path)
+                .arg(&copy)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let lib = copy.join("Contents/Frameworks/AppCaptureService.dylib");
+        let mut bytes = std::fs::read(&lib).unwrap();
+        bytes[0] ^= 1;
+        std::fs::write(&lib, bytes).unwrap();
+        assert!(load(&copy, &driver).is_none());
+    }
+    #[test]
     #[ignore = "requires Developer ID signed service and test driver, isolated configuration"]
     fn signed_inventory_without_open() {
         let path = |key| std::fs::canonicalize(std::env::var_os(key).unwrap()).unwrap();
-        let app = path("AUDIO_NODE_TEST_APP");
+        let app = path("AUDIO_SERVICE_TEST_APP");
         let driver = path("AUDIO_SERVICE_TEST_DRIVER");
         let p = crate::inline_loader::registration::verify_declaration(
             &app,

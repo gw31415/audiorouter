@@ -48,8 +48,8 @@ form directly. Device management retains the full inventory.
 
 [DeviceProvider](protocol/DeviceProvider.md) describes signed registration,
 device kinds and available operations. [DeviceOptions](protocol/include/DeviceOptions.h)
-defines embedded settings. [AudioNode](protocol/SPEC.md) covers real-time
-Effects and Sources. [DeviceService](protocol/DeviceService.md) covers
+defines embedded settings. [CLAP](protocol/SPEC.md) covers the real-time
+inline effect. [DeviceService](protocol/DeviceService.md) covers
 optional management by a standalone or delegated owner. See the
 [deployment profile](protocol/DEPLOYMENT.md) for the supported combinations.
 

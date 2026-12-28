@@ -497,10 +497,11 @@ checksum = "1505bd5d3d116872e7271a6d4e16d81d0c8570876c8de68093a09ac269d8aac0"
 
 [[package]]
 name = "audiorouter"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "anyhow",
  "audiorouter-core",
+ "cc",
  "clap",
  "clap_complete",
  "cpal",
@@ -531,7 +532,7 @@ dependencies = [
 
 [[package]]
 name = "audiorouter-core"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "anyhow",
  "cpal",
@@ -544,7 +545,7 @@ dependencies = [
 
 [[package]]
 name = "audiorouter-dashboard"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "async-channel 2.5.0",
  "audiorouter",

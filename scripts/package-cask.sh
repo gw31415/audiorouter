@@ -7,7 +7,7 @@ version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
 profile=${NOTARY_PROFILE:?Set NOTARY_PROFILE to a notarytool keychain profile}
 export APP_VERSION="$version"
 cargo build --workspace --release --locked
-scripts/test-audio-node.sh
+scripts/test-clap.sh
 CODE_SIGN_IDENTITY="${CODE_SIGN_IDENTITY:-Developer ID Application}" python3 protocol/tests/signed-helper.py
 temp=$(mktemp -d)
 trap 'rm -rf "$temp"' EXIT

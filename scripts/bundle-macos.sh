@@ -28,6 +28,7 @@ mkdir -p "$(dirname "$app")"
 mkdir "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp "$root/assets/AppIcon.icns" "$app/Contents/Resources/"
+cp "$root/vendor/clap/LICENSE" "$app/Contents/Resources/CLAP-LICENSE.txt"
 cp "$bin/audiorouter" "$bin/audiorouter-dashboard" "$app/Contents/MacOS/"
 # The GUI resident runs both AppKit and the service under the existing menu identity.
 menu="$app/Contents/Helpers/AudioRouterMenu.app"

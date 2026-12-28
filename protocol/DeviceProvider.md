@@ -1,6 +1,6 @@
 # Device Provider 1
 
-Device management is independent of AudioNode, the realtime callback and audio
+Device management is independent of CLAP, the realtime callback and audio
 routing. Listing, creating and configuring a device must never implicitly change
 system defaults or connect routes. Discovery, search and dry runs do not
 prepare a service or initiate audio. Opening a device's settings or applying

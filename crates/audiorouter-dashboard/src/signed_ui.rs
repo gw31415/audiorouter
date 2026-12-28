@@ -131,7 +131,7 @@ mod tests {
             official["panelInfo"]["MinimumContentSize"]["Width"] = invalid;
             assert_eq!(dimensions(&official), legacy);
         }
-        official["panelInfo"]["Library"] = json!("AudioNode.dylib");
+        official["panelInfo"]["Library"] = json!("Untrusted.dylib");
         assert!(!allowed(&official));
         for (key, value) in [
             ("ABIVersion", json!(2)),

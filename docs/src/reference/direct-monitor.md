@@ -85,65 +85,20 @@ zero warm-up frames. It applies the incoming mix and limiter locally and
 uses the same exclusive-writer checks and fallback as external providers.
 No library is loaded for this path.
 
-## AudioNode 1.0
+## CLAP inline monitoring
 
-AudioRouter uses an in-place Effect for compatible Koe builds. Creation
-negotiates a fixed processing delay. Invalid blocks, short Effect writes
-and nonfinite samples disable that context and return playback to HAL.
-AppCapture hosts a clocked Source internally. AudioRouter reads its
-published stereo inputs through Core Audio. DM02 remains an independent
-driver capability.
+AudioRouter 0.10 loads the signed plug-in inside Koe 0.6 or later. The host
+verifies the live driver, app, plug-in bundle and executable digest before
+loading. Both Pitch and Formant are applied at the start of each 48 kHz
+mono block. The processor reports 88 frames of delay, about 1.83 ms.
+No extra block is queued for the plug-in. A disabled effect returns
+monitoring to the processed HAL input. Update both apps and restart the
+service if Koe Inline is unavailable. The resident log identifies CLAP,
+the negotiated period and the processing delay at stream creation.
 
-The [C ABI and contract](https://github.com/gw31415/audiorouter/tree/main/protocol)
-describe both roles. The [deployment profile](https://github.com/gw31415/audiorouter/blob/main/protocol/DEPLOYMENT.md)
-specifies the accepted paths, identities and signed manifests. The distributed host allows Koe’s 48 kHz mono Effect with the AC01
-control codec (two little-endian Float32 values). Unknown control codecs
-are rejected. A signed helper, HAL timing support or a valid declaration
-alone cannot authorize an in-process Effect or embedded UI. Additional
-native roles require explicit distribution support.
-
-## AudioMonitor ABI 1 (legacy)
-
-This compatibility path is restricted to the approved Koe role. It is
-available only when both the newer AudioNode declaration and image are
-absent. An invalid new image blocks fallback. The app in `/Applications` bundles
-`Contents/Frameworks/AudioMonitor.dylib`. The app, library and installed
-HAL driver must be Developer ID signed by the same team. AudioRouter
-looks up the live driver through the HAL plugin device list and requires
-a matching root-owned driver in `/Library/Audio/Plug-Ins/HAL`. It verifies
-the signed manifest and SHA-256 digest of a private library copy before
-loading. No configuration key or device-provided file path selects code.
-
-The app's Info.plist contains an `AudioMonitorProvider` dictionary.
-
-| Key | Type | Value |
-| --- | --- | --- |
-| `ABIVersion` | Integer | 1 |
-| `DeviceUID` | String | Core Audio UID |
-| `DriverBundleID` | String | HAL plugin bundle ID |
-| `ParameterSelector` | String | `ac01`, a global, unqualified CFPropertyList property advertised in `cust` |
-| `LibrarySHA256` | String | Lowercase SHA-256 hex digest of the signed dylib |
-
-Export the following C symbols.
-
-```c
-#include <stdint.h>
-uint32_t audio_monitor_abi(void);
-void *audio_monitor_create(uint32_t rate, uint32_t channels, uint32_t max_frames);
-uint32_t audio_monitor_latency_frames(void *ctx);
-void audio_monitor_process(void *ctx, float *interleaved, uint32_t frames,
-                           const uint8_t *parameters, uint32_t length);
-void audio_monitor_destroy(void *ctx);
-```
-
-Return ABI 1 and create one exclusive, movable context per stream. Return
-NULL for unsupported formats. Report the processing delay in frames, up to
-one second. Process interleaved Float32 in place without blocking, logging,
-allocating per block or retaining callback pointers. The parameter property
-returns CFData of 1–64 bytes. An empty packet resets state and silences
-the buffer. A malformed packet must also produce silence. Destroy the
-context after processing stops. Treat provider code as trusted native code
-with access to the host process and its authorized audio.
+See the [host profile](https://github.com/gw31415/audiorouter/blob/main/protocol/SPEC.md)
+and [deployment checks](https://github.com/gw31415/audiorouter/blob/main/protocol/DEPLOYMENT.md).
+AppCapture remains a Core Audio source with independent management.
 
 ## DM02 provider contract
 

@@ -1,0 +1,15 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")/.."
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+xcrun clang -std=c11 -Wall -Wextra -Werror -Isrc -Ivendor/clap/include \
+    -framework CoreFoundation src/clap_host.c protocol/tests/clap.c -o "$tmp/clap"
+"$tmp/clap"
+cargo test --locked --bin audiorouter
+cargo test --locked -p audiorouter-dashboard --bin audiorouter-dashboard
+for fixture in host_layout settings_layout preset_layout route_actions; do
+    xcrun clang -fobjc-arc -fblocks -framework AppKit -Iprotocol/include \
+        "crates/audiorouter-dashboard/tests/$fixture.m" -o "$tmp/$fixture"
+    "$tmp/$fixture"
+done

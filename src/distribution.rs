@@ -20,7 +20,7 @@ pub(crate) fn requires_control(uid: &str) -> bool {
 pub(crate) fn possible_loopback(d: &Value) -> bool {
     let uid = d["uid"].as_str().unwrap_or_default();
     requires_control(uid)
-        || uid.starts_with(crate::virtual_devices::UID_PREFIX)
+        || crate::devices::mix_namespace(uid)
         || (d["physical"] != true && d["maxInputChannels"].as_u64().unwrap_or(0) > 0)
 }
 
@@ -73,12 +73,7 @@ pub(crate) mod mac {
     }
 
     pub(crate) fn builtin_mix(uid: &str, driver: &str) -> bool {
-        driver == crate::virtual_devices::BUNDLE_ID
-            && uid
-                .strip_prefix(crate::virtual_devices::UID_PREFIX)
-                .is_some_and(|token| {
-                    token.len() == 32 && token.bytes().all(|b| b.is_ascii_hexdigit())
-                })
+        driver == crate::virtual_devices::BUNDLE_ID && crate::devices::mix_token(uid).is_some()
     }
 }
 
@@ -98,6 +93,9 @@ mod tests {
         ));
         assert!(!builtin_mix("Koe_UID", crate::virtual_devices::BUNDLE_ID));
         assert!(builtin_mix(uid, crate::virtual_devices::BUNDLE_ID));
+        let old = "dev.amas.audiorouter.0123456789abcdef0123456789abcdef";
+        assert!(builtin_mix(old, crate::virtual_devices::BUNDLE_ID));
+        assert!(!builtin_mix(old, "dev.amas.audiorouter.driver"));
     }
 }
 

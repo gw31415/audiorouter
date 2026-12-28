@@ -193,11 +193,7 @@ pub(super) fn restore(model: &Model, inventory: &Value, s: &mut Value) -> Result
                         .find(|d| d["id"] == id)
                 {
                     let uid = device["uid"].as_str().unwrap_or("");
-                    let loopback = uid
-                        .strip_prefix("dev.amas.virtualmix.")
-                        .is_some_and(|uuid| {
-                            uuid.len() == 32 && uuid.bytes().all(|b| b.is_ascii_hexdigit())
-                        });
+                    let loopback = audiorouter_core::devices::mix_token(uid).is_some();
                     unsafe_output |= device["safeMonitor"] != true
                         && !loopback
                         && !processors.iter().any(|p| p["uid"] == uid);

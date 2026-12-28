@@ -1,4 +1,4 @@
-name: AudioNode
+name: CLAP
 on:
   pull_request:
   push:
@@ -39,4 +39,4 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
       - name: Test C ABI, host and driver
-        run: scripts/test-audio-node.sh
+        run: scripts/test-clap.sh

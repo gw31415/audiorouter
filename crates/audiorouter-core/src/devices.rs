@@ -380,8 +380,7 @@ pub fn resolve_with_sources(
             || d.description().is_ok_and(|desc| desc.name() == name),
             |id| d.id().is_ok_and(|key| key.to_string() == id),
         )) && (!plan.config.virtual_devices.iter().any(|v| v.name == name)
-            || d.id()
-                .is_ok_and(|uid| uid.id().starts_with("dev.amas.virtualmix.")))
+            || d.id().is_ok_and(|uid| mix_namespace(uid.id())))
     };
     let sample_rate = plan.config.engine.sample_rate;
 
@@ -668,13 +667,23 @@ pub fn find_stream_config(
     find_config_for(device, is_input, sample_rate, 1, desired_buffer_size)
 }
 
+/// Public mix UIDs. The original namespace survives a HAL provider move.
+/// This classifies endpoints only. Loading code still requires a signed driver.
+pub fn mix_token(uid: &str) -> Option<&str> {
+    uid.strip_prefix("dev.amas.virtualmix.")
+        .or_else(|| uid.strip_prefix("dev.amas.audiorouter."))
+        .filter(|t| t.len() == 32 && t.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+pub fn mix_namespace(uid: &str) -> bool {
+    uid.starts_with("dev.amas.virtualmix.") || mix_token(uid).is_some()
+}
+
 /// A microphone-only mix still has a logical sink inside AudioRouter.
 /// Its hidden writer shares the public microphone's format and clock.
 pub fn is_virtual_mic(device: &Device) -> bool {
     cfg!(target_os = "macos")
-        && device
-            .id()
-            .is_ok_and(|id| id.id().starts_with("dev.amas.virtualmix."))
+        && device.id().is_ok_and(|id| mix_namespace(id.id()))
         && !device.supports_output()
         && device.supports_input()
 }

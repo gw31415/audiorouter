@@ -1,7 +1,7 @@
 # Audio Device Service v1.0
 
 [DeviceService.h](include/DeviceService.h) is the complete native interface.
-This optional capability is independent of AudioNode, DeviceOptions and the
+This optional capability is independent of CLAP, DeviceOptions and the
 HAL audio path. A provider can supply a fixed endpoint, a helper or an effect
 without implementing a service. A service does not require a capture engine.
 The [independent fixture](tests/service.c) accepts JSON without any device,
@@ -184,7 +184,7 @@ clients, including scripts.
   removal, disconnect, sleep and loss of demand.
 
 Run `cargo test --bin audiorouter app_capture` for the independent fixture.
-The ignored `audio_node::tests::signed_stage` test takes AUDIO_NODE_TEST_APP
+The ignored `app_capture::service::tests::signed_stage` test takes AUDIO_SERVICE_TEST_APP
 and AUDIO_SERVICE_TEST_DRIVER paths to a Developer ID signed stage. It checks
 the signed pair, a mismatched driver and an altered private copy without
 opening a service handle or touching installed HAL devices. With an

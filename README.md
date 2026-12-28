@@ -26,6 +26,18 @@ brew install --cask gw31415/tap/appcapture
 brew install --cask gw31415/tap/koe
 ```
 
+**Upgrading from the bundled HAL driver (0.8 or earlier)?** Before removing
+or upgrading the old cask, run [preserve-mix-uids.py](scripts/preserve-mix-uids.py)
+with Python 3 while the old service and its devices are running. Back up the
+configuration and AudioRouter state together. After the old driver is removed,
+install VirtualMix 0.1.1 or later. The original UID survives a rename and a
+restart. Deleting and recreating a mix issues a new UID. If the original
+driver was already removed, restore the old installation and registry to
+capture its published identities first.
+
+**Koe Inline** requires AudioRouter 0.10 and Koe 0.6 together. Older versions
+can still use the processed HAL input. See [monitoring](docs/src/reference/direct-monitor.md).
+
 **Upgrading from 0.5?** Back up your configuration first. Version 0.6.0
 uses an incompatible format and has no automatic migration. Recreate your
 settings in the new format.
@@ -84,7 +96,7 @@ See the [wiring example](docs/src/reference/configuration.md#selected-applicatio
 
 Provider developers can start with [DeviceProvider](protocol/DeviceProvider.md),
 [DeviceOptions](protocol/include/DeviceOptions.h), [DeviceService](protocol/DeviceService.md),
-[AudioNode](protocol/SPEC.md) and the [deployment profile](protocol/DEPLOYMENT.md).
+[CLAP](protocol/SPEC.md) and the [deployment profile](protocol/DEPLOYMENT.md).
 Independent providers can expose fixed devices or signed helpers.
 Native services are optional. The shipping host currently admits only the
 signed AppCapture service. Native effects, embedded panels and processor

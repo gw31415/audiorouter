@@ -103,7 +103,7 @@ jobs:
 
       - name: Test macOS audio contracts
         if: runner.os == 'macOS'
-        run: scripts/test-audio-node.sh
+        run: scripts/test-clap.sh
 
       - name: Package (Unix)
         if: matrix.archive == 'tar.gz'
@@ -124,6 +124,7 @@ jobs:
             test ! -e "$check/VirtualMix.app"
             test ! -e "$check/AppCapture.app"
             test ! -e "$check/AppCapture.driver"
+            cmp vendor/clap/LICENSE "$check/AudioRouter.app/Contents/Resources/CLAP-LICENSE.txt"
           fi
 
       - name: Package (Windows)

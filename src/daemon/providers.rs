@@ -26,9 +26,11 @@ fn text<'a>(v: &'a Value, k: &str) -> Result<&'a str> {
 }
 fn accepts(k: &Value, uid: &str) -> bool {
     k["uid"] == uid
-        || k["uidPrefix"]
-            .as_str()
-            .is_some_and(|p| uid.starts_with(p) && uid.len() > p.len())
+        || k["uidPrefix"].as_str().is_some_and(|p| {
+            (uid.starts_with(p) && uid.len() > p.len())
+                || (p == crate::virtual_devices::UID_PREFIX
+                    && crate::devices::mix_token(uid).is_some())
+        })
 }
 pub(crate) fn check(p: &Value) -> Result<()> {
     let id = text(p, "id")?;

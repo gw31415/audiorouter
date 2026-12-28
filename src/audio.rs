@@ -226,6 +226,12 @@ impl AudioEngine {
         unavailable_outputs.sort();
         let mut warnings = self.plan.warnings.clone();
         warnings.extend(self.resolved.connect_warnings.iter().cloned());
+        #[cfg(target_os = "macos")]
+        warnings.extend(
+            self.inline
+                .iter()
+                .filter_map(inline_monitor::Control::warning),
+        );
         crate::RuntimeSnapshot {
             state,
             disabled_route_indices: disabled,
@@ -862,6 +868,7 @@ impl AudioEngine {
         }
         #[cfg(target_os = "macos")]
         {
+            resolved.connect_warnings.extend(inline.warnings);
             retained.commit(&mut self.inline, inline.controls);
             crate::direct_monitor::Monitor::reconcile(&mut self.monitors, &monitors);
         }

@@ -1,5 +1,13 @@
 fn main() {
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
+        for path in ["src/clap_host.c", "src/clap_host.h", "vendor/clap/include"] {
+            println!("cargo:rerun-if-changed={path}");
+        }
+        cc::Build::new()
+            .include("vendor/clap/include")
+            .file("src/clap_host.c")
+            .std("c11")
+            .compile("inline_clap");
         println!("cargo:rustc-link-lib=framework=AppKit");
         println!("cargo:rustc-link-lib=framework=CoreAudio");
     }
