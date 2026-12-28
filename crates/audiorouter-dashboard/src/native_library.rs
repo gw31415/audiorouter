@@ -87,7 +87,7 @@ impl Dashboard {
             None
         };
         if let Some(reason) = error {
-            present(&json!({"token":e["token"],"error":reason}));
+            present(&json!({"op":op,"token":e["token"],"error":reason}));
         }
     }
 }
@@ -133,7 +133,7 @@ fn document(source: &str) -> Result<Value, String> {
         .filter_map(|node| node.gain_db.map(|db| json!({"id":node.id,"value":db})))
         .collect::<Vec<_>>();
     Ok(
-        json!({"gains":gains,"id":d.id,"revision":d.revision,"path":path,"source":source,"controls":d.controls,"digest":library::digest(source),
+        json!({"graph":d,"gains":gains,"id":d.id,"revision":d.revision,"path":path,"source":source,"controls":d.controls,"digest":library::digest(source),
         "summary":format!("{}  ·  rev.{}     {} フレーム（{:.2} ms）\n{}\n{}",d.id,d.revision,plan.latency,plan.latency as f64 / 48.,nodes.join("     "),wiring.join("    "))}),
     )
 }
@@ -292,6 +292,53 @@ fn apply_args(e: &Value) -> Result<Value, String> {
     Ok(args)
 }
 
+// Work on snapshots only. Nested definitions are embedded, never resolved
+// from disk by the audio engine or dynamically retargeted on library edits.
+fn patch_open(source: &str) -> Result<Value, String> {
+    let graph = library::parse(source).map_err(|e| format!("{e:#}"))?;
+    let result = rpc("source.list", json!({}), Value::Null)?;
+    let mut catalog = serde_json::Map::new();
+    let mut skipped = 0;
+    for path in list(&result["data"])
+        .iter()
+        .filter_map(Value::as_str)
+        .filter(|s| s.starts_with("composites/") && s.ends_with(".toml"))
+    {
+        let item = rpc("source.read", json!({"id":path}), Value::Null)
+            .ok()
+            .and_then(|r| library::parse(strval(&r["data"]["source"])).ok())
+            .filter(|d| library::path(d) == path);
+        if let Some(d) = item {
+            catalog.insert(format!("{}-{}", d.id, d.revision), json!(d));
+        } else {
+            skipped += 1;
+        }
+    }
+    Ok(json!({"graph":graph,"catalog":catalog,"skipped":skipped}))
+}
+
+fn patch_submit(source: &str, e: &Value) -> Result<Value, String> {
+    let before = library::parse(source).map_err(|e| format!("{e:#}"))?;
+    let mut d: Definition = serde_json::from_value(e["graph"].clone())
+        .map_err(|e| format!("配線を読み取れません。{e}"))?;
+    if d.id != before.id || d.revision != before.revision {
+        return Err("定義が変わりました。開き直してください。".into());
+    }
+    if d == before {
+        return Ok(json!({"unchanged":true}));
+    }
+    if e["published"] == true {
+        loop {
+            d.revision = d.revision.checked_add(1).ok_or("改訂番号の上限です")?;
+            if !list(&e["paths"]).iter().any(|p| *p == library::path(&d)) {
+                break;
+            }
+        }
+    }
+    let text = toml::to_string_pretty(&d).map_err(|e| e.to_string())?;
+    document(&text).map_err(|err| format!("配線を確認してください。{err}"))
+}
+
 fn request(e: &Value, rev: Value) -> Result<Value, String> {
     let source = strval(&e["source"]);
     let path = strval(&e["path"]);
@@ -304,6 +351,8 @@ fn request(e: &Value, rev: Value) -> Result<Value, String> {
         return Err("定義を選択してください".into());
     }
     match op {
+        "patchOpen" => patch_open(source),
+        "patchSubmit" => patch_submit(source, e),
         "list" => {
             let result = rpc("source.list", json!({}), Value::Null)?;
             let paths = list(&result["data"])
@@ -404,6 +453,89 @@ pub fn execute(e: Value, rev: Value) -> Value {
 mod tests {
     use super::*;
     use ::core::prelude::v1::test;
+
+    #[test]
+    fn appkit_patch_round_trips_through_the_definition_compiler() {
+        // scripts/test-clap.sh supplies the actual graph built by AppKit.
+        let Some(path) = std::env::var_os("AR_PATCH_FIXTURE") else {
+            return;
+        };
+        let graph: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let src = template(&json!({"kind":"gain","id":"parallel","gain":0})).unwrap();
+        let doc = patch_submit(&src, &json!({"graph":graph})).unwrap();
+        let source = strval(&doc["source"]);
+        let definition = library::parse(source).unwrap();
+        assert_eq!(definition.edges.len(), 6);
+        let fx = Instance {
+            id: "check".into(),
+            definition,
+            values: Default::default(),
+        };
+        let plan = fx.compile().unwrap();
+        assert_eq!(plan.latency, 88);
+        assert!(plan.delay_storage >= 88);
+        std::fs::write(
+            std::path::PathBuf::from(path).with_extension("toml"),
+            source,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn patchbay_keeps_saved_versions_and_rejects_broken_cables() {
+        let src = library::EXAMPLE;
+        let mut e = json!({"op":"patchSubmit","source":src,"graph":document(src).unwrap()["graph"],
+            "published":true,"paths":["composites/voice-2.toml"]});
+        assert_eq!(request(&e, Value::Null).unwrap()["unchanged"], true);
+        e["graph"]["nodes"][0]["gain_db"] = json!(-9.);
+        let doc = request(&e, Value::Null).unwrap();
+        assert_eq!(doc["path"], "composites/voice-3.toml");
+        assert_eq!(doc["graph"]["nodes"][0]["gain_db"], -9.);
+        assert!(doc.get("hash").is_none());
+        e["published"] = json!(false);
+        assert_eq!(
+            request(&e, Value::Null).unwrap()["path"],
+            "composites/voice-1.toml"
+        );
+        e["graph"]["edges"][0]["from"] = json!(["voice_fx", "0"]);
+        assert!(request(&e, Value::Null).is_err());
+    }
+
+    #[test]
+    fn patchbay_embeds_independent_snapshots_and_compensates_parallel_mix() {
+        let src = template(&json!({"kind":"mix","id":"outer","gain":-6})).unwrap();
+        let mut g = document(&src).unwrap()["graph"].clone();
+        let child = document(library::EXAMPLE).unwrap()["graph"].clone();
+        let koe = g["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|n| n["plugin"] == KOE)
+            .unwrap()["id"]
+            .clone();
+        for node in g["nodes"].as_array_mut().unwrap() {
+            if node["id"] == koe {
+                *node = json!({"id":koe,"composite":child});
+            }
+        }
+        for edge in g["edges"].as_array_mut().unwrap() {
+            if edge["from"][0] == koe {
+                edge["from"][1] = json!("wet");
+            }
+            if edge["to"][0] == koe {
+                edge["to"][1] = json!("mic");
+            }
+        }
+        g["controls"] = json!([]);
+        let doc = patch_submit(&src, &json!({"graph":g})).unwrap();
+        let d = library::parse(strval(&doc["source"])).unwrap();
+        assert!(d.nodes.iter().any(|n| n.composite.is_some()));
+        assert!(strval(&doc["summary"]).contains("88 フレーム"));
+        assert_eq!(
+            document(strval(&doc["source"])).unwrap()["graph"],
+            doc["graph"]
+        );
+    }
 
     #[test]
     fn built_in_templates_validate_and_create_independent_revisions() {

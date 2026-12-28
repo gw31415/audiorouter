@@ -1,10 +1,31 @@
 // One nonmodal editor. Keep text and undo state local across dashboard polls.
 // Serialize commands; ignore replies that belong to another edit session.
 #import <AppKit/AppKit.h>
+#import "patch_editor.h"
+
+// The compact view is a read-only projection. All edits go through the
+// separate draft, including when opened by clicking this preview.
+@interface ARPatchPreview : ARPatchCanvas
+@property (copy) void (^openPatch)(void);
+@end
+@implementation ARPatchPreview
+- (void)mouseDown:(NSEvent *)event { if (_openPatch) _openPatch(); }
+- (void)mouseDragged:(NSEvent *)event {}
+- (void)mouseUp:(NSEvent *)event {}
+- (void)rightMouseDown:(NSEvent *)event {}
+- (NSMenu *)menuForEvent:(NSEvent *)event {return nil;}
+- (BOOL)acceptsFirstResponder {return NO;}
+@end
 extern void AREmit(NSDictionary *event);
 
 @interface ARLibrary : NSObject <NSWindowDelegate,NSTextViewDelegate,NSTextFieldDelegate>
 @property NSWindow *window;
+@property ARPatchEditor *patch;
+@property ARPatchPreview *diagram;
+@property NSScrollView *drawing;
+@property NSButton *openPatch,*toggle;
+@property NSTextField *hint;
+@property BOOL patchActive;
 @property NSPopUpButton *parameter,*virtuals,*paths,*routes,*position,*kind;
 @property NSTextField *number,*name,*gain,*instance,*scope,*message;
 @property NSButton *edit,*publish,*disconnect,*restore,*save,*apply,*remove,*erase;
@@ -99,7 +120,25 @@ extern void AREmit(NSDictionary *event);
     [self label:@"dB" x:375 y:514 width:25];
     [self button:@"新規" op:@"new" x:395 y:509 width:65];
     [self label:@"内部配線と処理遅延  ·  48 kHz モノラル" x:474 y:515 width:355].font=[NSFont boldSystemFontOfSize:13];
-    _source=[self text:@"定義 TOML" frame:NSMakeRect(20,96,434,332) editable:YES];
+    _openPatch=[self button:@"内部パッチベイを開く…" op:@"patchOpen" x:14 y:393 width:303];
+    _openPatch.bezelColor=NSColor.controlAccentColor;
+    _openPatch.enabled=NO;
+    _toggle=[self button:@"TOML を表示" op:@"toggle" x:317 y:393 width:143];
+    NSRect area=NSMakeRect(20,96,434,292);
+    _source=[self text:@"定義 TOML" frame:area editable:YES];
+    _source.enclosingScrollView.hidden=YES;
+    _drawing=[self scroll:area];
+    _drawing.hasHorizontalScroller=YES;
+    _drawing.allowsMagnification=YES;
+    _drawing.minMagnification=0.35;
+    _drawing.maxMagnification=2;
+    _diagram=[[ARPatchPreview alloc]initWithFrame:(NSRect){NSZeroPoint,_drawing.contentSize}];
+    _drawing.documentView=_diagram;
+    __weak ARLibrary *owner=self;
+    _diagram.openPatch=^{ [owner.openPatch performClick:nil]; };
+    _hint=[self label:@"定義を選択するか、新規作成して配線を始めます。" x:26 y:227 width:420];
+    _hint.alignment=NSTextAlignmentCenter;
+    _hint.textColor=NSColor.secondaryLabelColor;
     _source.delegate=self;
     [self button:@"＋ Gain" op:@"addGain" x:14 y:430 width:123];
     [self button:@"＋ Koe" op:@"addKoe" x:137 y:430 width:120];
@@ -138,6 +177,68 @@ extern void AREmit(NSDictionary *event);
     _message.textColor=error?NSColor.systemRedColor:NSColor.secondaryLabelColor;
     _message.stringValue=text;
     _message.toolTip=text;
+}
+- (NSDictionary *)positions {
+    if (!_doc[@"digest"] || ![_source.string isEqual:_doc[@"source"]]) return nil;
+    for (NSDictionary *row in [NSUserDefaults.standardUserDefaults arrayForKey:@"ARPatchLayouts"])
+        if ([row[@"digest"] isEqual:_doc[@"digest"]]) return row[@"positions"];
+    return nil;
+}
+- (void)rememberLayout:(NSString *)digest {
+    if (!digest) return;
+    NSMutableArray *entries=[NSMutableArray arrayWithObject:@{@"digest":digest,@"positions":_patch.savedPositions}];
+    for (NSDictionary *row in [NSUserDefaults.standardUserDefaults arrayForKey:@"ARPatchLayouts"])
+        if (![row[@"digest"] isEqual:digest] && entries.count<48) [entries addObject:row];
+    [NSUserDefaults.standardUserDefaults setObject:entries forKey:@"ARPatchLayouts"];
+}
+- (void)showSource:(BOOL)source {
+    _source.enclosingScrollView.hidden=!source;
+    _toggle.title=source?@"配線図を表示":@"TOML を表示";
+    _drawing.hidden=source;
+    NSDictionary *g=_doc[@"graph"];
+    BOOL ready=g && [_doc[@"source"] isEqual:_source.string];
+    _hint.hidden=source || ready;
+    _hint.stringValue=_source.string.length?@"「定義を検証」で配線図を更新できます。":@"定義を選択するか、新規作成して配線を始めます。";
+    _diagram.hidden=!ready;
+    if (!ready || source) return;
+    _drawing.magnification=1;
+    _diagram.positions=[NSMutableDictionary dictionary];
+    NSDictionary *positions=self.positions[@""];
+    for (NSString *key in positions)
+        _diagram.positions[key]=[NSValue valueWithPoint:NSPointFromString(positions[key])];
+    _diagram.graph=g;
+    [_diagram refresh];
+    _drawing.magnification=MAX(0.55,MIN(1.,_drawing.contentSize.width / MAX(1.,_diagram.frame.size.width)));
+    [_diagram scrollPoint:NSZeroPoint];
+}
+- (void)patchClosed:(NSNotification *)note {
+    _patchActive=NO;
+    [_window makeKeyAndOrderFront:nil];
+}
+- (void)beginPatch:(NSDictionary *)reply {
+    if (!_patch) {
+        _patch=[ARPatchEditor new];
+        [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(patchClosed:) name:NSWindowWillCloseNotification object:_patch.window];
+    }
+    NSMutableArray *paths=[NSMutableArray array];
+    for (NSMenuItem *item in _paths.itemArray) if (item.representedObject) [paths addObject:item.representedObject];
+    BOOL published=[paths containsObject:_doc[@"path"]?:@""] || _doc[@"hash"]!=nil;
+    _patchActive=YES;
+    [_window orderOut:nil];
+    __weak ARLibrary *owner=self;
+    _patch.initialPositions=self.positions;
+    [_patch openGraph:reply[@"graph"] library:reply[@"catalog"] submit:^(NSDictionary *graph){
+        ARLibrary *parent=owner;
+        if (!parent) return;
+        // Freeze the graph before handing it to the dashboard event queue.
+        NSData *bytes=[NSJSONSerialization dataWithJSONObject:graph options:0 error:NULL];
+        NSDictionary *copy=bytes?[NSJSONSerialization JSONObjectWithData:bytes options:0 error:NULL]:nil;
+        if (!copy) { [parent.patch finish:@"配線を読み取れません。"];return; }
+        [parent request:@"patchSubmit" extra:@{@"source":parent.source.string,@"graph":copy,@"paths":paths,@"published":@(published)}];
+    }];
+    if ([reply[@"skipped"] integerValue]>0)
+        _patch.window.subtitle=@"読み込めない定義を候補から除外しました";
+    else _patch.window.subtitle=@"保存済みの定義は新しい改訂として編集します";
 }
 - (BOOL)dirty {return ![_source.string isEqual:_original?:@""];}
 - (BOOL)windowShouldClose:(NSWindow *)sender {
@@ -192,6 +293,7 @@ extern void AREmit(NSDictionary *event);
     _disconnect.enabled=!_busy && _virtuals.selectedItem.representedObject;
     for (NSControl *c in @[_paths,_routes,_position,_virtuals]) c.enabled=!_busy;
     _source.editable=!_busy;
+    _openPatch.enabled=!_busy && _source.string.length>0;
 }
 - (void)controlTextDidChange:(NSNotification *)n {[self updateButtons];}
 - (void)textDidChange:(NSNotification *)n {
@@ -243,6 +345,7 @@ extern void AREmit(NSDictionary *event);
     _original=@"";
     _preview.string=@"";
     _path=nil;
+    [self showSource:NO];
     [_parameter removeAllItems];
     _number.stringValue=@"";
     [_source.undoManager removeAllActions];
@@ -311,6 +414,7 @@ extern void AREmit(NSDictionary *event);
 - (void)click:(NSControl *)sender {
     if (_busy) return;
     NSString *op=sender.identifier;
+    if (sender==_toggle) { [self showSource:_source.enclosingScrollView.hidden];return; }
     if (sender==_routes || sender==_position) {[self choose];return;}
     if (sender==_restore) {
         NSString *key=self.current[@"id"];
@@ -376,6 +480,7 @@ extern void AREmit(NSDictionary *event);
 - (void)reply:(NSDictionary *)r {
     NSString *op=r[@"op"];
     if ([op isEqual:@"open"]) {
+        if (_patchActive) { [_patch.window makeKeyAndOrderFront:nil];return; }
         [_window makeKeyAndOrderFront:nil];
         if (_busy || _window.attachedSheet) return;
         NSDictionary *old=self.route;
@@ -404,11 +509,18 @@ extern void AREmit(NSDictionary *event);
     if (![_token isEqual:r[@"token"]]) return;
     _busy=NO;
     [self updateButtons];
+    if ([op isEqual:@"patchSubmit"]) {
+        if (!r[@"error"]) [self rememberLayout:r[@"digest"]?:_doc[@"digest"]];
+        [_patch finish:r[@"error"]];
+        if (r[@"error"]) return;
+        if ([r[@"unchanged"] boolValue]) { [self showSource:NO];return; }
+    }
     if (r[@"error"]) {
         [self status:r[@"error"] error:YES];
         _preview.string=r[@"error"];
         return;
     }
+    if ([op isEqual:@"patchOpen"]) { [self beginPatch:r];return; }
     if ([op isEqual:@"list"]) {
         [_paths removeAllItems];
         [_paths addItemWithTitle:@"定義を選択…"];
@@ -456,6 +568,7 @@ extern void AREmit(NSDictionary *event);
             [self selectPath];
             [self controls:NO];
         }
+        [self showSource:r[@"invalid"]!=nil || (![_source enclosingScrollView].hidden && ![op isEqual:@"patchSubmit"] && ![op isEqual:@"new"] && ![op isEqual:@"read"])];
         _preview.string=r[@"invalid"]?:r[@"summary"];
         [_preview scrollRangeToVisible:NSMakeRange(0,0)];
         [self status:r[@"invalid"]?:(_path?@"個体 ID とパラメーターを指定して適用できます。":@"検証済み。保存後に設定を再読込してから適用してください。") error:r[@"invalid"]!=nil];
