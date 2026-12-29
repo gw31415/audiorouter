@@ -4,6 +4,36 @@ use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
+pub fn linear_gain(db: f32) -> f32 {
+    10f32.powf(db / 20.0)
+}
+impl Node {
+    pub fn gain(id: &str, db: f32) -> Self {
+        Self {
+            id: id.into(),
+            builtin: Some("gain".into()),
+            gain_db: Some(db),
+            plugin: None,
+            composite: None,
+            parameters: Default::default(),
+        }
+    }
+    pub fn gain_value(&self) -> Result<f32> {
+        ensure!(
+            valid(&self.id)
+                && self.builtin.as_deref() == Some("gain")
+                && self.plugin.is_none()
+                && self.composite.is_none()
+                && self.parameters.is_empty(),
+            "invalid Gain device"
+        );
+        let db = self.gain_db.context("missing Gain value")?;
+        ensure!(db.is_finite(), "not a finite number");
+        ensure!((-120.0..=24.0).contains(&db), "gain out of range");
+        Ok(db)
+    }
+}
+
 pub const KOE: &str = "dev.amas.koe.clap";
 pub const RATE: u32 = 48000;
 pub const DENOISE_DELAY: usize = 128;
@@ -159,11 +189,7 @@ impl Definition {
                 node.composite.as_deref(),
             ) {
                 (Some("gain"), None, None) => {
-                    ensure!(
-                        node.gain_db.is_some_and(|v| (-120.0..=24.0).contains(&v)),
-                        "gain out of range"
-                    );
-                    gains.insert(&node.id, node.gain_db.unwrap());
+                    gains.insert(&node.id, node.gain_value()?);
                     ("in", "out")
                 }
                 (Some("denoise"), None, None) => {
@@ -349,7 +375,7 @@ impl Definition {
                 } else if let Some(db) = reductions.get(&n.id) {
                     (Operation::Denoise(*db), DENOISE_DELAY)
                 } else if let Some(g) = gains.get(&n.id) {
-                    (Operation::Gain(10f32.powf(g / 20.0)), 0)
+                    (Operation::Gain(linear_gain(*g)), 0)
                 } else {
                     (Operation::Mix, 0)
                 };

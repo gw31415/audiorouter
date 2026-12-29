@@ -57,18 +57,6 @@ impl Dashboard {
             crate::failure::report(None, &error);
             return;
         }
-        // Mouse-down may precede the first response while mouse-up follows it.
-        // Advance only an uncommitted click on the identical connection.
-        if let Some(gesture) = self.gesture.as_mut()
-            && !gesture.moved
-            && gesture.live.is_none()
-            && gesture.revision == self.state.status["revision"]
-            && let Some(id) = &gesture.route
-            && let Some(before) = target(&self.state.status, id)
-            && target(next, id).as_ref() == Some(&before)
-        {
-            gesture.revision = next["revision"].clone();
-        }
     }
 }
 impl Mutes {

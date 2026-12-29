@@ -51,38 +51,23 @@ impl Dashboard {
             if !s.inline() || s.edit.dirty() || f["key"] != "gain" {
                 continue;
             }
-            let d = s.edit.root();
-            if d.controls
+            let Some(key) = list(&self.snapshot()["routes"]).iter().find_map(|r| {
+                list(&r["nodes"])
+                    .iter()
+                    .any(|n| n["id"] == id)
+                    .then(|| r["bindings"]["nodes"][id].as_str())
+                    .flatten()
+            }) else {
+                continue;
+            };
+            let Some(bound) = list(&self.snapshot()["form"])
                 .iter()
-                .any(|c| c.targets.iter().any(|t| t.node == id))
-            {
-                continue;
-            }
-            let mut edges = d.edges.iter().filter(|e| e.from[0] == id);
-            let Some(edge) = edges.next() else { continue };
-            if edges.next().is_some() || edge.to[0] != "$out" {
-                continue;
-            }
-            let Some(i) = edge
-                .id
-                .strip_prefix("route_")
-                .and_then(|v| v.parse::<usize>().ok())
+                .find(|f| f["id"] == key)
             else {
                 continue;
             };
-            let Some(r) = list(&self.snapshot()["routes"]).get(i) else {
-                continue;
-            };
-            let bound = list(&self.snapshot()["form"])
-                .iter()
-                .find(|v| v["id"] == r["bindings"]["gain_db"])
-                .unwrap_or(&Value::Null);
-            let access = self.route_access(i);
-            f["route"] = json!(self.route_id(i, r));
-            f["locked"] = json!(access.gain.is_some());
-            if access.mute.is_none() {
-                f["mute"] = r["mute"].clone();
-            }
+            f["parameter"] = json!(key);
+            f["locked"] = json!(bound["enabled"] == false || bound["locked"] == true);
             for (key, default) in [("min", -60.), ("max", 20.), ("step", 0.5)] {
                 f[key] = json!(bound[key].as_f64().unwrap_or(default));
             }
@@ -106,11 +91,14 @@ impl Dashboard {
             let rows = self.node_fields(id);
             for key in Device::node(n).quick_settings() {
                 let mut f = rows.iter().find(|r| r["key"] == *key)?.clone();
-                if f["route"].is_null() {
+                if f["parameter"].is_null() {
                     f["node"] = json!(id);
                     f["scope"] = json!(self.node_scope(id));
                 }
-                f["id"] = json!(format!("{name}:{key}"));
+                f["id"] = f
+                    .get("parameter")
+                    .cloned()
+                    .unwrap_or_else(|| json!(format!("{name}:{key}")));
 
                 fields.push(f);
             }
@@ -172,15 +160,11 @@ impl Dashboard {
         };
         for field in fields {
             let id = strval(&field["id"]).to_owned();
-            let route = field["route"].as_str().map(str::to_owned);
-            let control = route
-                .clone()
-                .map(live::Control::Route)
-                .unwrap_or_else(|| live::Control::Parameter(id.clone()));
+            let control = live::Control::Parameter(id.clone());
             let value = self
                 .gesture
                 .as_ref()
-                .filter(|g| g.route == route && g.field["id"] == id)
+                .filter(|g| g.field["id"] == id)
                 .map(|g| &g.last)
                 .or_else(|| self.live.value(&control))
                 .unwrap_or(&field["value"])
@@ -250,7 +234,7 @@ impl Dashboard {
                                 return;
                             }
                             cx.stop_propagation();
-                            this.start_drag(e.position, field.clone(), route.clone());
+                            this.start_drag(e.position, field.clone());
                             if knobs
                                 && e.click_count == 2
                                 && this.edit.is_none()

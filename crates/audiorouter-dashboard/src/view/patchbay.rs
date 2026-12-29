@@ -359,7 +359,7 @@ impl Layout {
             return false;
         }
         // Locked cards and arrow buttons have no drag object. Remember
-        // their cancelled click until mouse-up so scrolling cannot edit gain.
+        // their cancelled click until mouse-up so scrolling cannot toggle mute.
         self.press_cancelled |= self.press.take().is_some() && !done;
         let Some((key, origin, start)) = &self.drag else {
             return false;
@@ -391,7 +391,7 @@ impl Layout {
         true
     }
 }
-// Reserve the full gain chip and both ports at default scale. Manual device
+// Reserve the mute switch and both ports at default scale. Manual device
 // positions remain in the undocked coordinate system, even after dragging.
 fn lane_size(width: f32, zoom: f32) -> (f32, f32) {
     let card = ((width - 242.) * 0.5).clamp(140., 216.) * zoom;
@@ -1169,14 +1169,9 @@ impl Dashboard {
                 || disabled
                 || !running
                 || wiring.pending;
-            let route_id = self.route_id(i, r);
-            let adjusting = self
-                .gesture
-                .as_ref()
-                .is_some_and(|g| g.route.as_ref() == Some(&route_id));
             let selected = matches!(self.panel, "selected" | "channels") && self.focus == i;
             let hovered = self.layout.hover == Some(segment) && self.layout.cable.is_none();
-            let bright = selected || adjusting;
+            let bright = selected;
             let color = if hovered && !bright {
                 if dim { 0x6699b6 } else { 0x65d7ff }
             } else {
@@ -1297,13 +1292,7 @@ impl Dashboard {
                             .gap_0()
                             .rounded_full()
                             .bg(rgb(PANEL))
-                            .border(px(if adjusting {
-                                3.
-                            } else if selected || hovered {
-                                2.
-                            } else {
-                                1.
-                            }))
+                            .border(px(if selected || hovered { 2. } else { 1. }))
                             .border_color(rgb(color))
                             .when(bright, |d| d.shadow(flow::glow(color)))
                             .on_hover(cx.listener(move |this, on: &bool, _, cx| {

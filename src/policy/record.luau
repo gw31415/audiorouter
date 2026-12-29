@@ -63,7 +63,7 @@ return {
         local output,reason=monitor(ctx, p)
         if output then
             g:route("record",ctx:input("headset_mic", p.input_device),ctx:output("headset_out", output.id),{
-                channels=output.maxOutputChannels>=2 and {{1,1},{1,2}} or {{1,1}},gain_db=g:bind("gain_db"),mute=g:bind("muted"),
+                channels=output.maxOutputChannels>=2 and {{1,1},{1,2}} or {{1,1}},nodes = {g:gain("gain_record", g:bind("gain_db"))},mute=g:bind("muted"),
             })
         else
             g:inactive("record",reason or "input_missing")

@@ -917,7 +917,7 @@ mod tests {
                     to: to.into(),
                     from_channels: vec![1],
                     to_channels: vec![1],
-                    gain_db: 0.,
+                    nodes: vec![],
                     mute: false,
                 })
                 .collect(),

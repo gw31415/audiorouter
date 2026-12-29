@@ -109,6 +109,7 @@ fn default_buffer_size() -> u32 {
 /// Channel numbers are stored as `usize` but represent **1-based physical
 /// channel numbers**.
 #[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(try_from = "StoredRoute")]
 pub struct RouteConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub composite: Option<Box<crate::composite::Instance>>,
@@ -116,10 +117,50 @@ pub struct RouteConfig {
     pub to: String,
     pub from_channels: Vec<usize>,
     pub to_channels: Vec<usize>,
-    #[serde(default)]
-    pub gain_db: f32,
+    /// Ordered, channel-independent devices after input FX, before mapping.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub nodes: Vec<crate::composite::Node>,
     #[serde(default)]
     pub mute: bool,
+}
+
+// Legacy TOML and accepted snapshots are decoded here, never written back
+// with an edge level. Explicit unity devices retain identity.
+#[derive(Deserialize)]
+struct StoredRoute {
+    composite: Option<Box<crate::composite::Instance>>,
+    from: String,
+    to: String,
+    from_channels: Vec<usize>,
+    to_channels: Vec<usize>,
+    #[serde(default)]
+    nodes: Vec<crate::composite::Node>,
+    gain_db: Option<f32>,
+    #[serde(default)]
+    mute: bool,
+}
+impl TryFrom<StoredRoute> for RouteConfig {
+    type Error = &'static str;
+    fn try_from(mut r: StoredRoute) -> Result<Self, Self::Error> {
+        if let Some(db) = r.gain_db {
+            if !r.nodes.is_empty() {
+                return Err("cannot combine legacy route gain with devices");
+            }
+            if db != 0. {
+                r.nodes
+                    .push(crate::composite::Node::gain("legacy_gain", db));
+            }
+        }
+        Ok(Self {
+            composite: r.composite,
+            from: r.from,
+            to: r.to,
+            from_channels: r.from_channels,
+            to_channels: r.to_channels,
+            nodes: r.nodes,
+            mute: r.mute,
+        })
+    }
 }
 
 /// Resolve the default config path.
@@ -272,7 +313,7 @@ gain_db = -12.0
         // mono-to-stereo route
         assert_eq!(config.routes[1].from_channels, vec![1, 1]);
         assert_eq!(config.routes[1].to_channels, vec![1, 2]);
-        assert!((config.routes[1].gain_db - (-8.0)).abs() < 1e-6);
+        assert!((config.routes[1].nodes[0].gain_db.unwrap() - (-8.0)).abs() < 1e-6);
     }
 
     #[test]
@@ -300,7 +341,7 @@ to_channels = [1]
         )
         .unwrap();
         assert!(!config.routes[0].mute);
-        assert!((config.routes[0].gain_db - 0.0).abs() < 1e-6);
+        assert!(config.routes[0].nodes.is_empty());
     }
 
     #[test]

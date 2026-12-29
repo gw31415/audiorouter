@@ -17,7 +17,7 @@ The paths below use the macOS application menus. Use **ファイル** to save pr
 
 On macOS, the patchbay uses a frosted glass background. It uses Liquid Glass on macOS 26 or later when available and a standard blur otherwise. Device cards and cables stay sharp. Turn on **System Settings → Accessibility → Display → Reduce transparency** for a solid dark background.
 
-Scroll anywhere on the patchbay to zoom around the pointer, including over device cards, arrows and dB values. Scrolling leaves audio levels unchanged.
+Scroll anywhere on the patchbay to zoom around the pointer, including over device cards, cables and Gain cards. Scrolling leaves audio levels unchanged.
 
 Selecting a device or cable opens its own inspector window. Switch directly between cables and devices. Use the window’s close button to dismiss it.
 
@@ -25,7 +25,7 @@ Selecting a device or cable opens its own inspector window. Switch directly betw
 
 ## Adjust the sound
 
-Click a cable’s level to toggle mute. Drag its dB value vertically to adjust gain. Shift-click the level or click the arrow to inspect channel mappings. In the inspector, click the dB value to enter an exact gain within the preset’s range and step. **ミュート** is a separate switch.
+Use the cable menu for mute and channel mapping. Insert a Gain device to adjust the level, then drag its value vertically or open the device for exact input.
 
 On macOS, click the **Koe** node to open Koe’s SwiftUI controls inside the dashboard. Drag **Pitch** or **Formant** vertically to hear changes as you move. Double-click a dial to reset it to zero. You can close the panel without stopping processing.
 
@@ -56,15 +56,15 @@ For a preset that uses Koe, **別名で保存…** and **上書き保存…** in
 
 The diagram groups related inputs and outputs on one device card when the service can verify their physical relationship. Each direction has its own meter.
 
-Click anywhere along a cable or its arrow to inspect that connection. Click a card or its meter to open the device settings. A virtual device opens its editor directly. Koe and AppCapture devices open their own settings. Hardware cards show channel use, the resolved system device where applicable and a shortcut to Audio MIDI Setup. Click a port to select its cable. Shared ports open the device’s connection list. Click another cable or device to switch directly, or click the background to clear the selection.
+Click anywhere along a cable to inspect that connection. Click a card or its meter to open the device settings. A virtual device opens its editor directly. Koe and AppCapture devices open their own settings. Hardware cards show channel use, the resolved system device where applicable and a shortcut to Audio MIDI Setup. Click a port to select its cable. Shared ports open the device’s connection list. Click another cable or device to switch directly, or click the background to clear the selection.
 
-On macOS, right-click or Control-click a cable, arrow, level or single-connection port. Check the endpoints and channels at the top of the menu before muting or deleting the connection. A shared mute parameter can only be changed outside this menu. Apply or discard pending wiring before changing channel assignments or deleting a connection.
+On macOS, right-click or Control-click a cable or single-connection port. Check the endpoints and channels at the top of the menu before muting or deleting the connection. A shared mute parameter can only be changed outside this menu. Apply or discard pending wiring before changing channel assignments or deleting a connection.
 
 Right-click a card for settings and **接続一覧を表示**. For a virtual output, **出力リミッター（LIM・全プリセット共通）** toggles limiting across presets, including when the card is pinned without a cable. A hardware output with one unambiguous routing alias offers a limiter change with confirmation. Mute individual cables from their connection menus. **配線図から取り除く** removes an unconnected card from the diagram and keeps the device. Right-click the background to add a device or adjust the layout.
 
 Choose **オーディオ → デバイスを追加…** on macOS or **••• → デバイスを追加…** elsewhere. The list omits devices already on the routing diagram. On macOS, search **登録済みの機器** or select a device type with an available endpoint, then choose **配線図に追加**. To create another virtual device, select its type directly and choose **作成して追加**. Use **未接続の機器 → 配線図に仮置き** to reserve a card by name. Drag a green input port to a blue output port. Select a channel mapping and choose **下書きに追加**. Review the draft before applying it. Device changes can invalidate a draft.
 
-Drag a card to move it or the background to pan. Scroll vertically over the diagram to zoom around the pointer. Scrolling over a cable’s dB value also zooms. Drag the value vertically to change gain. Open **AudioRouter → 設定 → 配線図** for the zoom slider. Choose **等倍に戻す** for 100% zoom or **表示を中央に戻す** to center the cards at the current zoom.
+Drag a card to move it or the background to pan. Scroll vertically over the diagram to zoom around the pointer. Drag the dB value on a Gain card to change the level. Open **AudioRouter → 設定 → 配線図** for the zoom slider. Choose **等倍に戻す** for 100% zoom or **表示を中央に戻す** to center the cards at the current zoom.
 
 Choose **機器を整列** to arrange the visible cards once. You can drag them again afterward. **機器の位置を固定** prevents moving or arranging cards. You can still pan, center and zoom. Positions and arrangement stay local and are excluded from undo history.
 

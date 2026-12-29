@@ -76,7 +76,7 @@ audiorouter route list
 
 The `send` route connects the microphone to Koe. When available, the
 `return` route sends the processed voice to your headphones. Choose Koe as
-the calling app's input. You can adjust the return gain on its wire.
+the calling app's input. You can adjust the return level on its Gain card.
 
 Click **Koe** for the embedded voice controls. In the CLI, use
 

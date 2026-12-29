@@ -127,7 +127,7 @@ Pass the opaque `panel` response only to the corresponding view. Discard
 stale responses after a new read, device change or window close. After
 a conflict or lost reply, refresh state before another edit. Selections
 apply immediately to all readers. Clearing one silences that input.
-Use [route gain and mute](configuration.md#selected-application-audio)
+Use [Gain devices and route mute](configuration.md#selected-application-audio)
 for individual destinations.
 
 ### Standalone controls

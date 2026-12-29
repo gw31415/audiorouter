@@ -4,16 +4,11 @@ use super::*;
 
 #[derive(Clone, Hash, PartialEq, Eq)]
 pub(crate) enum Control {
-    Route(String),
     Parameter(String),
 }
 impl Control {
     fn request(&self, value: Value, generation: &Value) -> (&'static str, Value) {
         match self {
-            Self::Route(id) => (
-                "route.set",
-                json!({"id":id,"selection_generation":generation,"set":{"gain_db":value}}),
-            ),
             Self::Parameter(id) => (
                 "param.set",
                 json!({"selection_generation":generation,"set":{(id):value}}),
@@ -135,10 +130,7 @@ impl Dashboard {
         removal: bool,
         cx: &mut Context<Self>,
     ) {
-        let control = match &drag.route {
-            Some(id) => Control::Route(id.clone()),
-            None => Control::Parameter(strval(&drag.field["id"]).to_owned()),
-        };
+        let control = Control::Parameter(strval(&drag.field["id"]).to_owned());
         let checklist =
             (drag.field["type"] == "multiselect").then(|| self.snapshot()["key"].clone());
         let live = drag.live.get_or_insert_with(|| {
@@ -146,7 +138,6 @@ impl Dashboard {
             let cancelled = Arc::new(AtomicBool::new(false));
             let stop = cancelled.clone();
             let mut generation = drag.generation.clone();
-            let inventory = self.data()["inventory_generation"].clone();
             let base = drag.revision.as_u64().expect("connected revision");
             let refresh = self.tx.clone();
             let key = control.clone();
@@ -197,10 +188,7 @@ impl Dashboard {
                     if stop.load(Ordering::Acquire) {
                         break;
                     }
-                    let (op, mut args) = key.request(value, &generation);
-                    if matches!(key, Control::Route(_)) {
-                        args["inventory_generation"] = inventory.clone();
-                    }
+                    let (op, args) = key.request(value, &generation);
                     let retry = removal.then(|| args.clone());
                     let mut result = cx
                         .background_executor()
@@ -238,7 +226,8 @@ impl Dashboard {
                                 && reply["data"]["key"] == *preset
                                 && reply["data"]["selection_generation"].is_u64()
                             {
-                                if let Control::Parameter(id) = &key {
+                                {
+                                    let Control::Parameter(id) = &key;
                                     selection = reply["data"]["params"][id.as_str()].clone();
                                 }
                                 generation = reply["data"]["selection_generation"].clone();
@@ -305,7 +294,7 @@ impl Dashboard {
                     selection,
                 })
             }));
-            LiveGain { tx, cancelled }
+            LiveParameter { tx, cancelled }
         });
         if live.tx.force_send(drag.last.clone()).is_ok() {
             self.live.pending.insert(

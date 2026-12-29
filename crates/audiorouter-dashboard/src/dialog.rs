@@ -73,7 +73,6 @@ impl Edit {
             "live.reset" => "一時的な変更を取り消しますか？".to_owned(),
             "engine.set" if e.key == "set.sample_rate" => "サンプルレートを変更".into(),
             "engine.set" if e.key == "set.buffer_size" => "バッファサイズを変更".into(),
-            "route.set" if e.key == "set.gain_db" => "接続のゲインを変更".into(),
             "engine.set" => {
                 if let Some(rate) = e.args["set"]["sample_rate"].as_u64() {
                     format!("サンプルレートを {rate} Hz に変更しますか？")
@@ -172,7 +171,6 @@ impl Dashboard {
                 let field_name = match (e.op.as_str(), key.as_str()) {
                     ("engine.set", "set.sample_rate") => "サンプルレート（Hz）".into(),
                     ("engine.set", "set.buffer_size") => "バッファサイズ（フレーム）".into(),
-                    ("route.set", "set.gain_db") => "ゲイン（dB）".into(),
                     _ => {
                         let name = key.trim_start_matches("set.");
                         list(&self.snapshot()["form"])
@@ -537,7 +535,6 @@ impl Dashboard {
             "virtual.name" => "表示名",
             "set.sample_rate" => "サンプルレート（Hz）",
             "set.buffer_size" => "バッファサイズ（フレーム）",
-            "set.gain_db" => "ゲイン（dB）",
             key if key.starts_with("set.") => {
                 let id = key.trim_start_matches("set.");
                 list(&self.snapshot()["form"])

@@ -359,12 +359,15 @@ return function(main,presets,scenes,roles,inventory,selection,live,patch,preview
             assert(not outputEffects[g][alias],"duplicate output FX")
             outputEffects[g][alias]=instance
         end
+        function methods:gain(id,db)
+            return {id=id,builtin="gain",gain_db=db}
+        end
         function methods:route(name,from,to,spec)
             assert(not seen[name],"duplicate route");seen[name]=true
             local a,b,bindings={},{},{}
             for i,pair in ipairs(spec.channels) do a[i]=pair[1];b[i]=pair[2] end
             table.insert(routes,{id=name,from=from,to=to,composite=spec.composite,from_channels=a,to_channels=b,bindings=bindings,
-                gain_db=unpackValue(spec.gain_db,bindings,"gain_db") or 0,mute=unpackValue(spec.mute,bindings,"mute") or false})
+                nodes=spec.nodes,gain_db=spec.gain_db,mute=unpackValue(spec.mute,bindings,"mute") or false})
         end
         function methods:inactive(name,reason) table.insert(inactive,{id=name,reason=reason}) end
         return setmetatable(g,{__index=methods})
@@ -386,6 +389,35 @@ return function(main,presets,scenes,roles,inventory,selection,live,patch,preview
             end
         end
         if #graph.devices==0 then graph.devices=nil end
+    end
+    -- Import old presets once at the source boundary. No edge level is
+    -- exposed to the editor, snapshots or audio engine.
+    for i,r in ipairs(result.graph.routes or {}) do
+        local binding=r.bindings or {}
+        if r.gain_db~=nil then
+            assert(not r.nodes,"duplicate route devices")
+            local v=r.gain_db
+            local key=type(v)=="table" and v.binding or nil
+            if key or v~=0 then
+                local id="gain_"..(r.id or i)
+                if #id>64 or id:find("[^%w_%-]") then id="trim_"..(i-1) end
+                r.nodes={{id=id,builtin="gain",gain_db=v}}
+            end
+            r.gain_db=nil
+        end
+        if r.nodes then
+            local devices={}
+            for j,node in ipairs(r.nodes) do
+                local n=table.clone(node)
+                if type(n.gain_db)=="table" then
+                    binding.nodes=binding.nodes or {}
+                    n.gain_db=unpackValue(n.gain_db,binding.nodes,n.id)
+                end
+                devices[j]=n
+            end
+            r.nodes=#devices>0 and devices or nil
+            r.bindings=binding
+        end
     end
     result.processors=processors;result.routes=result.graph.routes;result.inactive=inactive
     return result

@@ -57,7 +57,6 @@ pub(super) fn path_items(
         remove: None,
         remove_title: "接続を削除",
         mute: reason,
-        gain: reason,
     });
     let mut items = vec![
         json!({"title":heading,"enabled":false}),

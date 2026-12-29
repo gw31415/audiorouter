@@ -14,7 +14,7 @@
 
 ## Luau のデバイス設定
 
-`ctx:describeDevice("koe", {id="v"}):quickSettingsUI()` で簡易設定のキーを取得できる。処理の定義では `quick={"pitch","formant"}` のように数値設定を最大二つ指定する。経路に連動するゲインはプリセットの数値項目に `widget="gain"` を指定しておくと 0 dB でもカードが残る。
+`ctx:describeDevice("koe", {id="v"}):quickSettingsUI()` で簡易設定のキーを取得できる。処理の定義では `quick={"pitch","formant"}` のように数値設定を最大二つ指定する。プリセットでは `nodes = {g:gain("monitor", g:bind("monitor_db"))}` で Gain デバイスを配置する。0 dB でもカードと名前を保持する。接続のミュートは `route.set`、ゲインの変更はカードかバインドしたパラメーターを使う。
 
 ## Luau で処理を再利用する
 

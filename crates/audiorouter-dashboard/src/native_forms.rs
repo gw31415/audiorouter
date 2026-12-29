@@ -78,9 +78,8 @@ fn draft_summary(graph: &Value, draft: &Value, inventory: &Value) -> String {
                 continue;
             }
             lines.push(format!(
-                "{label}　{}　{:+} dB{}",
+                "{label}　{}{}",
                 view::describe_route(from, r, inventory),
-                r["gain_db"].as_f64().unwrap_or_default(),
                 if r["mute"] == true {
                     " · ミュート"
                 } else {

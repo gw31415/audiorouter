@@ -2190,9 +2190,17 @@ impl Controller {
                         r.as_object_mut().unwrap().remove("composite");
                     }
                 }
-                for key in ["mute", "gain_db"] {
-                    if original["bindings"][key].is_string() {
-                        r[key] = original[key].clone();
+                if original["bindings"]["mute"].is_string() {
+                    r["mute"] = original["mute"].clone();
+                }
+                if let Some(nodes) = r.get_mut("nodes").and_then(Value::as_array_mut) {
+                    for node in nodes {
+                        if let Some(k) = original["bindings"]["nodes"]
+                            .get(node["id"].as_str().unwrap_or(""))
+                            .and_then(Value::as_str)
+                        {
+                            node["gain_db"] = s["params"][k].clone();
+                        }
                     }
                 }
             }
@@ -2321,15 +2329,17 @@ impl Controller {
                     && (nodes || r["composite"] == snap["graph"]["routes"][*n]["composite"])
             }) {
                 matched.insert(n);
-                for field in ["mute", "gain_db"] {
-                    ensure!(
-                        (editing_nodes && field == "gain_db")
-                            || !orig["bindings"][field].is_string()
-                            || snap["graph"]["routes"][n][field] == r[field],
-                        "conflict: use route.set for bound {field} on {}",
-                        orig["id"]
-                    );
-                }
+                ensure!(
+                    !orig["bindings"]["mute"].is_string()
+                        || snap["graph"]["routes"][n]["mute"] == r["mute"],
+                    "conflict: use route.set for bound mute"
+                );
+                ensure!(
+                    editing_nodes
+                        || !orig["bindings"]["nodes"].is_object()
+                        || snap["graph"]["routes"][n]["nodes"] == r["nodes"],
+                    "conflict: edit bound devices in the patchbay"
+                );
                 r["id"] = orig["id"].clone();
                 r["bindings"] = orig["bindings"].clone();
                 if !nodes && let Some(origin) = orig.get("shared_from") {
@@ -2391,11 +2401,16 @@ impl Controller {
         let mut changes = json!({});
         let rows = graph["routes"].as_array().context("missing node routes")?;
         for r in rows {
-            if let Some(k) = r["bindings"]["gain_db"].as_str() {
-                if let Some(value) = changes.get(k) {
-                    ensure!(value == &r["gain_db"], "conflict: shared gain {k}");
+            for node in r["nodes"].as_array().into_iter().flatten() {
+                if let Some(k) = r["bindings"]["nodes"]
+                    .get(node["id"].as_str().context("missing device id")?)
+                    .and_then(Value::as_str)
+                {
+                    if let Some(value) = changes.get(k) {
+                        ensure!(value == &node["gain_db"], "conflict: shared gain {k}");
+                    }
+                    changes[k] = node["gain_db"].clone();
                 }
-                changes[k] = r["gain_db"].clone();
             }
         }
         let old = self.policy.snapshot();
@@ -2415,13 +2430,11 @@ impl Controller {
             Self::snapshot_topology(next) == self.topology(),
             "conflict: gain changed preset topology"
         );
-        for r in rows {
-            if let Some(k) = r["bindings"]["gain_db"].as_str() {
-                ensure!(
-                    next["params"][k].as_f64() == r["gain_db"].as_f64(),
-                    "conflict: unsupported level for {k}"
-                );
-            }
+        for (k, value) in changes.as_object().unwrap() {
+            ensure!(
+                next["params"][k].as_f64() == value.as_f64(),
+                "conflict: unsupported level for {k}"
+            );
         }
         Ok(Some(policy))
     }
@@ -2957,7 +2970,7 @@ impl Controller {
                             ensure!(
                                 matches!(
                                     (op, k.as_str()),
-                                    ("route.set", "gain_db" | "mute")
+                                    ("route.set", "mute")
                                         | ("engine.set", "buffer_size" | "sample_rate")
                                 ),
                                 "unknown field"
@@ -2967,6 +2980,14 @@ impl Controller {
                     }
                     _ => (),
                 }
+                ensure!(
+                    !g["routes"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .any(|r| r.get("gain_db").is_some()),
+                    "invalid_request: use a Gain device in nodes"
+                );
                 let mut graph = graph_checked(&g)?;
                 if op == "engine.set" && graph["engine"] == self.graph()["engine"] {
                     return Ok(self.status());
@@ -3707,7 +3728,7 @@ mod safety_tests {
         let config = c.config().unwrap();
         let (available, _) = c.available_routes(&config).unwrap();
         assert_eq!(available.routes.len(), 2);
-        assert_eq!(available.routes[0].gain_db, -3.);
+        assert_eq!(available.routes[0].nodes[0].gain_db.unwrap(), -3.);
         assert!(!available.routes[0].mute);
         assert!(available.routes[1].mute);
         assert_eq!(available.routes[1].to_channels, [2]);
@@ -4344,12 +4365,16 @@ channels=2
         let route = |to: &str| json!({"route":{"from":"no-input","to":to,"from_channels":[1],"to_channels":[1]}});
         c.command("route.add", &route("one")).unwrap();
         assert_eq!(c.routes()[0]["manual"], true);
-        c.command(
-            "route.set",
-            &json!({"id":"0","set":{"gain_db":-6,"mute":true}}),
-        )
-        .unwrap();
-        assert_eq!(c.routes()[0]["gain_db"].as_f64(), Some(-6.));
+        assert!(
+            c.command(
+                "route.set",
+                &json!({"id":"0","set":{"gain_db":-4,"mute":true}})
+            )
+            .is_err()
+        );
+        c.command("route.set", &json!({"id":"0","set":{"mute":true}}))
+            .unwrap();
+        assert!(c.routes()[0].get("gain_db").is_none());
         assert_eq!(c.routes()[0]["mute"], true);
         c.command("route.draft_add", &route("two")).unwrap();
         let draft = c.draft.clone();
@@ -4637,17 +4662,17 @@ end}"#
         c.command("config.reload", &json!({})).unwrap();
         c.command("preset.apply", &json!({"id":"board"})).unwrap();
         let mut g = c.graph().clone();
-        assert_eq!(g["routes"][0]["gain_db"], 6.5);
-        g["routes"][0]["gain_db"] = json!(10.5);
+        assert_eq!(g["routes"][0]["nodes"][0]["gain_db"], 6.5);
+        g["routes"][0]["nodes"][0]["gain_db"] = json!(10.5);
         let mut a = json!({"node_patch":true,"graph":g,"inventory_generation":c.inventory_generation,"selection_generation":c.policy.snapshot()["selection_generation"]});
         c.command("graph.apply", &a).unwrap();
         assert_eq!(c.effective_snapshot()["params"]["level"], 10.5);
-        assert_eq!(c.routes()[0]["bindings"]["gain_db"], "level");
-        a["graph"]["routes"][0]["gain_db"] = json!(21.);
+        assert_eq!(c.routes()[0]["bindings"]["nodes"]["gain_return"], "level");
+        a["graph"]["routes"][0]["nodes"][0]["gain_db"] = json!(21.);
         assert!(c.command("graph.apply", &a).is_err());
-        assert_eq!(c.routes()[0]["gain_db"], 10.5);
+        assert_eq!(c.routes()[0]["nodes"][0]["gain_db"], 10.5);
         c.command("param.reset", &json!({"id":"level"})).unwrap();
-        assert_eq!(c.routes()[0]["gain_db"], 6.5);
+        assert_eq!(c.routes()[0]["nodes"][0]["gain_db"], 6.5);
     }
     #[test]
     fn managed_scene_saves_only_applied_routes_and_preserves_bindings() {
@@ -4717,15 +4742,19 @@ end}"#
         assert!(c.draft.is_none());
         c.command("route.add", &route("first")).unwrap();
         c.command("route.draft_add", &route("second")).unwrap();
-        c.command(
-            "route.set",
-            &json!({"id":"0","set":{"gain_db":-4,"mute":true}}),
-        )
-        .unwrap();
+        assert!(
+            c.command(
+                "route.set",
+                &json!({"id":"0","set":{"gain_db":-4,"mute":true}})
+            )
+            .is_err()
+        );
+        c.command("route.set", &json!({"id":"0","set":{"mute":true}}))
+            .unwrap();
         c.command("engine.set", &json!({"set":{"buffer_size":256}}))
             .unwrap();
         c.command("draft.apply", &json!({})).unwrap();
-        assert_eq!(c.routes()[0]["gain_db"].as_f64(), Some(-4.));
+        assert!(c.routes()[0].get("gain_db").is_none());
         assert_eq!(c.routes()[0]["mute"], true);
         assert_eq!(c.routes()[1]["to"], "second");
         assert_eq!(c.graph()["engine"]["buffer_size"], 256);

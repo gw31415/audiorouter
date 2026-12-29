@@ -70,7 +70,7 @@ return {
             send_mute = { label = "入力をミュート", type = "boolean", default = false, visible = false },
             return_mute = { label = "出力をミュート", type = "boolean", default = false, visible = false },
             monitor_db = {
-                label = "出力ゲイン", widget = "gain", visible = false, type = "number", unit = "dB",
+                label = "出力ゲイン", visible = false, type = "number", unit = "dB",
                 min = -60, max = 20, step = 0.5, default = -12,
             },
         }
@@ -97,12 +97,12 @@ return {
             return g
         end
         g:route("send", ctx:input("headset_mic", p.input_device), fx.playback, {
-            channels = {{1, 1}}, gain_db = g:bind("send_db"), mute = g:bind("send_mute"),
+            channels = {{1, 1}}, nodes = {g:gain("gain_send", g:bind("send_db"))}, mute = g:bind("send_mute"),
         })
         if output then
             g:route("return", fx.capture, ctx:output("headset_out", output.id), {
                 channels = output.maxOutputChannels >= 2 and {{1, 1}, {1, 2}} or {{1, 1}},
-                gain_db = g:bind("monitor_db"), mute = g:bind("return_mute"),
+                nodes = {g:gain("gain_return", g:bind("monitor_db"))}, mute = g:bind("return_mute"),
             })
         else
             g:inactive("return", reason)

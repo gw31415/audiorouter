@@ -29,14 +29,18 @@ fn cache_path(g: &Value) -> Option<std::path::PathBuf> {
 fn signature(g: &Value) -> Value {
     let mut rows = g["routes"].clone();
     for r in rows.as_array_mut().into_iter().flatten() {
-        if let Some(db) = r["gain_db"].as_f64() {
-            r["gain_db"] = json!(db as f32);
+        if let Some(nodes) = r.get_mut("nodes").and_then(Value::as_array_mut) {
+            for n in nodes {
+                if let Some(db) = n["gain_db"].as_f64() {
+                    n["gain_db"] = json!(db as f32);
+                }
+            }
         }
         if let Some(o) = r.as_object_mut() {
             o.retain(|k, _| {
                 matches!(
                     k.as_str(),
-                    "from" | "to" | "from_channels" | "to_channels" | "gain_db" | "composite"
+                    "from" | "to" | "from_channels" | "to_channels" | "nodes" | "composite"
                 )
             });
         }

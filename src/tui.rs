@@ -141,11 +141,7 @@ impl View {
         for (i, r) in list(&self.routes).iter().enumerate() {
             let from = text(&r["from"]);
             let to = text(&r["to"]);
-            let gain = if r["mute"] == true {
-                "MUTE".into()
-            } else {
-                format!("{:+.1} dB", r["gain_db"].as_f64().unwrap_or(0.))
-            };
+            let state = if r["mute"] == true { "MUTE" } else { "" };
             let color = if Some(i) == self.selected {
                 Color::Cyan
             } else {
@@ -157,7 +153,7 @@ impl View {
                 format!(
                     "{marker} {} ──{:^9}──▶ {}",
                     fit(&self.label(from), col),
-                    gain,
+                    state,
                     fit(&self.label(to), col)
                 ),
             ));
@@ -268,7 +264,7 @@ impl View {
         line(
             h.saturating_sub(2),
             Color::White,
-            " ↑↓ route   ± gain   m mute   PgUp/Dn scroll   ^L reset peaks",
+            " ↑↓ route   m mute   PgUp/Dn scroll   ^L reset peaks",
         )?;
         line(
             h.saturating_sub(1),
@@ -369,19 +365,10 @@ pub fn run() -> Result<Value> {
                     .saturating_sub(1);
                 continue;
             }
-            KeyCode::Char('m' | '+' | '-') => {
+            KeyCode::Char('m') => {
                 let Some(i) = v.selected else { continue };
                 let r = &v.routes[i];
-                let set = if key.code == KeyCode::Char('m') {
-                    json!({"mute":r["mute"]!=true})
-                } else {
-                    let step = if key.code == KeyCode::Char('+') {
-                        1.
-                    } else {
-                        -1.
-                    };
-                    json!({"gain_db":r["gain_db"].as_f64().unwrap_or(0.)+step})
-                };
+                let set = json!({"mute":r["mute"]!=true});
                 args = json!({"id":r["id"],"set":set});
                 "route.set"
             }

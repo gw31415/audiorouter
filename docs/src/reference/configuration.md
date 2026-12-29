@@ -37,7 +37,7 @@ In the supplied presets, `@none` leaves input unassigned. `@auto` follows
 the chosen microphone's verified headphone output or a uniquely paired
 hardware endpoint. A separate explicit output takes precedence even when
 disconnected. The `voice` preset can keep sending to Koe without the
-headphone return. Adjust Pitch and Formant in the Koe panel and gain on the wire.
+headphone return. Adjust Pitch and Formant in the Koe panel and levels on Gain cards.
 
 ## Source and state
 
@@ -174,7 +174,7 @@ return {
            and phones.safeMonitor == true and (phones.maxOutputChannels or 0) >= 2 then
             g:route("listen", ctx:input("source", mic.id), ctx:output("cue", phones.id), {
                 channels={{1,1},{1,2}}, mute=g:bind("silence"),
-                gain_db=p.mode=="manual" and g:bind("trim") or -24,
+                nodes={g:gain("trim", p.mode=="manual" and g:bind("trim") or -24)},
             })
         else
             g:inactive("listen", "endpoints_missing")
@@ -224,7 +224,7 @@ A broken dashboard falls back to the previous valid tree or the standard view.
 ## Minimal dashboard
 
 To customize part of the existing tree, return
-`ui.replace(ui.standard("dashboard"), "level", ui.field("gain",ref.edge.gain_db))`
+`ui.replace(ui.standard("dashboard"), "mute", ui.field("silence",ref.edge.mute))`
 from your view function. The replacement searches graph edge templates too,
 rejects missing or ambiguous IDs, and switches to rendering the edited tree.
 
@@ -353,14 +353,14 @@ local mix = g:virtual("stream")
 g:route("voice", fx.capture, mix, {channels = {{1, 1}, {1, 2}}})
 if ctx.roles.music then
     g:route("music", ctx:input("music"), mix, {
-        channels = {{1, 1}, {2, 2}}, gain_db = -6, mute = false,
+        channels = {{1, 1}, {2, 2}}, nodes = {g:gain("trim", -6)}, mute = false,
     })
 end
 ```
 
 Select **AU WET** in the call app. Keep the music route outside any
 microphone availability check if it should work without a microphone.
-Use ordinary `g:bind` values for adjustable route gain and mute.
+Bind a Gain device parameter with `g:gain("trim", g:bind("level"))`. Mute belongs to the connection.
 Applying a preset or opening device settings can immediately restore
 selected audio to an enabled route or direct reader. Muting one route leaves direct listeners and
 other routes unaffected.

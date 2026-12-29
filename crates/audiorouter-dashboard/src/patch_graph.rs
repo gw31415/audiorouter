@@ -144,24 +144,17 @@ pub fn import(s: &Value) -> Result<(Definition, Bindings), String> {
                 src = z;
             }
         }
-        let gain = r["gain_db"].as_f64().unwrap_or(0.) as f32;
-        // A preset declares the control independently of the current signal level.
-        // Legacy routes without a declaration keep their non-unity trims.
-        let declared = s["form"].as_array().into_iter().flatten().any(|f| {
-            f["widget"] == "gain" && f["id"].is_string() && f["id"] == r["bindings"]["gain_db"]
-        });
-        if declared || gain != 0. {
-            let mut id = format!("gain_{}", r["id"].as_str().unwrap_or(""));
-            if id.len() > 64
-                || !id
-                    .bytes()
-                    .all(|x| x.is_ascii_alphanumeric() || matches!(x, b'-' | b'_'))
-                || d.nodes.iter().any(|n| n.id == id)
-            {
-                id = format!("trim_{i}")
+        for (j, raw) in r["nodes"].as_array().into_iter().flatten().enumerate() {
+            let mut node: Node = serde_json::from_value(raw.clone()).map_err(|e| e.to_string())?;
+            if d.nodes.iter().any(|n| n.id == node.id) {
+                node.id = format!("device_{i}_{j}");
+                while d.nodes.iter().any(|n| n.id == node.id) {
+                    node.id.push('_');
+                }
             }
-            let (a, z) = append(&mut d, id, None, Some(gain))?;
-            wire(&mut d, src, a, format!("trim_{i}"));
+            let (a, z) = ports(&node)?;
+            d.nodes.push(node);
+            wire(&mut d, src, a, format!("device_{i}_{j}"));
             src = z;
         }
         if let Some(p) = outputs.get(to) {
@@ -527,7 +520,7 @@ pub fn export(graph: &Definition, b: &Bindings, s: &Value) -> Result<Routes, Str
                 serial += 1;
                 (
                     i,
-                    json!({"id":format!("patch_{i}"),"from":from,"to":to,"from_channels":channels(input.channels,output.channels),"to_channels":channels(output.channels,input.channels),"gain_db":0,"mute":false,"bindings":{}}),
+                    json!({"id":format!("patch_{i}"),"from":from,"to":to,"from_channels":channels(input.channels,output.channels),"to_channels":channels(output.channels,input.channels),"mute":false,"bindings":{}}),
                 )
             };
             if bridge == Some(index) && r["from"] != *from {
@@ -544,23 +537,26 @@ pub fn export(graph: &Definition, b: &Bindings, s: &Value) -> Result<Routes, Str
                     return Err("中継先のチャンネル数が足りません。".into());
                 }
             }
-            // Route gain runs after input FX. Peel only an uncontrolled final
-            // gain, never commute it across nonlinear processing.
+            // Preserve every serial device, including unity, in signal order.
+            // A branched device belongs to the shared graph before fan-out.
             let mut end = *edge;
-            let mut gain = 0.;
-            if let Some(n) = g.nodes.get(edge.from[0].as_str())
+            let mut nodes = Vec::new();
+            while let Some(n) = g.nodes.get(end.from[0].as_str())
                 && n.builtin.as_deref() == Some("gain")
                 && !d
                     .controls
                     .iter()
                     .any(|c| c.targets.iter().any(|t| t.node == n.id))
+                && d.edges.iter().filter(|e| e.from == end.from).count() == 1
             {
-                gain = n.gain_db.ok_or("Gain が設定されていません")?;
+                nodes.push(*n);
                 used.insert(n.id.clone());
                 end = g.incoming[&ports(n)?.0][0];
             }
-            if r["gain_db"].as_f64().unwrap_or(0.) as f32 != gain {
-                r["gain_db"] = json!(gain)
+            r.as_object_mut().ok_or("経路が不正です")?.remove("nodes");
+            if !nodes.is_empty() {
+                nodes.reverse();
+                r["nodes"] = json!(nodes);
             }
             if end.from[0] == "$in" {
                 r.as_object_mut()
@@ -582,9 +578,12 @@ pub fn export(graph: &Definition, b: &Bindings, s: &Value) -> Result<Routes, Str
                 };
                 let denoise = matches!(fx.definition.nodes.as_slice(), [n] if n.builtin.as_deref()==Some("denoise"));
                 if stereo
-                    || (denoise && branches.len() == 1 && gain == 0. && !outputs.contains_key(to))
+                    || (denoise
+                        && branches.len() == 1
+                        && nodes.is_empty()
+                        && !outputs.contains_key(to))
                 {
-                    if branches.len() != 1 || outputs.contains_key(to) || gain != 0. {
+                    if branches.len() != 1 || outputs.contains_key(to) || !nodes.is_empty() {
                         return Err("ステレオの FX は出力の Mix 後に接続してください".into());
                     }
                     let mut out = fx;
@@ -613,9 +612,9 @@ mod tests {
     use super::*;
     fn snapshot() -> Value {
         json!({"routes":[{"id":"return","from":"coreaudio:Koe_UID","to":"system:output",
-            "mute":true,"bindings":{"gain_db":"monitor_db","mute":"return_mute"},
-            "gain_db":10.5,"from_channels":[1,1],"to_channels":[1,2]},
-            {"id":"send","from":"input:mic","to":"system:output","gain_db":0,
+            "mute":true,"bindings":{"nodes":{"gain_return":"monitor_db"},"mute":"return_mute"},
+            "nodes":[Node::gain("gain_return",10.5)],"from_channels":[1,1],"to_channels":[1,2]},
+            {"id":"send","from":"input:mic","to":"system:output",
             "from_channels":[1,1],"to_channels":[1,2],"mute":false}]})
     }
     fn koe(d: &mut Definition) -> (Pin, Pin) {
@@ -661,15 +660,23 @@ mod tests {
     fn declared_unity_stage_survives_reimport_without_adding_other_controls() {
         let mut s = snapshot();
         s["form"] = json!([{"id":"monitor_db","widget":"gain"},{"id":"send_db"}]);
-        s["routes"][1]["bindings"] = json!({"gain_db":"send_db"});
+        s["routes"][1]["bindings"] = json!({});
         for db in [10.5, 0.0, -6.5, 0.0] {
-            s["routes"][0]["gain_db"] = json!(db);
+            s["routes"][0]["nodes"][0]["gain_db"] = json!(db);
             let (d, b) = import(&s).unwrap();
             assert_eq!(d.nodes.len(), 1);
             assert_eq!(d.nodes[0].id, "gain_return");
             assert_eq!(d.nodes[0].gain_db, Some(db as f32));
             assert_eq!(json!(export(&d, &b, &s).unwrap().0), s["routes"]);
         }
+    }
+    #[test]
+    fn serial_gain_devices_keep_identity_and_order() {
+        let mut s = snapshot();
+        s["routes"][1]["nodes"] = json!([Node::gain("trim_z", 0.), Node::gain("trim_a", -4.)]);
+        let (d, b) = import(&s).unwrap();
+        assert_eq!(d.nodes.len(), 3);
+        assert_eq!(json!(export(&d, &b, &s).unwrap().0), s["routes"]);
     }
     #[test]
     fn monitor_gain_round_trips_without_a_processor() {
@@ -679,10 +686,10 @@ mod tests {
         assert_eq!(d.nodes[0].gain_db, Some(10.5));
         d.nodes[0].gain_db = Some(6.5);
         let (r, out) = export(&d, &b, &s).unwrap();
-        s["routes"][0]["gain_db"] = json!(6.5);
+        s["routes"][0]["nodes"][0]["gain_db"] = json!(6.5);
         assert_eq!(json!(r), s["routes"]);
         assert!(out.is_empty());
-        d.edges.retain(|e| e.id != "trim_0");
+        d.edges.retain(|e| e.id != "device_0_0");
         assert!(export(&d, &b, &s).is_err());
     }
     #[test]
@@ -823,7 +830,7 @@ mod tests {
     fn groups_parallel_routes_and_staged_nodes_preserve_native_mappings() {
         let mut s = snapshot();
         s["routes"][1]["from"] = s["routes"][0]["from"].clone();
-        s["routes"][1]["gain_db"] = json!(-8);
+        s["routes"][1]["nodes"] = json!([Node::gain("gain_send", -8.)]);
         s["routes"][1]["to_channels"] = json!([2, 1]);
         let (mut d, b) = import(&s).unwrap();
         d.edges.reverse();

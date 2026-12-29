@@ -227,6 +227,9 @@ pub(super) fn apply_fx(
 }
 
 fn signature(s: &Value) -> String {
+    fingerprint(s, false)
+}
+fn fingerprint(s: &Value, legacy: bool) -> String {
     let routes: Vec<_> = s["routes"]
         .as_array()
         .unwrap()
@@ -238,7 +241,18 @@ fn signature(s: &Value) -> String {
                 r["to"],
                 r["from_channels"],
                 r["to_channels"],
-                r["bindings"]
+                if legacy {
+                    let mut b = r["bindings"].clone();
+                    if let Some(map) = b.get("nodes").and_then(Value::as_object) {
+                        if let Some(k) = map.values().next().cloned() {
+                            b["gain_db"] = k;
+                        }
+                        b.as_object_mut().unwrap().remove("nodes");
+                    }
+                    b
+                } else {
+                    r["bindings"].clone()
+                }
             ])
         })
         .collect();
@@ -427,7 +441,32 @@ pub(super) fn save(
     edit: Option<&Value>,
     scene: &mut Value,
 ) -> Result<()> {
-    let previous = current(model, s)?;
+    let mut previous = current(model, s)?;
+    // Upgrade only after a full, verified restore. A suspended patch must
+    // keep the absent input's original wiring until it can be evaluated.
+    if let Some(saved) = previous.as_mut()
+        && let Some(base) = s["migrated_base"].as_str()
+        && let Some(routes) = saved["routes"].as_array_mut()
+    {
+        ensure!(
+            routes.len() == s["routes"].as_array().context("missing routes")?.len(),
+            "stale scene"
+        );
+        for (i, row) in routes.iter_mut().enumerate() {
+            if row
+                .as_object_mut()
+                .context("invalid route")?
+                .remove("gain_db")
+                .is_some()
+                && let Some(nodes) = s["routes"][i].get("nodes")
+            {
+                let nodes: Vec<audiorouter_core::composite::Node> =
+                    serde_json::from_value(nodes.clone())?;
+                row["nodes"] = json!(toml::Value::try_from(nodes)?);
+            }
+        }
+        saved["base"] = json!(base);
+    }
     let prior = previous.as_ref().and_then(|v| v.get("node_patch"));
     if prior.is_some() {
         scene["version"] = json!(3);
@@ -479,6 +518,9 @@ pub(super) fn save(
         let mut routes = json!(cfg.routes);
         for (i, route) in routes.as_array_mut().unwrap().iter_mut().enumerate() {
             route.as_object_mut().unwrap().remove("composite");
+            if !cfg.routes[i].nodes.is_empty() {
+                route["nodes"] = json!(toml::Value::try_from(&cfg.routes[i].nodes)?);
+            }
             let row = &graph["routes"][i];
             if let Some(shared) = row["shared_from"].as_str() {
                 route["shared_from"] = json!(shared);
@@ -532,6 +574,24 @@ fn wait(s: &mut Value, reason: &str) {
     // no lease is acquired and no stale overlay route can run.
 }
 
+fn same_devices(old: &Value, current: &Value) -> bool {
+    let nodes = |r: &Value| {
+        serde_json::from_value::<Vec<audiorouter_core::composite::Node>>(
+            r.get("nodes").cloned().unwrap_or_else(|| json!([])),
+        )
+    };
+    let (Ok(a), Ok(b)) = (nodes(old), nodes(current)) else {
+        return false;
+    };
+    if let Some(level) = old.get("gain_db") {
+        return a.is_empty()
+            && level.as_f64() == Some(0.)
+            && (b.is_empty()
+                || matches!(b.as_slice(), [node] if node.builtin.as_deref()==Some("gain") && node.gain_db==Some(0.)));
+    }
+    a == b
+}
+
 fn can_suspend_patch(s: &Value, edit: &Value) -> bool {
     let patch = &edit["node_patch"];
     if !patch.is_object()
@@ -561,11 +621,12 @@ fn can_suspend_patch(s: &Value, edit: &Value) -> bool {
             };
             let slot = &patch["inputs"][i];
             matches.next().is_none()
+                && same_devices(old, r)
                 && slot["from"] == r["from"]
                 && slot["to"] == r["to"]
                 && slot["fx"]["mode"] == "dry"
                 && patch["output_fx"][r["to"].as_str().unwrap_or("")]["mode"] == "dry"
-                && ["from_channels", "to_channels", "mute", "gain_db"]
+                && ["from_channels", "to_channels", "mute"]
                     .iter()
                     .all(|k| old[*k] == r[*k])
                 && !["from", "to"]
@@ -599,7 +660,13 @@ pub(super) fn restore(model: &Model, inventory: &Value, s: &mut Value) -> Result
         "invalid scene overlay"
     );
     // This comparison is a stale-edit check, never a source of authority.
-    if text(&edit, "base")? != signature(s) {
+    let key = text(&edit, "base")?;
+    let legacy = edit["routes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|r| r.get("gain_db").is_some());
+    if key != signature(s) && !(legacy && key == fingerprint(s, true)) {
         // A disconnected input may leave independent dry paths. Never start
         // a new route or bypass a saved effect, mute or channel assignment.
         if can_suspend_patch(s, &edit) {
@@ -608,6 +675,9 @@ pub(super) fn restore(model: &Model, inventory: &Value, s: &mut Value) -> Result
         }
         wait(s, "scene_topology_unavailable");
         return Ok(());
+    }
+    if legacy {
+        s["migrated_base"] = json!(signature(s));
     }
     let base = s["routes"].as_array().unwrap();
     let processors = s["processors"].as_array().unwrap();
@@ -644,7 +714,20 @@ pub(super) fn restore(model: &Model, inventory: &Value, s: &mut Value) -> Result
             matched.insert(n);
             r["id"] = orig["id"].clone();
             r["bindings"] = orig["bindings"].clone();
-            for field in ["gain_db", "mute"] {
+            if stored.get("gain_db").is_some() && orig["bindings"]["nodes"].is_object() {
+                r["nodes"] = orig["nodes"].clone();
+            }
+            if let Some(nodes) = r.get_mut("nodes").and_then(Value::as_array_mut) {
+                for node in nodes {
+                    if let Some(k) = orig["bindings"]["nodes"]
+                        .get(node["id"].as_str().unwrap_or(""))
+                        .and_then(Value::as_str)
+                    {
+                        node["gain_db"] = s["params"][k].clone();
+                    }
+                }
+            }
+            for field in ["mute"] {
                 if orig["bindings"][field].is_string() {
                     r[field] = s["graph"]["routes"][n][field].clone();
                 }
@@ -783,7 +866,10 @@ mod tests {
             .unwrap();
         p.call("scene.apply", &json!({"id":"native"})).unwrap();
         assert_eq!(p.snapshot()["node_patch"], true);
-        assert_eq!(p.snapshot()["graph"]["routes"][0]["gain_db"], -6.0);
+        assert_eq!(
+            p.snapshot()["graph"]["routes"][0]["nodes"][0]["gain_db"],
+            -6.0
+        );
         assert_eq!(p.snapshot()["processors"], json!([]));
     }
 
@@ -934,11 +1020,14 @@ mod tests {
         let path = root.join("scenes/copy.toml");
         let mut scene: Value = toml::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
         let write = |v: &Value| fs::write(&path, toml::to_string(v).unwrap()).unwrap();
-        scene["overlay"]["routes"][1]["gain_db"] = json!(-18.0);
+        scene["overlay"]["routes"][1]["nodes"][0]["gain_db"] = json!(-18.0);
         scene["overlay"]["routes"][0]["bindings"] = json!({"mute":"other"});
         write(&scene);
         p.call("config.reload", &json!({})).unwrap();
-        assert_eq!(p.snapshot()["routes"][1]["gain_db"].as_f64(), Some(-18.));
+        assert_eq!(
+            p.snapshot()["routes"][1]["nodes"][0]["gain_db"].as_f64(),
+            Some(-18.)
+        );
         assert_eq!(p.snapshot()["routes"][0]["bindings"]["mute"], "send_mute");
         scene["overlay"]["limiters"]["missing"] = json!(true);
         write(&scene);

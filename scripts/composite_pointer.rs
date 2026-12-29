@@ -240,8 +240,8 @@ fn ordinary_patchbay_contains_gain_without_a_mode_switch(cx: &mut TestAppContext
     let (ui,cx)=cx.add_window_view(move|w,cx:&mut Context<Dashboard>|{
         let mut app=Dashboard::new(w,cx,connection,None,Default::default(),1.);
         let rows=json!([
-            {"id":"send","from":"mic","to":"koe","gain_db":0,"mute":false,"from_channels":[1],"to_channels":[1]},
-            {"id":"return","from":"koe","to":"phones","gain_db":10.5,"mute":false,"from_channels":[1,1],"to_channels":[1,2]}
+            {"id":"send","from":"mic","to":"koe","mute":false,"from_channels":[1],"to_channels":[1]},
+            {"id":"return","from":"koe","to":"phones","nodes":[audiorouter::composite::Node::gain("gain_return",10.5)],"mute":false,"from_channels":[1,1],"to_channels":[1,2]}
         ]);
         let graph=json!({"routes":rows,"engine":{"sample_rate":48000,"buffer_size":15}});
         app.state.status=json!({"ok":true,"revision":18,"data":{"inventory_generation":1,"running":true,"graph":graph,
@@ -261,6 +261,7 @@ fn ordinary_patchbay_contains_gain_without_a_mode_switch(cx: &mut TestAppContext
     let k = center(cx, "device:koe");
     let phones = center(cx, "device:phones");
     assert!(k.x < gain.x && gain.x < phones.x);
+    center(cx, "quick:node:gain_return:node:gain_return:gain");
     center(cx, "quick:device:koe:pitch");
     center(cx, "quick:device:koe:formant");
     cx.update(|w,app|ui.update(app,|d,cx|{
@@ -529,14 +530,14 @@ fn name_each_device_from_the_add_form(cx: &mut TestAppContext) {
     let (ui,cx)=cx.add_window_view(move|w,cx:&mut Context<Dashboard>|{
         let mut app=Dashboard::new(w,cx,connection,None,Default::default(),1.);
         let rows=json!([
-            {"id":"send","from":"mic","to":"koe","gain_db":0,"mute":false,"from_channels":[1],"to_channels":[1]},
-            {"id":"return","from":"koe","to":"test-headphones","gain_db":10.5,"mute":false,"from_channels":[1,1],"to_channels":[1,2]}
+            {"id":"send","from":"mic","to":"koe","mute":false,"from_channels":[1],"to_channels":[1]},
+            {"id":"return","from":"koe","to":"test-headphones","bindings":{"nodes":{"gain_return":"monitor_db"}},"nodes":[audiorouter::composite::Node::gain("gain_return",10.5)],"mute":false,"from_channels":[1,1],"to_channels":[1,2]}
         ]);
         let graph=json!({"routes":rows,"engine":{"sample_rate":48000,"buffer_size":15}});
         app.state.status=json!({"ok":true,"revision":18,"data":{"inventory_generation":1,"running":true,"graph":graph,
             "runtime":{"state":"running"},"snapshot":{"routes":rows,"selection_generation":4,"preset":"voice","graph":graph,
             "processors":[{"id":"voice_fx","device":"koe","uid":"Koe_UID","pitch":0,"formant":1.5,"bindings":{"pitch":"pitch","formant":"formant"}}],
-            "form":[{"id":"pitch","type":"number","label":"Pitch","value":0,"step":0.1},{"id":"formant","type":"number","label":"Formant","value":1.5,"step":0.1}],"view":{"options":{"compact":true},"children":[{"id":"main","children":[{"kind":"graph","id":"patchbay"}]}]}}}});
+            "form":[{"id":"monitor_db","type":"number","visible":false,"value":10.5,"step":0.5},{"id":"pitch","type":"number","label":"Pitch","value":0,"step":0.1},{"id":"formant","type":"number","label":"Formant","value":1.5,"step":0.1}],"view":{"options":{"compact":true},"children":[{"id":"main","children":[{"kind":"graph","id":"patchbay"}]}]}}}});
         app.state.devices=json!({"all":[
             {"id":"mic","name":"TASCAM","maxInputChannels":1},
             {"id":"test-headphones","name":"Headphones","maxOutputChannels":2},
@@ -544,6 +545,7 @@ fn name_each_device_from_the_add_form(cx: &mut TestAppContext) {
         app
     });
     center(cx, "node:gain_return");
+    center(cx, "quick:node:gain_return:monitor_db");
     cx.update(|w, app| ui.update(app, |d, cx| {
         assert!(d.forms_tool("virtuals",cx));
         let state=d.forms_state();

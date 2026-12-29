@@ -37,8 +37,8 @@ int main(int argc, char **argv) {
             styleMask:NSWindowStyleMaskTitled backing:NSBackingStoreBuffered defer:NO];
         ARRoute *route = [ARRoute new];
         NSMutableDictionary *state = [@{@"target":@[@"a"], @"revision":@8, @"name":@"マイク → Koe",
-            @"status":@"接続中", @"gain":@0, @"min":@(-60), @"max":@20, @"step":@0.5,
-            @"gainEnabled":@YES, @"muteEnabled":@YES, @"channelsEnabled":@YES,
+            @"status":@"接続中",
+            @"muteEnabled":@YES, @"channelsEnabled":@YES,
             @"channels":@"チャンネル　1 → 1、1 → 2…", @"removeEnabled":@NO,
             @"removeTitle":@"接続を削除（プリセットで必須）",
             @"removeReason":@"この接続はプリセットの音声処理に必要です。",
@@ -51,7 +51,7 @@ int main(int argc, char **argv) {
         [route update:state.copy main:w];
         assert(route.processing && !route.processing.hidden);
         assert([route.processingText.string isEqualToString:state[@"fx"]]);
-        assert(NSMaxY(route.slider.frame) < NSMinY(route.processing.frame));
+        assert(NSMaxY(route.mute.frame) < NSMinY(route.processing.frame));
         assert(NSMaxY(route.processing.frame) < NSMinY(route.status.frame));
         capture(route.panel.contentView, dir, @"route-actions-fx.png");
         [state removeObjectForKey:@"fx"];
@@ -62,8 +62,8 @@ int main(int argc, char **argv) {
         state[@"removeTitle"] = @"接続を削除（下書きあり）";
         [route update:state.copy main:w];
         assert(!route.removeRoute.enabled && !route.channels.enabled && !route.mute.enabled);
-        assert(route.slider.enabled && route.value.enabled);
-        [route fire:route.slider];
+        for (NSView *v in route.panel.contentView.subviews) assert(![v isKindOfClass:NSSlider.class]);
+        [route fire:route.channels];
         assert([events.lastObject[@"revision"] isEqual:@8]);
     }
 }

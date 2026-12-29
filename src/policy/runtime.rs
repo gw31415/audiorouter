@@ -316,6 +316,11 @@ pub fn evaluate(model: &Model, inventory: &Value, patch: &Value, preview: bool) 
     let validated =
         audiorouter_core::validate_config(config).map_err(|e| anyhow!("{}", e.join("; ")))?;
     out["graph"] = json!(validated.config);
+    for (i, r) in validated.config.routes.iter().enumerate() {
+        if !r.nodes.is_empty() {
+            out["routes"][i]["nodes"] = json!(r.nodes);
+        }
+    }
     out["configured_roles"] = configured_roles;
     out["role_overrides"] = json!(model.roles);
     out["roles"] = roles;
@@ -401,7 +406,15 @@ pub(super) fn static_preset(model: &Model, cfg: &Config) -> Result<String> {
         *fx = json!({"id":fx["id"],"ref":{"id":parsed.id,"revision":parsed.revision,"digest":files::hash(source)},"values":fx["values"]});
         Ok(())
     };
-    for row in graph["routes"].as_array_mut().unwrap() {
+    for (i, row) in graph["routes"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .enumerate()
+    {
+        if !cfg.routes[i].nodes.is_empty() {
+            row["nodes"] = json!(toml::Value::try_from(&cfg.routes[i].nodes)?);
+        }
         if let Some(fx) = row.get_mut("composite") {
             pin(fx)?;
         }

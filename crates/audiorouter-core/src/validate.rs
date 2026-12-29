@@ -31,7 +31,7 @@ pub struct ValidatedRoute {
     pub to: String,
     pub from_channels: Vec<usize>,
     pub to_channels: Vec<usize>,
-    pub gain_db: f32,
+    pub nodes: Vec<crate::composite::Node>,
     pub mute: bool,
 }
 
@@ -327,7 +327,7 @@ pub fn validate_pinned_config(mut config: Config) -> Result<ValidatedConfig, Vec
             to: r.to.clone(),
             from_channels: r.from_channels.clone(),
             to_channels: r.to_channels.clone(),
-            gain_db: r.gain_db,
+            nodes: r.nodes.clone(),
             mute: r.mute,
         })
         .collect();
@@ -416,12 +416,19 @@ fn validate_route(
         }
     }
 
-    if !route.gain_db.is_finite() {
-        errors.push(format!(
-            "route[{i}].gain_db is not a finite number (NaN or infinity rejected)"
-        ));
-    } else if !10f32.powf(route.gain_db / 20.0).is_finite() {
-        errors.push(format!("route[{i}].gain_db overflows linear gain"));
+    let mut ids = std::collections::BTreeSet::new();
+    let mut scale = 1.0;
+    for node in &route.nodes {
+        if !ids.insert(&node.id) {
+            errors.push(format!("route[{i}] duplicate device {}", node.id));
+        }
+        match node.gain_value() {
+            Ok(db) => scale *= crate::composite::linear_gain(db),
+            Err(e) => errors.push(format!("route[{i}] {}: {e}", node.id)),
+        }
+    }
+    if !scale.is_finite() || route.nodes.len() > 64 {
+        errors.push(format!("route[{i}] excessive processing chain"));
     }
 }
 
@@ -611,7 +618,7 @@ to_channels = [1, 2]
     #[test]
     fn nan_gain_fails() {
         let mut config = make_config();
-        config.routes[0].gain_db = f32::NAN;
+        config.routes[0].nodes = vec![crate::composite::Node::gain("test", f32::NAN)];
         let result = validate_config(config);
         assert!(result.is_err());
         let errors = result.unwrap_err();
@@ -621,15 +628,15 @@ to_channels = [1, 2]
     #[test]
     fn finite_db_overflow_fails() {
         let mut config = make_config();
-        config.routes[0].gain_db = 800.;
+        config.routes[0].nodes = vec![crate::composite::Node::gain("test", 800.)];
         let errors = validate_config(config).unwrap_err();
-        assert!(errors.iter().any(|e| e.contains("overflows linear gain")));
+        assert!(errors.iter().any(|e| e.contains("gain out of range")));
     }
 
     #[test]
     fn inf_gain_fails() {
         let mut config = make_config();
-        config.routes[0].gain_db = f32::INFINITY;
+        config.routes[0].nodes = vec![crate::composite::Node::gain("test", f32::INFINITY)];
         let result = validate_config(config);
         assert!(result.is_err());
     }

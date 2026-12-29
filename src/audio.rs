@@ -50,7 +50,7 @@ impl Stream {
 
 use crate::error::AppError;
 use crate::meter::MeterBank;
-use crate::mixer::{PeakLimiter, db_to_linear, mix_route_interleaved};
+use crate::mixer::{PeakLimiter, mix_route_interleaved};
 use crate::validate::ValidatedConfig;
 
 #[cfg(target_os = "macos")]
@@ -1145,7 +1145,14 @@ impl From<&crate::validate::ValidatedRoute> for RouteMixMeta {
             gain: if route.mute {
                 0.0
             } else {
-                db_to_linear(route.gain_db)
+                // Fuse zero-latency Gain devices into the existing channel mix.
+                route
+                    .nodes
+                    .iter()
+                    .map(|n| {
+                        audiorouter_core::composite::linear_gain(n.gain_db.expect("validated Gain"))
+                    })
+                    .product()
             },
         }
     }
@@ -2147,7 +2154,7 @@ mod callback_tests {
         assert!(
             samples
                 .iter()
-                .all(|s| (*s - 1.5 * db_to_linear(-6.)).abs() < 1e-6)
+                .all(|s| (*s - 1.5 * audiorouter_core::composite::linear_gain(-6.)).abs() < 1e-6)
         );
         let retired_flag = Arc::downgrade(&output.fx.as_ref().unwrap().failed);
         let (mut edits, mut callback, mut retired) = live_graph::channel(outputs.pop().unwrap());
@@ -2662,6 +2669,23 @@ to_channels = [1, 2]
 gain_db = -12.0
 "#).unwrap())
             .unwrap()
+    }
+
+    #[test]
+    fn gain_chain_fuses_before_callback_without_changing_channel_map() {
+        use audiorouter_core::composite::Node;
+        let mut plan = headset_plan();
+        let r = &mut plan.routes[1];
+        let original = RouteMixMeta::from(&*r);
+        r.nodes = vec![Node::gain("a", -18.5), Node::gain("b", 6.5)];
+        let fused = RouteMixMeta::from(&*r);
+        assert_eq!(original.from_channels, fused.from_channels);
+        assert_eq!(original.to_channels, fused.to_channels);
+        assert!((fused.gain - original.gain).abs() < 1e-6);
+        r.nodes = vec![Node::gain("a", 0.)];
+        assert_eq!(RouteMixMeta::from(&*r).gain, 1.);
+        r.mute = true;
+        assert_eq!(RouteMixMeta::from(&*r).gain, 0.);
     }
 
     #[test]

@@ -3,7 +3,7 @@
 AudioRouter runs in your login session. The dashboard, CLI and agents use
 the same local service. Closing the dashboard leaves audio running.
 
-- Route and mix audio with per-connection gain, mute and channel maps.
+- Route and mix audio with Gain devices, per-connection mute and channel maps.
   Compatible macOS devices can use Inline or Direct monitoring.
 - Switch Luau or TOML presets and save adjustments as scenes.
 - Manage devices from one dashboard. On macOS, install VirtualMix for virtual mixes,
@@ -54,7 +54,7 @@ Open **プリセット → 現在のプリセットを調整…** to set up the 
 The starter leaves **入力** unselected (`@none`) and chooses **出力** automatically
 (`@auto`). A Luau preset can also expose switches, numeric controls and channel
 mappings. Save a named version with **別名で保存…** or update it with
-**上書き保存…** under **ファイル** on macOS. Drag a cable’s dB value to adjust gain, or click to mute. On macOS,
+**上書き保存…** under **ファイル** on macOS. Adjust the level on a Gain card. Use the cable menu to mute. On macOS,
 click the **Koe** node to adjust Pitch and Formant in Koe’s embedded SwiftUI
 panel. When assigned to a preset, these edits remain temporary until you
 save the whole preset. The panel requires a compatible build of `/Applications/Koe.app`

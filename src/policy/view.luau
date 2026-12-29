@@ -53,7 +53,7 @@ return function(definition, standard)
         if n.kind=="action" then
             assert(table.find({"draft.apply","draft.discard","scene.save","selection.auto","live.reset","engine.pause","engine.resume","panic","config.reload"},n.action),"invalid action")
         elseif components[n.kind] then
-            assert(table.find({"selection","selection.form","focus.form","focus.channels","graph","engine","devices","diagnostics","draft.diff","logs","edge.gain_db","edge.mute","meters"},n.ref) or string.match(n.ref,"^params%.[%w_-]+$"),"invalid reference")
+            assert(table.find({"selection","selection.form","focus.form","focus.channels","graph","engine","devices","diagnostics","draft.diff","logs","edge.mute","meters"},n.ref) or string.match(n.ref,"^params%.[%w_-]+$"),"invalid reference")
         end
         local ids={}
         for _,c in ipairs(n.children or {}) do

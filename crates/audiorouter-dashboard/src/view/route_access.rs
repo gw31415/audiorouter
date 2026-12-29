@@ -7,7 +7,6 @@ pub(super) struct Access {
     pub remove: Option<&'static str>,
     pub remove_title: &'static str,
     pub mute: Option<&'static str>,
-    pub gain: Option<&'static str>,
 }
 
 pub(super) fn access(s: &Value, i: usize, draft: bool) -> Access {
@@ -63,7 +62,6 @@ pub(super) fn access(s: &Value, i: usize, draft: bool) -> Access {
         remove,
         remove_title,
         mute: blocked("mute", "複数の接続で同じミュート設定を使用しています。"),
-        gain: blocked("gain_db", "複数の接続で同じゲイン設定を使用しています。"),
     }
 }
 
@@ -118,13 +116,12 @@ mod tests {
     use super::*;
     #[::core::prelude::v1::test]
     fn direct_edits_require_one_target_per_control() {
-        let mut s = json!({"routes":[{"id":"a","bindings":{"gain_db":"g"}},{"id":"b","bindings":{"gain_db":"g"}}],"form":[{"id":"g"}]});
-        assert!(access(&s, 0, false).gain.is_some());
-        assert!(access(&s, 0, false).mute.is_none());
+        let mut s = json!({"routes":[{"id":"a","bindings":{"mute":"g"}},{"id":"b","bindings":{"mute":"g"}}],"form":[{"id":"g"}]});
+        assert!(access(&s, 0, false).mute.is_some());
         s["routes"][1]["bindings"] = json!({});
-        assert!(access(&s, 0, true).gain.is_none());
+        assert!(access(&s, 0, true).mute.is_none());
         s["routes"][1]["id"] = json!("a");
         let a = access(&s, 1, false);
-        assert!(a.channels.is_some() && a.remove.is_some() && a.mute.is_some() && a.gain.is_some());
+        assert!(a.channels.is_some() && a.remove.is_some() && a.mute.is_some());
     }
 }

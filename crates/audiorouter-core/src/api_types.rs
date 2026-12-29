@@ -251,11 +251,8 @@ fn route_to_toml(route: &RouteConfig) -> anyhow::Result<toml::Value> {
         "to_channels".to_string(),
         usize_vec_to_toml_array(&route.to_channels),
     );
-    if route.gain_db != 0.0 {
-        table.insert(
-            "gain_db".to_string(),
-            toml::Value::Float(route.gain_db.into()),
-        );
+    if !route.nodes.is_empty() {
+        table.insert("nodes".into(), toml::Value::try_from(&route.nodes)?);
     }
     if route.mute {
         table.insert("mute".to_string(), toml::Value::Boolean(true));
@@ -400,7 +397,7 @@ mod tests {
             to: to.to_string(),
             from_channels: vec![1, 2],
             to_channels: vec![1, 2],
-            gain_db: 0.0,
+            nodes: vec![],
             mute: false,
         }
     }
@@ -536,7 +533,7 @@ low_latency = false
     #[test]
     fn stringify_omits_default_route_fields_and_keeps_non_defaults() {
         let mut non_default = route("a", "b");
-        non_default.gain_db = -6.0;
+        non_default.nodes = vec![crate::composite::Node::gain("test", -6.)];
         non_default.mute = true;
         let config = DashboardConfig {
             output_fx: Default::default(),

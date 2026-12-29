@@ -29,7 +29,7 @@ mod widgets;
 use super::*;
 
 fn route(from: &str, to: &str) -> Value {
-    json!({"route":{"from":from,"to":to,"from_channels":[1],"to_channels":[1],"gain_db":0.0,"mute":false}})
+    json!({"route":{"from":from,"to":to,"from_channels":[1],"to_channels":[1],"mute":false}})
 }
 fn inventory_title(devices: &Value, d: &Value) -> String {
     let title = strval(&d["name"]);
@@ -158,16 +158,7 @@ pub(crate) fn number_input(args: &Value, text: &str) -> Result<Value, &'static s
     Ok(json!(value))
 }
 
-// Anchor the grid at min to match Luau parameter validation.
-fn gain_step(field: &Value, from: f64, delta: f64) -> Value {
-    let lo = field["min"].as_f64().unwrap_or(-60.);
-    let hi = field["max"].as_f64().unwrap_or(20.);
-    let step = field["step"].as_f64().filter(|s| *s > 0.).unwrap_or(0.5);
-    let slots = ((hi - lo) / step + 1e-8).floor().max(0.);
-    let n = (((from + delta - lo) / step + 0.5).floor()).clamp(0., slots);
-    json!(((lo + n * step) * 1e8).round() / 1e8)
-}
-struct LiveGain {
+struct LiveParameter {
     tx: async_channel::Sender<Value>,
     cancelled: Arc<AtomicBool>,
 }
@@ -175,11 +166,10 @@ pub(super) struct Gesture {
     origin: Point<Pixels>,
     moved: bool,
     field: Value,
-    route: Option<String>,
     generation: Value,
     revision: Value,
     last: Value,
-    live: Option<LiveGain>,
+    live: Option<LiveParameter>,
     track: Option<Bounds<Pixels>>,
 }
 impl Gesture {
@@ -193,13 +183,7 @@ impl Gesture {
             return false;
         }
         let dy = f32::from(self.origin.y - p.y) as f64;
-        let value = if self.route.is_some() && self.track.is_none() {
-            gain_step(
-                &self.field,
-                self.field["value"].as_f64().unwrap_or(0.),
-                dy * 0.25,
-            )
-        } else {
+        let value = {
             let ticks = if let Some(b) = self.track {
                 let fraction = (f32::from(p.x - b.origin.x) / f32::from(b.size.width).max(1.))
                     .clamp(0., 1.) as f64;
@@ -218,19 +202,8 @@ impl Gesture {
         self.last = value;
         true
     }
-    // Only a pressed mouse-move can change gain. Never compute it from a
-    // mouse-up, which might belong to a later click after losing capture.
-    fn release(&self, p: Point<Pixels>) -> Option<(&'static str, Value)> {
-        if self.moved {
-            return (self.last.as_f64() != self.field["value"].as_f64())
-                .then(|| ("gain_db", self.last.clone()));
-        }
-        if self.outside_click(p) {
-            return None;
-        }
-        self.field["mute"]
-            .as_bool()
-            .map(|mute| ("mute", json!(!mute)))
+    fn release(&self) -> Option<Value> {
+        (self.moved && self.last != self.field["value"]).then(|| self.last.clone())
     }
 }
 impl Dashboard {
@@ -372,27 +345,13 @@ impl Dashboard {
         }
         states.join(" · ")
     }
-    // A direct edit must not open or front a window. A visible connection
-    // inspector, however, must immediately target the same route as the chip.
-    fn follow_gain(&mut self, i: usize, cx: &mut Context<Self>) {
-        if matches!(self.panel, "selected" | "channels") && self.focus != i {
-            self.focus = i;
-            self.matrix = None;
-            self.panel = "selected";
-            self.tool_epoch = self.tool_epoch.wrapping_add(1);
-        }
-        cx.notify();
-    }
-    fn start_drag(&mut self, origin: Point<Pixels>, field: Value, route: Option<String>) {
+    fn start_drag(&mut self, origin: Point<Pixels>, field: Value) {
         if self.edit.is_some() {
             return;
         }
         self.layout.cancel_drag();
         let mut field = field;
-        let control = route
-            .as_ref()
-            .map(|id| live::Control::Route(id.clone()))
-            .unwrap_or_else(|| live::Control::Parameter(strval(&field["id"]).to_owned()));
+        let control = live::Control::Parameter(strval(&field["id"]).to_owned());
         if let Some(value) = self.live.value(&control) {
             field["value"] = value.clone();
         }
@@ -403,7 +362,6 @@ impl Dashboard {
             live: None,
             track: None,
             field,
-            route,
             generation: self.snapshot()["selection_generation"].clone(),
             revision: self.state.status["revision"].clone(),
         })
@@ -452,7 +410,7 @@ impl Dashboard {
         if drag.live.is_some() {
             return;
         }
-        let Some((key, val)) = drag.release(p) else {
+        let Some(val) = drag.release() else {
             return;
         };
         #[cfg(native_forms)]
@@ -472,15 +430,11 @@ impl Dashboard {
             }
             return;
         }
-        if let Some(id) = drag.route {
-            self.send(
-                "route.set".into(),
-                json!({"id":id,"set":{(key):val},"selection_generation":drag.generation}),
-                drag.revision,
-            )
-        } else {
-            self.send("param.set".into(),json!({"set":{(strval(&drag.field["id"])):val},"selection_generation":drag.generation}),drag.revision)
-        }
+        self.send(
+            "param.set".into(),
+            json!({"set":{(strval(&drag.field["id"])):val},"selection_generation":drag.generation}),
+            drag.revision,
+        )
     }
 
     // Both the platform inspector and custom GPUI layouts use the evaluated
@@ -630,7 +584,6 @@ impl Dashboard {
             origin: point(px(0.), px(0.)),
             moved: true,
             field,
-            route: None,
             generation: s["selection_generation"].clone(),
             revision: self.state.status["revision"].clone(),
             last,
@@ -742,7 +695,7 @@ impl Dashboard {
                 let displayed = self
                     .gesture
                     .as_ref()
-                    .filter(|g| g.route.is_none() && g.field["id"] == f["id"])
+                    .filter(|g| g.field["id"] == f["id"])
                     .map(|g| &g.last)
                     .or_else(|| self.live.value(&live::Control::Parameter(id.to_owned())))
                     .unwrap_or(v);
@@ -804,7 +757,7 @@ impl Dashboard {
                             let mut drag_field = field.clone();
                             drag_field["min"] = json!(min);
                             drag_field["max"] = json!(max);
-                            this.start_drag(e.position, drag_field, None);
+                            this.start_drag(e.position, drag_field);
                             if let Some(b) = bounds.get() && let Some(drag) = this.gesture.as_mut() {
                                 drag.track = Some(b);
                                 drag.moved = true;
@@ -884,226 +837,29 @@ impl Dashboard {
         cx: &Context<Self>,
     ) -> Div {
         let id = self.route_id(i, r);
-        let db = r["gain_db"].as_f64().unwrap_or_default();
         let mute = self.live.mutes.value(&id).unwrap_or(r["mute"] == true);
-
-        let mut controls = row().gap_1().justify_center().flex_none();
         let mut refs = Vec::new();
         edge_refs(edge, &mut refs);
-        if edge.is_null() {
-            refs = vec!["edge.gain_db", "edge.mute"]
+        if !edge.is_null() && !refs.contains(&"edge.mute") {
+            return row();
         }
-        let route = &self.snapshot()["routes"][i];
-        let bound = |key: &str| {
-            let id = route["bindings"][key].as_str()?;
-            list(&self.snapshot()["form"])
-                .iter()
-                .find(|f| f["id"] == id)
-        };
-        let gain = bound("gain_db").unwrap_or(&Value::Null);
-        let access = self.route_access(i);
-        let gain_locked = access.gain.is_some();
-        let mute_locked = access.mute.is_some();
-        if !refs.is_empty() {
-            let gain_locked = gain_locked || !refs.contains(&"edge.gain_db");
-            let mute_locked = mute_locked || !refs.contains(&"edge.mute");
-            let active = self
-                .gesture
-                .as_ref()
-                .filter(|g| g.route.as_ref() == Some(&id))
-                .and_then(|g| g.last.as_f64())
-                .or_else(|| {
-                    self.live
-                        .value(&live::Control::Route(id.clone()))
-                        .and_then(Value::as_f64)
-                })
-                .unwrap_or(db);
-            let show_gain = refs.contains(&"edge.gain_db");
-            let name = if mute && !show_gain {
-                "ミュート".to_owned()
-            } else if !show_gain {
-                "音声".to_owned()
-            } else {
-                format!("{active:+.1} dB")
-            };
-            let field = json!({"label":"Gain","value":db,"min":gain["min"].as_f64().unwrap_or(-60.),"max":gain["max"].as_f64().unwrap_or(20.),"step":gain["step"].as_f64().unwrap_or(0.5),"unit":"dB","locked":gain_locked,"mute":if mute_locked{None}else{Some(mute)}});
+        if self.route_access(i).mute.is_some() {
+            return row().child(label(if mute { "ミュート中" } else { "音声" }));
+        }
+        let action = call(
+            "route.set",
+            json!({"id":id,"set":{"mute":!mute},"selection_generation":self.snapshot()["selection_generation"]}),
+        );
+        row().child(self.switch(
             if hint_above.is_none() {
-                let generation = self.snapshot()["selection_generation"].clone();
-                let mut gain_row = row().px_2().child("ゲイン").child(div().flex_1());
-                let value = format!("{active:+} dB");
-                gain_row = if gain_locked {
-                    gain_row.child(label(value))
-                } else {
-                    let numeric =
-                        json!({"min":field["min"],"max":field["max"],"step":field["step"]});
-                    let args = json!({"id":id,"selection_generation":generation,"numeric":numeric});
-                    gain_row.child(
-                        self.btn(
-                            value,
-                            BG,
-                            ask("route.set", args, "set.gain_db", &active.to_string()),
-                            cx,
-                        )
-                        .px_3()
-                        .py_2()
-                        .text_color(rgb(ACCENT)),
-                    )
-                };
-                let mut details = col().gap_1().child(gain_row);
-                if !gain_locked {
-                    let min = field["min"].as_f64().unwrap();
-                    let max = field["max"].as_f64().unwrap();
-                    let frac = ((active - min) / (max - min).max(1e-9)).clamp(0., 1.) as f32;
-                    let bounds = std::rc::Rc::new(std::cell::Cell::new(None));
-                    let measured = bounds.clone();
-                    let slider_id = id.clone();
-                    let mut slider_field = field.clone();
-                    slider_field["mute"] = Value::Null;
-                    details = details.child(
-                        row()
-                            .px_2()
-                            .gap_2()
-                            .child(label(format!("{min}")))
-                            .child(
-                                widgets::slider(frac)
-                                    .debug_selector(|| "gain-slider".to_string())
-                                    .mx_2()
-                                    .flex_1()
-                                    .child(
-                                        canvas(
-                                            move |b, _, _| measured.set(Some(b)),
-                                            |_, _, _, _| {},
-                                        )
-                                        .absolute()
-                                        .size_full(),
-                                    )
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(move |this, e: &MouseDownEvent, _, cx| {
-                                            cx.stop_propagation();
-                                            if this.edit.is_some() {
-                                                return;
-                                            }
-                                            this.start_drag(
-                                                e.position,
-                                                slider_field.clone(),
-                                                Some(slider_id.clone()),
-                                            );
-                                            if let Some(b) = bounds.get()
-                                                && let Some(g) = this.gesture.as_mut()
-                                            {
-                                                g.track = Some(b);
-                                                g.moved = true;
-                                                this.drag(e.position, false, cx);
-                                            }
-                                        }),
-                                    ),
-                            )
-                            .child(label(format!("{max}"))),
-                    );
-                }
-                if mute_locked {
-                    details = details.child(
-                        row()
-                            .px_2()
-                            .child("ミュート")
-                            .child(div().flex_1())
-                            .child(label(if mute { "オン" } else { "オフ" })),
-                    );
-                } else {
-                    details = details.child(self.switch(
-                        "ミュート",
-                        mute,
-                        call(
-                            "route.set",
-                            json!({"id":id,"set":{"mute":!mute},"selection_generation":generation}),
-                        ),
-                        cx,
-                    ));
-                }
-                return details;
-            }
-            let hint = match (gain_locked, mute_locked) {
-                (false, false) if mute => "クリックで解除 · 上下ドラッグで調整",
-                (false, false) => "クリックで消音 · 上下ドラッグで調整",
-                (false, true) => "上下にドラッグでゲイン調整",
-                (true, false) => "クリックでミュート切替",
-                (true, true) => "接続の詳細",
-            };
-            let chip = div()
-                .id(SharedString::from(format!("gain:{i}:{id}")))
-                .group("gain-control")
-                .debug_selector(|| format!("gain:{i}"))
-                // Keep the gain hit area independent of mute and digit count.
-                .w(px(78.))
-                .h(px(28.))
-                .flex_none()
-                .flex()
-                .items_center()
-                .justify_center()
-                .rounded_full()
-                .hover(move |d| d.bg(rgb(if mute { 0x56323a } else { 0x254554 })))
-                .text_size(px(13.))
-                .text_color(rgb(if mute { 0xffa9af } else { ACCENT }))
-                .child(name)
-                .when(self.gesture.is_none() && !self.layout.context_open, |d| {
-                    let above = hint_above.unwrap_or(true);
-                    let offset = if above && mute && show_gain { 54. } else { 35. };
-                    d.child(
-                        div()
-                            .absolute()
-                            .when_else(above, |h| h.bottom(px(offset)), |h| h.top(px(offset)))
-                            .left(px(-64.))
-                            .w(px(206.))
-                            .py_1()
-                            .rounded_md()
-                            .bg(rgb(PANEL))
-                            .text_color(rgb(TEXT))
-                            .text_center()
-                            .text_size(px(11.))
-                            .opacity(0.)
-                            .group_hover("gain-control", |h| h.opacity(1.))
-                            .child(hint),
-                    )
-                })
-                .when(mute && show_gain, |d| {
-                    d.child(
-                        div()
-                            .absolute()
-                            .bottom(px(32.))
-                            .left(px(5.))
-                            .w(px(68.))
-                            .text_center()
-                            .text_size(px(11.))
-                            .text_color(rgb(0xffb6bc))
-                            .rounded_md()
-                            .bg(rgb(0x482630))
-                            .child("ミュート"),
-                    )
-                })
-                .cursor(if gain_locked {
-                    CursorStyle::PointingHand
-                } else {
-                    CursorStyle::ResizeUpDown
-                })
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, e: &MouseDownEvent, w, cx| {
-                        cx.stop_propagation();
-                        if e.modifiers.shift || (gain_locked && mute_locked) {
-                            this.act(ActionSpec::Focus(i), w, cx)
-                        } else {
-                            if this.edit.is_some() {
-                                return;
-                            }
-                            this.follow_gain(i, cx);
-                            this.start_drag(e.position, field.clone(), Some(id.clone()))
-                        }
-                    }),
-                );
-            controls = controls.child(chip);
-        }
-        controls
+                "ミュート"
+            } else {
+                "消音"
+            },
+            mute,
+            action,
+            cx,
+        ))
     }
     fn layout_tools(&mut self, cx: &Context<Self>) -> Div {
         let mut body = col().gap_3();
@@ -1935,31 +1691,6 @@ impl Render for Dashboard {
 mod tests {
     use super::*;
     #[::core::prelude::v1::test]
-    fn click_toggles_without_recomputing_gain() {
-        let pos = |y| point(px(150.), px(y));
-        let mut drag = Gesture {
-            origin: pos(200.),
-            moved: false,
-            field: json!({"value":-12,"mute":false,"step":1,"min":-60,"max":0}),
-            route: Some("return".into()),
-            generation: Value::Null,
-            revision: Value::Null,
-            last: json!(-12),
-            live: None,
-            track: None,
-        };
-        assert_eq!(drag.release(pos(200.)), Some(("mute", json!(true))));
-        assert_eq!(drag.release(pos(10.)), None);
-        drag.motion(pos(198.));
-        assert_eq!(drag.release(pos(198.)), Some(("mute", json!(true))));
-        drag.motion(pos(194.));
-        assert_eq!(drag.release(pos(10.)), Some(("gain_db", json!(-10.))));
-        drag.motion(pos(200.));
-        assert_eq!(drag.release(pos(200.)), None);
-        drag.motion(pos(10.));
-        assert_eq!(drag.release(pos(10.)), Some(("gain_db", json!(0.))));
-    }
-    #[::core::prelude::v1::test]
     fn numeric_forms_validate_bound_steps_and_buffer_units() {
         let gain = json!({"numeric":{"min":-1.25,"max":0.75,"step":0.5}});
         assert_eq!(number_input(&gain, " -0.75 ").unwrap(), -0.75);
@@ -1976,17 +1707,6 @@ mod tests {
         for bad in ["0", "8193", "1.5", "NaN"] {
             assert!(number_input(&frames, bad).is_err());
         }
-    }
-    #[::core::prelude::v1::test]
-    fn edge_gain_steps_are_anchored_and_bounded() {
-        let standard = json!({});
-        assert_eq!(gain_step(&standard, 0., 0.25 * 6.), 1.5);
-        assert_eq!(gain_step(&standard, 0., 0.25 * -5.), -1.);
-        assert_eq!(gain_step(&standard, 19.5, 1.), 20.);
-        assert_eq!(gain_step(&standard, -59.5, -1.), -60.);
-        let custom = json!({"min":-1.25,"max":1.,"step":0.5});
-        assert_eq!(gain_step(&custom, -1.25, 0.5), -0.75);
-        assert_eq!(gain_step(&custom, 0.75, 1.), 0.75);
     }
     #[::core::prelude::v1::test]
     fn recovery_requires_a_saved_wiring_failure() {
@@ -2015,10 +1735,10 @@ mod tests {
     }
     #[::core::prelude::v1::test]
     fn edge_template_order() {
-        let n = json!({"children":[{"ref":"edge.mute"},{"ref":"edge.gain_db"}]});
+        let n = json!({"children":[{"ref":"edge.mute"},{"ref":"edge.mute"}]});
         let mut refs = vec![];
         edge_refs(&n, &mut refs);
-        assert_eq!(refs, ["edge.mute", "edge.gain_db"]);
+        assert_eq!(refs, ["edge.mute", "edge.mute"]);
     }
 }
 

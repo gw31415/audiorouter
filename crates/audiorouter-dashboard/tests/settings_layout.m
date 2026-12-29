@@ -15,6 +15,16 @@
     NSRectFill(rect);
 }
 @end
+// Exercise the real deletion handler without presenting a sheet on the user's Mac.
+static NSString *cancelledMessage;
+@implementation NSAlert (CancelDeviceDeletion)
+- (void)cancelTestSheet:(NSWindow *)window completionHandler:(void (^)(NSModalResponse))handler {
+    assert(window && [self.buttons.firstObject.title isEqual:@"キャンセル"]);
+    assert(self.buttons.lastObject.hasDestructiveAction);
+    cancelledMessage=self.messageText;
+    handler(NSAlertFirstButtonReturn);
+}
+@end
 static NSDictionary *sent;
 static unsigned failures;
 void ARPresentFailure(NSWindow *parent, NSString *message) {
@@ -314,9 +324,19 @@ static void managerLayout(ARDeviceForm *manager, NSString *folder) {
     assert(manager.primary.enabled);
     [manager controlTextDidChange:[NSNotification notificationWithName:NSControlTextDidChangeNotification object:manager.inputs[@"label"]]];
     NSMutableDictionary *refresh=manager.state.mutableCopy;
-    refresh[@"rows"]=@[line,mic,panel];
+    NSMutableDictionary *removable=line.mutableCopy;
+    [removable removeObjectForKey:@"removeBlocked"];
+    refresh[@"rows"]=@[removable,mic,panel];
     [manager show:refresh main:nil];
     assert(manager.settings && manager.itemsTable.selectedRow==0 && [manager.inputs[@"label"].stringValue isEqual:@"変更"]);
+    assert(manager.remove.enabled && !sent);
+    Method show=class_getInstanceMethod(NSAlert.class,@selector(beginSheetModalForWindow:completionHandler:));
+    Method cancel=class_getInstanceMethod(NSAlert.class,@selector(cancelTestSheet:completionHandler:));
+    method_exchangeImplementations(show,cancel);
+    [manager fire:manager.remove];
+    method_exchangeImplementations(show,cancel);
+    assert([cancelledMessage containsString:line[@"name"]] && !sent && !manager.waiting);
+    assert(manager.primary.enabled && [manager.inputs[@"label"].stringValue isEqual:@"変更"]);
     [manager fire:manager.primary];
     assert([sent[@"op"] isEqual:@"provider.update"] && [sent[@"value"][@"uid"] isEqual:@"line"]);
     manager.waiting=NO;

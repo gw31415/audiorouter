@@ -2,10 +2,8 @@
 //!
 //! All functions here are pure (no CPAL), making them unit-testable.
 
-/// Convert decibels to linear gain: `10^(db / 20)`.
-pub fn db_to_linear(db: f32) -> f32 {
-    10f32.powf(db / 20.0)
-}
+#[cfg(test)]
+use audiorouter_core::composite::linear_gain as db_to_linear;
 
 /// Channel-linked sample-peak limiter. Each callback already owns the whole
 /// mixed block, so even its first frame can use the block peak without queuing

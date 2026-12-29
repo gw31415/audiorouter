@@ -132,9 +132,6 @@ static NSMutableArray *events;
 void AREmit(NSDictionary *event) {
     if (!events)
         events = [NSMutableArray array];
-    if ([event[@"op"] isEqual:@"gain"] && [events.lastObject[@"op"] isEqual:@"gain"] &&
-        [event[@"target"] isEqual:events.lastObject[@"target"]])
-        [events removeLastObject];
     [events addObject:event];
     ARWake();
 }
@@ -541,12 +538,12 @@ static void ARPlace(NSPanel *panel, NSWindow *main) {
 
 @interface ARRoute : NSObject <NSWindowDelegate, NSTextFieldDelegate>
 @property NSPanel *panel;
-@property NSTextField *name, *status, *value, *muteLabel, *scope;
+@property NSTextField *name, *status, *muteLabel, *scope;
 @property NSScrollView *processing;
 @property NSTextView *processingText;
 @property NSButton *channels, *removeRoute;
 @property NSSwitch *mute, *limiter;
-@property NSSlider *slider;
+
 @property NSDictionary *state;
 @end
 @implementation ARRoute
@@ -558,12 +555,6 @@ static void ARPlace(NSPanel *panel, NSWindow *main) {
     double n = [sender isKindOfClass:NSSwitch.class] ? ((NSSwitch *)sender).state : sender.doubleValue;
     if (!isfinite(n))
         return;
-    if (sender == _slider || sender == _value) {
-        double step = [_state[@"step"] doubleValue], min = _slider.minValue;
-        n = fmin(_slider.maxValue, fmax(min, min + round((n - min) / step) * step));
-        _slider.doubleValue = n;
-        _value.doubleValue = n;
-    }
     if (sender==_limiter) _limiter.state=[_state[@"limiter"] boolValue];
     AREmit(@{@"op" : op, @"target" : _state[@"target"], @"value" : @(n),
              @"revision":_state[@"revision"]?:@0});
@@ -574,7 +565,7 @@ static void ARPlace(NSPanel *panel, NSWindow *main) {
         return;
     }
     if (!_panel) {
-        _panel = [[NSPanel alloc] initWithContentRect:NSMakeRect(0, 0, 364, 252)
+        _panel = [[NSPanel alloc] initWithContentRect:NSMakeRect(0, 0, 364, 216)
                                             styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable
                                               backing:NSBackingStoreBuffered
                                                 defer:NO];
@@ -597,30 +588,11 @@ static void ARPlace(NSPanel *panel, NSWindow *main) {
         _name = [NSTextField labelWithString:@""];
         _name.font = [NSFont boldSystemFontOfSize:14];
         _name.lineBreakMode = NSLineBreakByTruncatingMiddle;
-        put(_name, 16, 216, 332, 21);
+        put(_name, 16, 180, 332, 21);
         _status = [NSTextField labelWithString:@""];
         _status.textColor = NSColor.secondaryLabelColor;
         _status.font = [NSFont systemFontOfSize:12];
-        put(_status, 16, 196, 332, 18);
-        put([NSTextField labelWithString:@"ゲイン"], 16, 160, 55, 20);
-        _slider = [ARSlider new];
-        _slider.target = self;
-        _slider.action = @selector(fire:);
-        _slider.continuous = YES;
-        _slider.identifier = @"gain";
-        put(_slider, 70, 160, 182, 22);
-        _value = [NSTextField textFieldWithString:@""];
-        _value.identifier = @"gain";
-        _value.target = self;
-        _value.action = @selector(fire:);
-        _value.alignment = NSTextAlignmentRight;
-        NSNumberFormatter *f = [NSNumberFormatter new];
-        f.numberStyle = NSNumberFormatterDecimalStyle;
-        f.minimumFractionDigits = 1;
-        f.maximumFractionDigits = 2;
-        _value.formatter = f;
-        put(_value, 260, 159, 60, 24);
-        put([NSTextField labelWithString:@"dB"], 324, 160, 26, 20);
+        put(_status, 16, 160, 332, 18);
         _muteLabel = [NSTextField labelWithString:@"ミュート"];
         put(_muteLabel, 16, 124, 70, 20);
         put([NSTextField labelWithString:@"出力リミッター（LIM）"], 141, 124, 165, 20);
@@ -642,15 +614,13 @@ static void ARPlace(NSPanel *panel, NSWindow *main) {
         _removeRoute = button(@"接続を削除…", @"remove");
         _removeRoute.contentTintColor = NSColor.systemRedColor;
         put(_removeRoute, 10, 10, 344, 32);
-        [_slider setAccessibilityLabel:@"ゲイン"];
-        [_value setAccessibilityLabel:@"ゲイン dB"];
         [_mute setAccessibilityLabel:@"ミュート"];
         [_limiter setAccessibilityLabel:@"出力リミッター"];
     }
     NSString *fx = s[@"fx"] ?: @"";
     BOOL expanded = fx.length > 0;
     if (expanded && !_processing) {
-        _processing = [[NSScrollView alloc] initWithFrame:NSMakeRect(16, 194, 332, 84)];
+        _processing = [[NSScrollView alloc] initWithFrame:NSMakeRect(16, 158, 332, 84)];
         _processing.hasVerticalScroller = YES;
         _processing.drawsBackground = NO;
         _processingText = [[NSTextView alloc] initWithFrame:(NSRect){NSZeroPoint, _processing.contentSize}];
@@ -669,28 +639,19 @@ static void ARPlace(NSPanel *panel, NSWindow *main) {
     }
     if (expanded != ([_state[@"fx"] length] > 0)) {
         CGFloat extra = expanded ? 94 : 0;
-        [_panel setContentSize:NSMakeSize(364, 252 + extra)];
-        [_name setFrameOrigin:NSMakePoint(16, 216 + extra)];
-        [_status setFrameOrigin:NSMakePoint(16, 196 + extra)];
+        [_panel setContentSize:NSMakeSize(364, 216 + extra)];
+        [_name setFrameOrigin:NSMakePoint(16, 180 + extra)];
+        [_status setFrameOrigin:NSMakePoint(16, 160 + extra)];
     }
     _processing.hidden = !expanded;
     if (expanded && ![_processingText.string isEqualToString:fx]) {
         _processingText.string = fx;
         [_processingText scrollRangeToVisible:NSMakeRange(0, 0)];
     }
-    if (![_state[@"target"] isEqual:s[@"target"]] || ![_state[@"revision"] isEqual:s[@"revision"]])
-        [_value abortEditing];
     _state = s;
     _name.stringValue = s[@"name"];
     _name.toolTip = _name.stringValue;
     _status.stringValue = s[@"status"];
-    _slider.minValue = [s[@"min"] doubleValue];
-    _slider.maxValue = [s[@"max"] doubleValue];
-    if (![events.lastObject[@"op"] isEqual:@"gain"]) {
-        _slider.doubleValue = [s[@"gain"] doubleValue];
-        if (!_value.currentEditor)
-            _value.doubleValue = _slider.doubleValue;
-    }
     BOOL muted = [s[@"mute"] boolValue];
     _mute.state = muted;
     _muteLabel.stringValue = muted ? @"ミュート中" : @"ミュート";
@@ -700,10 +661,8 @@ static void ARPlace(NSPanel *panel, NSWindow *main) {
     _scope.stringValue=s[@"limiterScope"]?:@"";
     _scope.toolTip=_limiter.toolTip=_scope.stringValue;
     _limiter.state = [s[@"limiter"] boolValue];
-    _slider.enabled = _value.enabled = [s[@"gainEnabled"] boolValue];
     _mute.enabled = [s[@"muteEnabled"] boolValue];
     _limiter.enabled = [s[@"limiterEnabled"] boolValue];
-    _slider.toolTip = _value.toolTip = s[@"gainReason"];
     _mute.toolTip = _muteLabel.toolTip = s[@"muteReason"];
     _channels.title = s[@"channels"];
     _channels.enabled = [s[@"channelsEnabled"] boolValue];

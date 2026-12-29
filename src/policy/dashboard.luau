@@ -12,7 +12,6 @@ return function(ui, ref)
                 selection = ref.focus,
                 connect = "route.draft_add",
                 edge = ui.row("edge", {
-                    ui.field("level", ref.edge.gain_db),
                     ui.field("mute", ref.edge.mute),
                 }),
             }),

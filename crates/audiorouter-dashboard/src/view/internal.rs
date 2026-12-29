@@ -419,7 +419,11 @@ impl Dashboard {
         }
     }
     pub(crate) fn update_node(&mut self, id: &str, values: &Value) -> Result<(), String> {
-        if let Some(f) = self.node_fields(id).iter().find(|f| f["route"].is_string()) {
+        if let Some(f) = self
+            .node_fields(id)
+            .iter()
+            .find(|f| f["parameter"].is_string())
+        {
             let value = values[strval(&f["key"])]
                 .as_f64()
                 .ok_or("数値を入力してください。")?;
@@ -436,7 +440,7 @@ impl Dashboard {
                     f["max"]
                 ));
             }
-            self.send("route.set".into(),json!({"id":f["route"],"set":{"gain_db":value},"selection_generation":self.snapshot()["selection_generation"]}),self.state.status["revision"].clone());
+            self.send("param.set".into(),json!({"set":{(strval(&f["parameter"])):value},"selection_generation":self.snapshot()["selection_generation"]}),self.state.status["revision"].clone());
             return Ok(());
         }
         let s = self.internal.as_mut().ok_or("デバイスが見つかりません。")?;

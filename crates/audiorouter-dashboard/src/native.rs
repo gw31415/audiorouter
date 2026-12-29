@@ -244,20 +244,7 @@ impl Dashboard {
         let s = self.snapshot();
         let route = &s["routes"][i];
         let id = strval(&route["id"]);
-        let bound = |key: &str| {
-            list(&s["form"])
-                .iter()
-                .find(|f| f["id"] == route["bindings"][key])
-        };
         let access = self.route_access(i);
-        let f = bound("gain_db").unwrap_or(&Value::Null);
-        let value = self
-            .gesture
-            .as_ref()
-            .filter(|g| g.route.as_deref() == Some(id))
-            .map(|g| &g.last)
-            .or_else(|| self.live.value(&live::Control::Route(id.into())))
-            .unwrap_or(&r["gain_db"]);
         let (_, links) = group::displayed_cards(self.data(), &self.state.devices);
         let mut target = json!({});
         let limiter = links
@@ -287,9 +274,9 @@ impl Dashboard {
         json!({"target":[id,r["from"],r["to"],r["from_channels"],r["to_channels"],s["selection_generation"],self.data()["inventory_generation"],target,route["bindings"],i,r["composite"],graph["output_fx"][strval(&r["to"])]],
           "fx":route_fx::details(graph, r).unwrap_or_default(),
           "name":format!("{} → {}",self.device_label(strval(&r["from"])),self.device_label(strval(&r["to"]))),
-          "status":self.route_label(i),"gain":value,"min":f["min"].as_f64().unwrap_or(-60.),"max":f["max"].as_f64().unwrap_or(20.),"step":f["step"].as_f64().unwrap_or(0.5),
-          "mute":self.live.mutes.value(id).unwrap_or(r["mute"]==true),"gainEnabled":access.gain.is_none(),"muteEnabled":access.mute.is_none(),
-          "gainReason":access.gain.unwrap_or("この接続のゲイン"),"muteReason":access.mute.unwrap_or("この接続のミュート"),
+          "status":self.route_label(i),
+          "mute":self.live.mutes.value(id).unwrap_or(r["mute"]==true),"muteEnabled":access.mute.is_none(),
+          "muteReason":access.mute.unwrap_or("この接続のミュート"),
           "channelsEnabled":access.channels.is_none(),"channelsReason":access.channels.unwrap_or("この接続のチャンネルを変更"),
           "removeEnabled":access.remove.is_none(),"removeTitle":access.remove_title,"removeReason":access.remove.unwrap_or("この接続を削除"),
           "limiter":limiter["checked"],"limiterEnabled":limiter["enabled"],"limiterScope":limiter["reason"],"revision":self.state.status["revision"],
@@ -367,7 +354,7 @@ impl Dashboard {
         if !list(&menu["items"]).is_empty()
             && let Ok(data) = CString::new(menu.to_string())
         {
-            // Paint without gain hints before AppKit starts its tracking loop.
+            // Paint without control hints before AppKit starts its tracking loop.
             self.layout.context_open = true;
             cx.notify();
             w.on_next_frame(move |w, _| {
@@ -502,22 +489,6 @@ impl Dashboard {
                     "route.set",
                     json!({"id":id,"selection_generation":state["target"][5],"set":{"mute":state["mute"]!=true}}),
                 )
-            }
-            "gain" if state["gainEnabled"] == true => {
-                let mut gesture = Gesture {
-                    origin: point(px(0.), px(0.)),
-                    moved: true,
-                    field: state.clone(),
-                    route: Some(strval(id).into()),
-                    generation: self.snapshot()["selection_generation"].clone(),
-                    revision: self.state.status["revision"].clone(),
-                    last: gain_step(&state, e["value"].as_f64().unwrap_or_default(), 0.),
-                    live: None,
-                    track: None,
-                };
-                self.live_value(&mut gesture, cx);
-                cx.notify();
-                return;
             }
             "limiter"
                 if state["limiterEnabled"] == true

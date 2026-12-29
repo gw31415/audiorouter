@@ -12,4 +12,4 @@ from = "mic"
 to = "out"
 from_channels = [1, 1]
 to_channels   = [1, 2]
-gain_db = -2.0
+nodes = [{ id = "trim", builtin = "gain", gain_db = -2.0 }]

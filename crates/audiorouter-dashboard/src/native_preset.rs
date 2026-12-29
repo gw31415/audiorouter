@@ -326,7 +326,6 @@ impl Dashboard {
                             origin: point(px(0.), px(0.)),
                             moved: true,
                             field: f.clone(),
-                            route: None,
                             generation,
                             revision,
                             last: Value::Null,

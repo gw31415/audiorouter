@@ -286,8 +286,11 @@ fn paired_usb_output_is_ephemeral_and_never_falls_back_to_speakers() {
 fn independent_voice_gains_and_record_gain_accept_half_db_boost() {
     let (_tmp, mut p) = init();
     let s = p.snapshot();
-    assert_eq!(s["routes"][0]["bindings"]["gain_db"], "send_db");
-    assert_eq!(s["routes"][1]["bindings"]["gain_db"], "monitor_db");
+    assert_eq!(s["routes"][0]["bindings"]["nodes"]["gain_send"], "send_db");
+    assert_eq!(
+        s["routes"][1]["bindings"]["nodes"]["gain_return"],
+        "monitor_db"
+    );
     assert_eq!(s["params"]["send_db"].as_f64(), Some(0.));
     assert_eq!(s["params"]["monitor_db"].as_f64(), Some(-12.));
     p.call(
@@ -296,8 +299,8 @@ fn independent_voice_gains_and_record_gain_accept_half_db_boost() {
     )
     .unwrap();
     let graph = p.config().unwrap();
-    assert_eq!(graph.routes[0].gain_db, 19.5);
-    assert_eq!(graph.routes[1].gain_db, 20.);
+    assert_eq!(graph.routes[0].nodes[0].gain_db.unwrap(), 19.5);
+    assert_eq!(graph.routes[1].nodes[0].gain_db.unwrap(), 20.);
     assert!(
         p.call("param.set", &json!({"set":{"send_db":20.5}}))
             .is_err()
@@ -309,7 +312,7 @@ fn independent_voice_gains_and_record_gain_accept_half_db_boost() {
     p.call("preset.apply", &json!({"id":"record"})).unwrap();
     p.call("param.set", &json!({"set":{"gain_db":1.5}}))
         .unwrap();
-    assert_eq!(p.config().unwrap().routes[0].gain_db, 1.5);
+    assert_eq!(p.config().unwrap().routes[0].nodes[0].gain_db.unwrap(), 1.5);
     assert!(
         p.call("param.set", &json!({"set":{"gain_db":-60.5}}))
             .is_err()
@@ -383,18 +386,18 @@ fn checked_device_and_channel_matrix() {
 fn edge_template_replacement_is_visible() {
     let (_dir, mut p) = init();
     let source = r#"return function(ui,ref)
-        return ui.replace(ui.standard("dashboard"),"level",ui.field("gain",ref.edge.gain_db))
+        return ui.replace(ui.standard("dashboard"),"mute",ui.field("silence",ref.edge.mute))
     end"#;
     let tree = p.call("view.preview", &json!({"source":source})).unwrap();
     assert_ne!(tree["options"]["compact"], true);
     assert_eq!(
         tree["children"][1]["children"][0]["options"]["edge"]["children"][0]["id"],
-        "gain"
+        "silence"
     );
     assert!(
         p.call(
             "view.preview",
-            &json!({"source":source.replace("level","missing")})
+            &json!({"source":source.replace("mute","missing")})
         )
         .is_err()
     );
@@ -740,7 +743,7 @@ fn stereo_input_is_routed_by_device_id_independently_of_voice() {
     let cfg = p.config().unwrap();
     assert_eq!(cfg.routes.len(), 3);
     assert!(cfg.routes[2].mute);
-    assert_eq!(cfg.routes[2].gain_db, -12.0);
+    assert_eq!(cfg.routes[2].nodes[0].gain_db.unwrap(), -12.0);
     assert!(!cfg.routes[1].mute);
     assert_eq!(p.snapshot()["virtual_refs"][0]["limiter"], true);
     inv["all"][2]["id"] = json!("replacement");
@@ -818,7 +821,7 @@ fn virtual_rename_preserves_managed_scene_wiring() {
     );
     p.call("config.reload", &json!({})).unwrap();
     let mut graph = p.snapshot()["graph"].clone();
-    graph["routes"][1]["gain_db"] = json!(-7.0);
+    graph["routes"][1]["nodes"] = json!([audiorouter::composite::Node::gain("mix_gain", -7.)]);
     let mut edit = graph.clone();
     edit["devices"]
         .as_array_mut()
@@ -1064,7 +1067,7 @@ end}
         3.
     );
     let mut edit = p.snapshot()["graph"].clone();
-    edit["routes"][0]["gain_db"] = json!(-9.0);
+    edit["routes"][0]["nodes"] = json!([audiorouter::composite::Node::gain("talk_gain", -9.)]);
     p.call("scene.save", &json!({"id":"wired","overlay":edit}))
         .unwrap();
     let scene = p.call("scene.show", &json!({"id":"wired"})).unwrap();
@@ -1073,7 +1076,10 @@ end}
     p.call("scene.apply", &json!({"id":"wired"})).unwrap();
     assert_eq!(p.snapshot()["graph"], edit);
     p.call("param.set", &json!({"set":{"amount":4}})).unwrap();
-    assert_eq!(p.snapshot()["graph"]["routes"][0]["gain_db"], json!(-9.0));
+    assert_eq!(
+        p.snapshot()["graph"]["routes"][0]["nodes"][0]["gain_db"],
+        json!(-9.0)
+    );
     assert_eq!(
         p.config().unwrap().routes[0]
             .composite
