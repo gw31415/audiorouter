@@ -111,13 +111,8 @@ repository tests, signs and notarizes `AppCapture/` into
 
 ## Virtual mix identity
 
-Before removing a bundled driver, run `scripts/preserve-mix-uids.py`
-with the old service active. The script compares the accepted root, live
-inventory, published IDs and registry UUIDs. It writes a private
-`preserved-mix-uids.json` next to `virtual-registry.json`. Keep these together
-in backups. It never edits presets, scenes, virtual.toml or the registry.
-VirtualMix 0.1.1 recognizes bit 29 of the arv2 channel word to preserve
-the original `dev.amas.audiorouter.` prefix and its hidden writer. New mixes
-and existing VirtualMix IDs use `dev.amas.virtualmix.`. The live driver
-must be VirtualMix for both namespaces. Remove the previous HAL driver
-before restoring the original IDs. Duplicate publication is refused.
+AudioRouter publishes virtual mixes through VirtualMix. The public UID is
+`dev.amas.virtualmix.` followed by the 32 hexadecimal digits of the registry
+UUID. Input-only devices use a hidden writer with the same UID and a
+`.writer` suffix. Keep the registry with the configuration when backing up.
+The signed VirtualMix driver must own both endpoints.

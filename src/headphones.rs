@@ -1,7 +1,6 @@
 //! Determine the actual output port, never the user's default or a display name.
 use crate::direct_monitor::{address, device_id};
 use objc2_core_audio::*;
-use objc2_core_foundation::{CFRetained, CFString};
 use std::{
     ffi::c_void,
     ptr::{NonNull, null, null_mut},
@@ -23,7 +22,7 @@ fn read<const N: usize>(id: u32, addr: AudioObjectPropertyAddress) -> Option<([u
             NonNull::from(&mut result).cast(),
         )
     };
-    (status == 0 && size >= 4 && size % 4 == 0 && size as usize <= size_of_val(&result))
+    (status == 0 && size >= 4 && size.is_multiple_of(4) && size as usize <= size_of_val(&result))
         .then_some((result, size as usize / 4))
 }
 fn output(selector: u32) -> AudioObjectPropertyAddress {
@@ -66,41 +65,13 @@ fn classify(transport: Option<u32>, active: Option<u32>, headphones: bool) -> (b
         (false, "headphones_not_verified")
     }
 }
-fn model(id: u32) -> Option<String> {
-    let mut ptr: *mut CFString = null_mut();
-    let mut size = size_of_val(&ptr) as u32;
-    // SAFETY: HAL returns a retained CFStringRef for model UID.
-    let status = unsafe {
-        AudioObjectGetPropertyData(
-            id,
-            NonNull::from(&address(kAudioDevicePropertyModelUID)),
-            0,
-            null(),
-            NonNull::from(&mut size),
-            NonNull::from(&mut ptr).cast(),
-        )
-    };
-    if status != 0 || size as usize != size_of_val(&ptr) {
-        return None;
-    }
-    Some(unsafe { CFRetained::from_raw(NonNull::new(ptr)?) }.to_string())
-}
 fn related(id: u32) -> Vec<u32> {
     read::<32>(id, address(kAudioDevicePropertyRelatedDevices))
         .map_or_else(Vec::new, |(values, n)| values[..n].to_vec())
 }
-fn kraken(id: u32) -> bool {
-    // This particular USB headset reports a generic 'spkr' terminal. Match
-    // HAL's model UID including the USB vendor/product IDs, never display names.
-    word(id, address(kAudioDevicePropertyTransportType)) == Some(kAudioDeviceTransportTypeUSB)
-        && model(id).as_deref() == Some("Razer Kraken X USB:1532:0526")
-}
 fn inspect(id: u32) -> (bool, &'static str) {
     let transport = word(id, address(kAudioDevicePropertyTransportType));
     let active = word(id, source());
-    if active.is_none() && transport == Some(kAudioDeviceTransportTypeUSB) && kraken(id) {
-        return (true, "usb_headset_1532_0526");
-    }
     let headphones =
         read::<32>(id, output(kAudioDevicePropertyStreams)).is_some_and(|(streams, n)| {
             streams[..n].iter().all(|s| {
@@ -135,12 +106,8 @@ fn unique_pair(engines: &[Engine], input: &Engine) -> Option<usize> {
     (peer(engines, &engines[index]) == Some(input.hal)).then_some(index)
 }
 
-fn monitor_candidate(safe: bool, reason: &str, input: u32) -> bool {
-    safe && match reason {
-        "headphone_terminal" => true,
-        "usb_headset_1532_0526" => kraken(input),
-        _ => false,
-    }
+fn monitor_candidate(safe: bool, reason: &str) -> bool {
+    safe && reason == "headphone_terminal"
 }
 
 fn group(d: &mut audiorouter_core::DevicesResponse) {
@@ -183,7 +150,7 @@ fn group(d: &mut audiorouter_core::DevicesResponse) {
         };
         // Use HAL evidence directly. Display grouping alone is never sufficient.
         if let Some(out) = d.outputs.iter().find(|o| o.id == keys[index])
-            && monitor_candidate(out.safe_monitor, &out.monitor_reason, input.hal)
+            && monitor_candidate(out.safe_monitor, &out.monitor_reason)
         {
             for dev in d
                 .inputs
@@ -251,14 +218,16 @@ pub fn enrich(d: &mut audiorouter_core::DevicesResponse) {
 
 // A built-in headphone jack can switch to speakers without changing its UID.
 // HAL listeners only publish a number. No caller-owned pointer crosses the FFI.
-// High bits form a change token. Inspecting a safe port can acknowledge only
-// the exact notification seen before the HAL query, never a later unplug.
-static CHANGED: AtomicU64 = AtomicU64::new(0);
+// A single Jack is watched. Keep the device ID even after acknowledgement
+// so a delayed notification from a detached listener cannot replace its gate.
+// Bits 32..62 count changes and bit 63 marks an unverified source.
+const PENDING: u64 = 1 << 63;
+static JACK_STATE: AtomicU64 = AtomicU64::new(0);
 fn invalidate(id: u32) {
-    let mut old = CHANGED.load(Ordering::Acquire);
-    loop {
-        let next = (old >> 32).wrapping_add(1) << 32 | id as u64;
-        match CHANGED.compare_exchange_weak(old, next, Ordering::AcqRel, Ordering::Acquire) {
+    let mut old = JACK_STATE.load(Ordering::Acquire);
+    while old as u32 == id && id != 0 {
+        let next = old.wrapping_add(1 << 32) | PENDING;
+        match JACK_STATE.compare_exchange_weak(old, next, Ordering::AcqRel, Ordering::Acquire) {
             Ok(_) => return,
             Err(seen) => old = seen,
         }
@@ -266,9 +235,9 @@ fn invalidate(id: u32) {
 }
 fn acknowledge(id: u32, token: u64) {
     if token as u32 == id {
-        let _ = CHANGED.compare_exchange(
+        let _ = JACK_STATE.compare_exchange(
             token,
-            token & !0xffff_ffff,
+            token & !PENDING,
             Ordering::AcqRel,
             Ordering::Acquire,
         );
@@ -284,10 +253,11 @@ unsafe extern "C-unwind" fn changed(
     0
 }
 pub fn pending() -> bool {
-    CHANGED.load(Ordering::Acquire) as u32 != 0
+    JACK_STATE.load(Ordering::Acquire) & PENDING != 0
 }
 pub fn gated(id: u32) -> bool {
-    id != 0 && CHANGED.load(Ordering::Acquire) as u32 == id
+    let state = JACK_STATE.load(Ordering::Acquire);
+    state & PENDING != 0 && state as u32 == id
 }
 pub(crate) fn output_id(uid: &str) -> Result<u32, cpal::Error> {
     device_id(uid).ok_or_else(|| cpal::Error::new(cpal::ErrorKind::DeviceNotAvailable))
@@ -316,6 +286,7 @@ impl Jack {
         if self.0 != next {
             self.detach();
             if let Some(id) = next {
+                JACK_STATE.store(PENDING | u64::from(id), Ordering::Release);
                 // SAFETY: callback and registration are static and carry no context.
                 let status = unsafe {
                     AudioObjectAddPropertyListener(
@@ -325,12 +296,15 @@ impl Jack {
                         null_mut(),
                     )
                 };
-                anyhow::ensure!(status == 0, "headphone source notifications unavailable");
+                if status != 0 {
+                    JACK_STATE.store(0, Ordering::Release);
+                    anyhow::bail!("headphone source notifications unavailable");
+                }
                 self.0 = Some(id);
             }
         }
         if let Some(id) = next {
-            let token = CHANGED.load(Ordering::Acquire);
+            let token = JACK_STATE.load(Ordering::Acquire);
             if !inspect(id).0 {
                 invalidate(id);
                 anyhow::bail!("headphones disconnected");
@@ -350,7 +324,7 @@ impl Jack {
                     null_mut(),
                 );
             }
-            acknowledge(id, CHANGED.load(Ordering::Acquire));
+            JACK_STATE.store(0, Ordering::Release);
         }
     }
 }
@@ -384,10 +358,10 @@ mod tests {
     }
     #[test]
     fn split_monitor_needs_verified_headphone_terminal() {
-        assert!(monitor_candidate(true, "headphone_terminal", 0));
-        assert!(!monitor_candidate(false, "headphone_terminal", 0));
-        assert!(!monitor_candidate(true, "unknown", 0));
-        assert!(!monitor_candidate(true, "headphones", 0));
+        assert!(monitor_candidate(true, "headphone_terminal"));
+        assert!(!monitor_candidate(false, "headphone_terminal"));
+        assert!(!monitor_candidate(true, "unknown"));
+        assert!(!monitor_candidate(true, "headphones"));
     }
     #[test]
     fn unavailable_output_cannot_disable_jack_monitoring() {
@@ -403,14 +377,29 @@ mod tests {
     }
     #[test]
     fn unplug_between_query_and_ack_stays_gated() {
+        JACK_STATE.store(PENDING | 88, Ordering::Release);
+        assert!(gated(88));
+        JACK_STATE.store(0, Ordering::Release);
+        invalidate(88);
+        assert!(!pending());
+        JACK_STATE.store(PENDING | 77, Ordering::Release);
+        assert!(gated(77));
         invalidate(77);
-        let seen = CHANGED.load(Ordering::Acquire);
+        let seen = JACK_STATE.load(Ordering::Acquire);
         invalidate(77);
         acknowledge(77, seen);
         assert!(gated(77));
+        // A late callback from the previously detached device must not
+        // replace an unacknowledged unplug on the current output.
+        invalidate(88);
+        assert!(gated(77));
         assert!(!gated(88));
-        acknowledge(77, CHANGED.load(Ordering::Acquire));
+        acknowledge(77, JACK_STATE.load(Ordering::Acquire));
         assert!(!pending());
+        assert!(!gated(77));
+        invalidate(88);
+        assert!(!pending());
+        JACK_STATE.store(0, Ordering::Release);
     }
     #[test]
     fn switching_source_overrides_stale_terminal() {

@@ -8,10 +8,9 @@ The paths below use the macOS application menus. Use **ファイル** to save pr
 
 ## Connect a headset
 
-1. Choose **サービスを開始** if the service is offline. For an empty configuration, choose **初期設定を作成**, then **設定再読込** and review the changes.
-2. Open **プリセット → 現在のプリセットを調整…** or use **現在のプリセットを調整…** on the empty patchbay. The starter preset is already selected. For processed voice on macOS, [install Koe](installation.md#optional-macos-components) and select **通話** if necessary.
-3. Start with your headphone volume low. Choose **入力**. The connection can start immediately. The starter defaults to **未選択** (`input_device = "@none"`). **出力** defaults to **自動** (`output_device = "@auto"`) and shows the matched output when available. You can select a different eligible output. Save with **ファイル → 上書き保存…** or use **別名で保存…** for the first named version.
-4. Check the meters on the active cables. With **通話**, the microphone feeds Koe and the headphone return lets you hear the processed voice. Select **Koe** as the microphone in your call app.
+1. Connect headphones and lower the listening volume.
+2. On a new installation, initialize the configuration and reload it. Add your microphone and headphones with **デバイスを追加…**.
+3. Connect the ports in the patchbay, check the channel mapping and apply it. Watch the meters. Routing can start immediately.
 
 ## Windows and navigation
 
@@ -50,7 +49,7 @@ On macOS, **プリセット → プリセットを管理…** opens the list wit
 - Koe knobs change the live sound. **別名で保存…** and **上書き保存…** save pitch and formant with the entire preset. Standalone Koe keeps its own local settings.
 - The CLI calls a named set of preset parameters a *scene*. For example, `audiorouter scene apply desk` selects **desk** in this same picker.
 
-For a preset that uses Koe, **別名で保存…** and **上書き保存…** include manual wiring changes together with the preset settings. A manual patch without a processor is saved as a static preset. Saving does not reload files. If reloading would replace your manual wiring, the dashboard warns you before applying the change.
+Use **固定プリセットとして保存…** for a fixed copy of manual wiring without a managed processor. A fixed preset has no Luau selection logic. With a preset selected, **別名で保存…** saves a scene based on that preset. Apply wiring changes before saving.
 
 ## Edit the patchbay
 
@@ -60,26 +59,28 @@ Click anywhere along a cable to inspect that connection. Click a card or its met
 
 On macOS, right-click or Control-click a cable or single-connection port. Check the endpoints and channels at the top of the menu before muting or deleting the connection. A shared mute parameter can only be changed outside this menu. Apply or discard pending wiring before changing channel assignments or deleting a connection.
 
-Right-click a card for settings and **接続一覧を表示**. For a virtual output, **出力リミッター（LIM・全プリセット共通）** toggles limiting across presets, including when the card is pinned without a cable. A hardware output with one unambiguous routing alias offers a limiter change with confirmation. Mute individual cables from their connection menus. **配線図から取り除く** removes an unconnected card from the diagram and keeps the device. Right-click the background to add a device or adjust the layout.
+Right-click a card for settings and **接続一覧を表示**. For a virtual output, **出力リミッター（LIM・全プリセット共通）** toggles limiting across presets, including when the card is pinned without a cable. A hardware output with one unambiguous routing alias offers a limiter change with confirmation. Mute individual cables from their connection menus. **パッチベイから取り除く** removes an unconnected card from the diagram and keeps the device. Right-click the background to add a device or adjust the layout.
 
-Choose **オーディオ → デバイスを追加…** on macOS or **••• → デバイスを追加…** elsewhere. The list omits devices already on the routing diagram. On macOS, search **登録済みの機器** or select a device type with an available endpoint, then choose **配線図に追加**. To create another virtual device, select its type directly and choose **作成して追加**. Use **未接続の機器 → 配線図に仮置き** to reserve a card by name. Drag a green input port to a blue output port. Select a channel mapping and choose **下書きに追加**. Review the draft before applying it. Device changes can invalidate a draft.
+Choose **オーディオ → デバイスを追加…** on macOS or **••• → デバイスを追加…** elsewhere. The list omits devices already on the routing diagram. On macOS, search **登録済みのデバイス** or select a device type with an available endpoint, then choose **パッチベイに追加**. To create another virtual device, select its type directly and choose **作成して追加**. Use **未接続のデバイス → パッチベイに仮置き** to reserve a card by name. Drag a green input port to a blue output port. Select a channel mapping and choose **下書きに追加**. Review the draft before applying it. Device changes can invalidate a draft.
 
-Drag a card to move it or the background to pan. Scroll vertically over the diagram to zoom around the pointer. Drag the dB value on a Gain card to change the level. Open **AudioRouter → 設定 → 配線図** for the zoom slider. Choose **等倍に戻す** for 100% zoom or **表示を中央に戻す** to center the cards at the current zoom.
+Drag a card to move it or the background to pan. Scroll vertically over the diagram to zoom around the pointer. Drag the dB value on a Gain card to change the level. Open **AudioRouter → 設定 → パッチベイ** for the zoom slider. Choose **等倍に戻す** for 100% zoom or **表示を中央に戻す** to center the cards at the current zoom.
 
-Choose **機器を整列** to arrange the visible cards once. You can drag them again afterward. **機器の位置を固定** prevents moving or arranging cards. You can still pan, center and zoom. Positions and arrangement stay local and are excluded from undo history.
+Choose **デバイスを整列** to arrange the visible cards once. You can drag them again afterward. **デバイスの位置を固定** prevents moving or arranging cards. You can still pan, center and zoom. Positions and arrangement stay local and are excluded from undo history.
 
-On macOS, **デバイスを追加… → 仮想ミックス** creates a virtual device. Enter a display name, select 1–16 channels and choose **作成して追加**. The optional **ID** is the stable identifier referenced by presets. Leave it blank for automatic assignment. **低遅延モード** defaults to on. Turn it off to prioritize recording synchronization. In **オーディオ → デバイスを管理…**, select a device on the left to edit its settings on the right. Use **配線図に追加** to place it on the diagram or **配線図で表示** to locate it. The **+** and **−** buttons add and remove devices. For a device that supports renaming, click the pencil beside its name in the right pane. Renaming preserves the device identity. Renaming a virtual mix republishes it and can briefly interrupt audio. Disconnect active routes before deleting a device.
+On macOS, **デバイスを追加… → 仮想ミックス** creates a virtual device. Enter a display name, select 1–16 channels and choose **作成して追加**. The optional **ID** is the stable identifier referenced by presets. Leave it blank for automatic assignment. **低遅延モード** defaults to on. Turn it off to prioritize recording synchronization. In **オーディオ → デバイスを管理…**, select a device on the left to edit its settings on the right. Use **パッチベイに追加** to place it on the diagram or **パッチベイで表示** to locate it. The **+** and **−** buttons add and remove devices. For a device that supports renaming, click the pencil beside its name in the right pane. Renaming preserves the device identity. Renaming a virtual mix republishes it and can briefly interrupt audio. Disconnect active routes before deleting a device.
 
 **出力リミッター（LIM）** limits the combined audio AudioRouter sends to a virtual device. Switch it on when creating or editing the device, or from **接続設定** on any cable feeding it. The setting is shared across all presets and all routes to that device. It does not process audio written directly by other apps. **LIM** on a card or in the virtual device list indicates that the limiter is enabled, even if the card has no cables. For a physical output the switch still changes the current wiring.
 
-Open **AudioRouter → 設定… → 仮想デバイス** and choose 44100 or 48000 Hz for all virtual devices. The **一般** tab controls the routing engine separately. Switch away from presets using these devices and disconnect their routes before changing the rate. To review edits to `virtual.toml`, choose **差分を確認**. Check additions, removals and changes before choosing **変更を適用…**. A changed file requires a fresh review.
+In **オーディオ → デバイスを管理…**, use **サンプルレート（全ミックス）** below the device list to choose 44100 or 48000 Hz for all mixes managed by AudioRouter. Switch away from presets using these devices and disconnect their routes before changing the rate. Mixes created in the standalone VirtualMix app keep their own rates. **AudioRouter → 設定** controls the routing engine separately.
+
+For manual edits to `virtual.toml`, use the [CLI](../reference/cli.md). Compare `audiorouter virtual plan --json` with `audiorouter virtual list --json` and the current rate in `audiorouter status --json`. Pass the plan’s `data.hash` and `revision` to `audiorouter virtual publish --hash "$HASH" --if-revision "$REVISION"`. Review the plan again if the file or revision changes.
 
 ## Service controls
 
-- Choose **プリセット → オフ** to stop routing while keeping the service running. The patchbay dims and displays **AudioRouterはオフです**. While it is dimmed, clicking, dragging and scrolling cannot edit or zoom the wiring. Choose **オンにする** in the center to resume with your current wiring and live adjustments, even if the patchbay is empty. With the patchbay focused, press Return or Space to resume. **Reduce motion** skips the fade. When manual wiring or a pending draft exists, **現在の配線** resumes the active wiring and leaves the draft unapplied.
+- Choose **プリセット → オフ** to stop routing while keeping the service running. The patchbay dims and displays **AudioRouterはオフです**. While it is dimmed, clicking, dragging and scrolling cannot edit or zoom the wiring. Choose **オンにする** in the center to resume with your current wiring and live adjustments, even if the patchbay is empty. With the patchbay focused, press Return or Space to resume. **Reduce motion** skips the fade. When manual wiring or a pending draft exists, **現在のルーティング** resumes the active wiring and leaves the draft unapplied.
 - On macOS, **AudioRouter → AudioRouter を終了** (⌘Q) stops the service and closes the dashboard. You can also secondary-click the menu bar icon and choose **AudioRouter を終了**. Closing the window alone keeps the service running. Reopen the installed app in Finder to start the service again.
 - **ウインドウ → 診断とログ** shows diagnostics, pending wiring changes and service logs.
-- **AudioRouter → 設定** contains sample rate and buffer size. Changing these can briefly interrupt audio. Choose **サンプルレート → その他…** for a custom integer rate supported by the hardware. Match AudioRouter virtual devices to their shared rate. AppCapture inputs always use 48 kHz. Choose **バッファサイズ → その他…** to enter a buffer size from 1 to 8192 frames. The value 15 selects **自動**. Choose **自動** to resume automatic negotiation.
+- **AudioRouter → 設定** contains sample rate and buffer size. Changing these can briefly interrupt audio. Choose **サンプルレート → その他…** for a custom integer rate supported by the hardware. Match AudioRouter virtual devices to their shared rate. AppCapture inputs always use 48 kHz. Choose **I/Oバッファサイズ → その他…** to enter a buffer size from 1 to 8192 frames. The value 15 selects **自動**. Choose **自動** to resume automatic negotiation.
 - Choose **設定 → 設定フォルダを開く** to open the active configuration directory and edit [configuration files](../reference/configuration.md) in your editor. Use `audiorouter config paths --json` to locate them. Choose **ファイル → 設定を再読み込み…** to review and apply file changes.
 
 ### Keyboard
@@ -111,11 +112,10 @@ end
 
 Use `audiorouter view reset` to remove the custom dashboard file and restore the standard layout.
 
-### Changing a physical device in a static patch
+### Publish an internal device
 
-Click the device card and choose **別名・参照先を編集…** or **別名・参照先・LIMを編集…** for the alias you want to change. The count includes every connection using that alias. A card can represent several aliases. The alias labels the patch only. Keeping the current reference preserves a name lookup or fixed ID as configured. Choosing a device fixes its ID, even if another device has the same name. Only compatible physical endpoints are offered. For outputs, **出力リミッター（LIM）** applies to that alias.
+On a processing node, choose **モノラルの仮想入力を作成して公開** or **ステレオの仮想入力を作成して公開** to create and connect a virtual input. The patchbay shows the endpoint and its cable. Use **他のアプリに公開** to change visibility on the existing endpoint.
 
-Review before applying. This switches the current wiring to manual control and detaches it from the preset and scene. It leaves the saved files and startup choice intact. Use **ファイル → 別名で保存…** for a new saved copy. Finish or discard drafts first. For dynamic presets, processors, app audio and virtual destinations use their dedicated controls.
 
 ### App audio inputs
 

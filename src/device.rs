@@ -35,7 +35,7 @@ impl Device {
         self.mix(if published { "Published" } else { "Internal" }, "")
     }
     pub fn physical() -> Self {
-        Self::base("hardware", "オーディオ機器", "hardware")
+        Self::base("hardware", "オーディオデバイス", "hardware")
             .mix("Physical", "routing")
             .visibility(true)
     }

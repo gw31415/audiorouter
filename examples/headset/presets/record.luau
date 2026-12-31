@@ -1,4 +1,3 @@
--- Roles seed defaults only. An explicit device ID remains selected across disconnects.
 local function physical(ctx, id)
     local d = ctx:device(id)
     if id == ctx.system.input or id == ctx.system.output then
@@ -9,7 +8,7 @@ end
 
 local function selectable(d)
     local uid = d.uid or d.id:gsub("^coreaudio:", "")
-    return uid ~= "Koe_UID" and not uid:match("^dev%.amas%.audiorouter%.")
+    return uid ~= "Koe_UID" and not uid:match("^dev%.amas%.virtualmix%.")
 end
 
 local function source(d)
@@ -42,12 +41,12 @@ return {
         return {
             input_device = {
                 type = "device", label = "入力", direction = "input", order = -2,
-                default = ctx.roles.headset_mic or "@none", accept = function(d) return d.id == ctx.system.input or source(d) end,
+                default = "@none", accept = function(d) return d.id == ctx.system.input or source(d) end,
                 choices = {{id = "@none", label = "未選択"}},
             },
             output_device = {
                 type = "device", label = "出力", direction = "output", order = -1,
-                default = ctx.roles.headset_out or "@auto", accept = function(d) return d.id == ctx.system.output or safe(d) end,
+                default = "@auto", accept = function(d) return d.id == ctx.system.output or safe(d) end,
                 choices = function(ctx, p)
                     local out = monitor(ctx, {input_device = p.input_device, output_device = "@auto"})
                     local label = out and ("自動 · " .. (out.name or out.id)) or "自動"

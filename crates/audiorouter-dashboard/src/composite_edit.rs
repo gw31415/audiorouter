@@ -142,7 +142,7 @@ impl Editor {
                     .edges
                     .iter()
                     .position(|edge| edge.id == id)
-                    .ok_or("配線がありません。")?;
+                    .ok_or("ルーティングがありません。")?;
                 d.edges.remove(i);
             }
             "delete" => {
@@ -165,10 +165,10 @@ impl Editor {
                 } else {
                     &mut d.outputs
                 };
-                let port: audiorouter::composite::Port =
-                    serde_json::from_value(e["port"].clone()).map_err(|_| "機器が不正です。")?;
+                let port: audiorouter::composite::Port = serde_json::from_value(e["port"].clone())
+                    .map_err(|_| "デバイスが不正です。")?;
                 if ports.iter().any(|p| p.id == port.id) {
-                    return Err("配置済みの機器です。".into());
+                    return Err("配置済みのデバイスです。".into());
                 }
                 ports.push(port);
             }
@@ -253,6 +253,25 @@ impl Editor {
                 e["value"].as_f64().ok_or("数値を指定してください。")? as f32,
             )?,
             _ => return Err("未対応の操作です。".into()),
+        }
+        // Restore an unplugged cable by both pins, independent of drag
+        // order. Only a Gain's single input retains its slot when the
+        // upstream pin changes. Export checks the actual source device.
+        if self.patch
+            && self.path.is_empty()
+            && (op == "connect" || (op == "insert" && e["existing"].is_string()))
+            && let Some((wire, others)) = next.edges.split_last_mut()
+        {
+            let mut candidates = self.original.edges.iter().filter(|old| {
+                old.to == wire.to
+                    && (old.from == wire.from || old.id.starts_with("device_"))
+                    && !others.iter().any(|w| w.id == old.id)
+            });
+            if let Some(saved) = candidates.next()
+                && candidates.next().is_none()
+            {
+                wire.id.clone_from(&saved.id);
+            }
         }
         if next != self.root {
             if matches!(op, "insert" | "add" | "connect" | "group" | "expand") {
@@ -379,7 +398,7 @@ fn validate(d: &Definition) -> Result<usize, String> {
 // Match the compiler's global limits even while disconnected.
 fn check_size(d: &Definition, level: usize, budget: &mut (usize, usize)) -> Result<(), String> {
     if level > 8 || d.nodes.len() > budget.0 || d.edges.len() > budget.1 {
-        return Err("階層数、ノード数または配線数が上限を超えます。".into());
+        return Err("階層数、ノード数または接続数が上限を超えます。".into());
     }
     budget.0 -= d.nodes.len();
     budget.1 -= d.edges.len();
@@ -452,13 +471,13 @@ fn connect(d: &mut Definition, src: &Value, dst: &Value, patch_root: bool) -> Re
             .iter()
             .any(|n| n.id == dst && n.builtin.as_deref() == Some("mix"))
     {
-        return Err("既存の配線を外すか、Mix を使ってください。".into());
+        return Err("既存の接続を解除するか、Mix を使ってください。".into());
     }
     let mut pending = vec![dst];
     let mut seen = HashSet::new();
     while let Some(at) = pending.pop() {
         if at == src {
-            return Err("循環する配線はできません。".into());
+            return Err("循環するルーティングはできません。".into());
         }
         if seen.insert(at) {
             pending.extend(

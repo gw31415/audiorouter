@@ -194,7 +194,7 @@ impl Profile {
         if signal {
             self.signal.fetch_add(1, Relaxed);
         }
-        let index = consumer.read_index() % consumer.capacity().get();
+        let index = consumer.read_index() % consumer.capacity();
         if let Some(slot) = self.stamps.get(index) {
             let src = slot.load(Relaxed);
             let dst = self.output.device.load(Relaxed) + played * 1_000_000_000 / 48000;

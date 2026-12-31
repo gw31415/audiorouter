@@ -473,7 +473,7 @@ fn edit_from_inspector_and_tool(cx: &mut TestAppContext) {
         .expect("settings");
     let mut settings = VisualTestContext::from_window(h, cx);
     settings.update(|w, cx| w.draw(cx).clear());
-    click(&mut settings, "バッファサイズ");
+    click(&mut settings, "I/Oバッファサイズ");
     click(&mut settings, "その他…");
     let form = cx
         .windows()

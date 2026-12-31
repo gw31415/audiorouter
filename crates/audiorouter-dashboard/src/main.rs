@@ -59,11 +59,11 @@ fn title(x: &str) -> &str {
         "preset" => "プリセット",
         "selected" => "選択中",
         "channels" => "チャンネル",
-        "devices" => "機器",
+        "devices" => "デバイス",
         "diagnostics" => "診断",
         "changes" => "変更",
         "log" => "ログ",
-        "draft.apply" => "配線を適用",
+        "draft.apply" => "ルーティングを適用",
         "draft.discard" => "破棄",
         "scene.save" => "プリセットとして保存",
         "selection.auto" => "自動",
@@ -137,8 +137,6 @@ enum Update {
     #[cfg(target_os = "macos")]
     DeviceReply(usize, String, Result<(), String>),
     #[cfg(native_forms)]
-    VirtualReview(Value, Value, Value),
-    #[cfg(native_forms)]
     FormReply(u64, Result<Value, String>, String, Value),
     #[cfg(target_os = "macos")]
     PresetForm(Value, Result<Value, String>),
@@ -160,13 +158,10 @@ fn rpc(op: &str, args: Value, rev: Value) -> Result<Value, String> {
             return Err("同じ名前の仮想デバイスがあります。".into());
         }
         if message.contains("apply or discard the pending routing draft first") {
-            return Err("先に配線の下書きを適用または破棄してください。".into());
+            return Err("先にルーティングの下書きを適用または破棄してください。".into());
         }
         Err(message
-            .replace(
-                "scene is in use",
-                "使用中または起動時に選択されたプリセットです。",
-            )
+            .replace("scene is in use", "使用中のプリセットです。")
             .replace("unknown scene", "プリセットが見つかりません。")
             .replace("scene", "プリセット"))
     }
@@ -296,15 +291,6 @@ fn execute(op: &str, args: Value, rev: Value, devices: &Value) -> Result<Update,
         }
         return Ok(Update::Message(String::new()));
     }
-    #[cfg(native_forms)]
-    if op == "virtual.plan" {
-        let reply = rpc(op, json!({}), rev.clone())?;
-        return Ok(Update::VirtualReview(
-            args["serial"].clone(),
-            rev,
-            reply["data"].clone(),
-        ));
-    }
     let mut args = args;
     // Local context for the confirmation only. Do not pass the current
     // graph to the daemon as part of the proposed configuration.
@@ -314,16 +300,17 @@ fn execute(op: &str, args: Value, rev: Value, devices: &Value) -> Result<Update,
             || !rev.is_u64()
             || rpc("graph.get", json!({}), rev.clone())?["data"] != context["base"]
         {
-            return Err("配線が変わりました。もう一度選択してください。".into());
+            return Err("ルーティングが変わりました。もう一度選択してください。".into());
         }
         view::route_fx::preserve(&context["base"], &args["graph"])?;
-        let validated = rpc(
+        let mut validated = rpc(
             "graph.validate",
             json!({"graph":args["graph"]}),
             rev.clone(),
         )?;
         view::route_fx::preserve(&context["base"], &validated["data"])?;
-        args["graph"] = validated["data"].clone();
+        view::route_fx::check_routes(&args["graph"], &validated["data"])?;
+        args["graph"] = validated["data"].take();
     }
     let manual = args.as_object_mut().and_then(|a| a.remove("_manual_graph"));
     if matches!(
@@ -341,7 +328,6 @@ fn execute(op: &str, args: Value, rev: Value, devices: &Value) -> Result<Update,
             | "scene.rename"
             | "preset.create"
             | "preset.duplicate"
-            | "startup.set"
             | "provider.refresh"
     ) && r["data"].get("plan_id").is_none()
         && let Some(reason) = runtime_error(&r)
@@ -351,6 +337,7 @@ fn execute(op: &str, args: Value, rev: Value, devices: &Value) -> Result<Update,
     if let Some(id) = r["data"].get("plan_id") {
         if let Some(context) = &edit {
             view::route_fx::preserve(&context["base"], &r["data"]["preview"])?;
+            view::route_fx::check_routes(&args["graph"], &r["data"]["preview"])?;
             return Ok(Update::Plan(
                 id.clone(),
                 strval(&context["summary"]).into(),
@@ -371,11 +358,11 @@ fn execute(op: &str, args: Value, rev: Value, devices: &Value) -> Result<Update,
                 .as_ref()
                 .is_some_and(|g| g != p.get("graph").unwrap_or(p))
         {
-            "現在の手動配線が設定ファイルの内容に置き換わります。"
+            "現在の手動ルーティングが設定ファイルの内容に置き換わります。"
         } else if op == "config.reload" {
             "ディスクの設定を採用"
         } else if op == "graph.apply" {
-            "配線の変更"
+            "ルーティングの変更"
         } else {
             strval(&args["id"])
         };
@@ -597,8 +584,7 @@ fn worker(
             }
             active = status["ok"] == true
                 && status["data"]["runtime"]["state"] == "running"
-                && status["data"]["paused"] != true
-                && status["data"]["panic"] != true;
+                && status["data"]["paused"] != true;
             if force || status != previous || devices["discovering"] == true {
                 dirty = true;
                 if status["ok"] == true {
@@ -988,10 +974,6 @@ impl Dashboard {
                             },
                             #[cfg(native_forms)]
                             Update::PatchApplied(reply) => this.patch_applied(reply, cx),
-                            #[cfg(native_forms)]
-                            Update::VirtualReview(serial, rev, plan) => {
-                                this.receive_virtual_plan(serial, rev, plan)
-                            }
                             Update::OpenFolder(path) => cx.open_with_system(&path),
                             Update::DeviceRemoved(id) => {
                                 this.forget_device(&id);
@@ -1305,7 +1287,7 @@ impl Dashboard {
                     return;
                 }
                 if !self.tool(name, w, cx) {
-                    if matches!(name, "more" | "pick" | "startup") {
+                    if matches!(name, "more" | "pick") {
                         self.popup = if self.popup == name { "" } else { name };
                     } else if name == "dismiss" {
                         self.popup = "";
@@ -1323,9 +1305,6 @@ impl Dashboard {
             ActionSpec::Call(op, mut args) => {
                 if op == "config.reload" && self.snapshot()["override"] == true {
                     args["_manual_graph"] = self.data()["graph"].clone();
-                }
-                if op == "startup.set" && !cfg!(target_os = "macos") {
-                    self.popup = "pick";
                 }
                 if matches!(
                     op.as_str(),

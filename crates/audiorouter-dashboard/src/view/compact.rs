@@ -60,32 +60,15 @@ impl Dashboard {
         bar.child(div().flex_1())
     }
     pub(super) fn status_bar(&mut self, bar: Div, cx: &Context<Self>) -> Div {
-        let panic = self.data()["panic"] == true;
         let mut bar = bar;
-        if panic {
-            bar = bar.child(self.btn(
-                "緊急停止を解除…",
-                RED,
-                ask("panic.clear", json!({}), "", ""),
-                cx,
-            ));
+        if self.data()["paused"] == true {
+            bar = bar.child(label("●  オフ"));
         } else {
-            if self.data()["paused"] == true {
-                bar = bar.child(label("●  オフ"));
-            } else if self.data()["muted"] == true {
-                bar = bar.child(self.btn(
-                    "ミュートを解除…",
-                    ACTIVE,
-                    ask("mic.unmute", json!({}), "", ""),
-                    cx,
-                ));
+            bar = bar.child(label(if self.data()["runtime"]["state"] == "running" {
+                "●  稼働中"
             } else {
-                bar = bar.child(label(if self.data()["runtime"]["state"] == "running" {
-                    "●  稼働中"
-                } else {
-                    "●  待機中"
-                }));
-            }
+                "●  待機中"
+            }));
         }
         bar.child(self.btn(
             "•••",

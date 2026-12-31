@@ -11,6 +11,11 @@ fn list(v: &Value) -> &[Value] {
 fn modified(s: &Value) -> bool {
     s["override"] == true || list(&s["form"]).iter().any(|f| f["source"] == "live")
 }
+fn can_save_as(data: &Value) -> bool {
+    let s = &data["snapshot"];
+    s["preset"].is_string()
+        || (list(&s["processors"]).is_empty() && !list(&data["graph"]["routes"]).is_empty())
+}
 pub fn title(status: &Value) -> String {
     if status["waiting"] == true {
         return "AudioRouter — 応答待ち".into();
@@ -42,12 +47,8 @@ pub fn title(status: &Value) -> String {
     if modified(s) || d["has_draft"] == true {
         parts.push("変更中")
     }
-    if d["panic"] == true {
-        parts.push("緊急停止中")
-    } else if d["paused"] == true {
+    if d["paused"] == true {
         parts.push("オフ")
-    } else if d["muted"] == true {
-        parts.push("ミュート中")
     } else if d["error"].is_string() {
         parts.push("接続エラー")
     } else if d["runtime"]["state"] != "running" {
@@ -143,7 +144,12 @@ impl AudioRouterMenuTarget {
         self.add(presets, "ルーティングをオフ", cmd("off"), connected && !off)
             .setState(i64::from(off) as _);
         if off && (s["override"] == true || status["data"]["has_draft"] == true) {
-            self.add(presets, "現在の配線を再開", cmd("resume-wiring"), connected);
+            self.add(
+                presets,
+                "現在のルーティングを再開",
+                cmd("resume-wiring"),
+                connected,
+            );
         }
         let automatic = !off && s["selection"] == json!({}) && s["override"] != true;
         self.add(presets, "自動", cmd("auto"), connected && !automatic)
@@ -154,20 +160,11 @@ impl AudioRouterMenuTarget {
                 let Some(id) = entry["id"].as_str() else {
                     continue;
                 };
-                let referenced =
-                    key == "preset" && list(&s["scenes"]).iter().any(|r| r["preset"] == id);
-                if referenced
-                    && s["selection"]["preset"] != id
-                    && s["startup"]["preset"] != id
-                    && !(s["scene"].is_null() && s["preset"] == id)
-                {
-                    continue;
-                }
                 choices.push((key, id, entry["label"].as_str().unwrap_or(id), entry));
             }
         }
         for &(key, id, name, entry) in &choices {
-            let label = if matches!(name, "自動" | "オフ" | "現在の配線")
+            let label = if matches!(name, "自動" | "オフ" | "現在のルーティング")
                 || choices.iter().filter(|item| item.2 == name).count() > 1
             {
                 if key == "scene" {
@@ -239,11 +236,6 @@ impl AudioRouterMenuTarget {
         let cmd = |key: &str| action(status, key);
         let sep = || menu.addItem(&NSMenuItem::separatorItem(self.mtm()));
         self.add(&menu, &title(status), Value::Null, false);
-        if d["panic"] == true {
-            self.add(&menu, "緊急停止を解除…", cmd("clear"), true);
-        } else if d["muted"] == true {
-            self.add(&menu, "ミュートを解除…", cmd("unmute"), true);
-        }
         self.add(&menu, "ダッシュボードを開く", Value::Null, true);
         sep();
         let presets = NSMenu::new(self.mtm());
@@ -257,9 +249,17 @@ impl AudioRouterMenuTarget {
         }
         self.add(
             &presets,
-            "別名で保存…",
-            cmd("save"),
-            connected && (s["preset"].is_string() || !list(&d["graph"]["routes"]).is_empty()),
+            if s["preset"].is_string() {
+                "別名で保存…"
+            } else {
+                "固定プリセットとして保存…"
+            },
+            cmd(if s["preset"].is_string() {
+                "save"
+            } else {
+                "save-static"
+            }),
+            connected && can_save_as(d),
         );
         if modified(s) {
             self.add(&presets, "一時的な変更を取り消す…", cmd("reset"), true);
@@ -458,9 +458,17 @@ pub fn refresh(status: &Value, _inventory: &Value) {
             .setKeyEquivalent(ns_string!("s"));
             t.add(
                 file,
-                "別名で保存…",
-                cmd("save"),
-                ok && (s["preset"].is_string() || !list(&d["graph"]["routes"]).is_empty()),
+                if s["preset"].is_string() {
+                    "別名で保存…"
+                } else {
+                    "固定プリセットとして保存…"
+                },
+                cmd(if s["preset"].is_string() {
+                    "save"
+                } else {
+                    "save-static"
+                }),
+                ok && can_save_as(d),
             )
             .setKeyEquivalent(ns_string!("S"));
             separator(file);
@@ -472,13 +480,6 @@ pub fn refresh(status: &Value, _inventory: &Value) {
             }
             t.add(audio, "デバイスを追加…", cmd("virtuals"), ok);
             t.add(audio, "デバイスを管理…", cmd("devices"), ok);
-            if d["panic"] == true {
-                separator(audio);
-                t.add(audio, "緊急停止を解除…", cmd("clear"), true);
-            } else if d["muted"] == true {
-                separator(audio);
-                t.add(audio, "ミュートを解除…", cmd("unmute"), true);
-            }
         })
     });
 }
@@ -527,17 +528,26 @@ mod tests {
     use super::*;
 
     #[test]
-    fn title_reports_status_and_prioritizes_emergency_stop() {
+    fn static_save_needs_routes_and_no_preset_processors() {
+        let mut d = json!({"snapshot":{},"graph":{"routes":[]}});
+        assert!(!can_save_as(&d));
+        d["graph"]["routes"] = json!([{}]);
+        assert!(can_save_as(&d));
+        d["snapshot"]["processors"] = json!([{}]);
+        assert!(!can_save_as(&d));
+        d["snapshot"]["preset"] = json!("voice");
+        assert!(can_save_as(&d));
+    }
+
+    #[test]
+    fn title_reports_routing_off() {
         assert_eq!(title(&json!({"waiting":true})), "AudioRouter — 応答待ち");
         assert!(title(&Value::Null).contains("未接続"));
-        let mut status = json!({"ok":true,"data":{"paused":true,"snapshot":{
+        let status = json!({"ok":true,"data":{"paused":true,"snapshot":{
             "scene":"Voice","selection":{},"form":[{"source":"live"}]}}});
         let text = title(&status);
         for label in ["自動", "Voice", "変更中", "オフ"] {
             assert!(text.contains(label));
         }
-        status["data"]["panic"] = json!(true);
-        assert!(title(&status).contains("緊急停止中"));
-        assert!(!title(&status).contains("オフ"));
     }
 }

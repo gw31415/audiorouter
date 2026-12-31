@@ -579,9 +579,12 @@ type RemovalBlocks = std::collections::BTreeMap<String, (&'static str, String)>;
 fn removal_blocks(c: &Controller) -> Result<RemovalBlocks> {
     let mut blocks = RemovalBlocks::new();
     for (label, graph) in [
-        ("現在の配線", c.graph()),
-        ("配線の下書き", c.draft.as_ref().unwrap_or(&Value::Null)),
-        ("動作中の配線", &c.active[0]),
+        ("現在のルーティング", c.graph()),
+        (
+            "ルーティングの下書き",
+            c.draft.as_ref().unwrap_or(&Value::Null),
+        ),
+        ("動作中のルーティング", &c.active[0]),
     ] {
         if graph.is_null() {
             continue;
@@ -631,7 +634,7 @@ fn removal_blocks(c: &Controller) -> Result<RemovalBlocks> {
                 uid.into(),
                 (
                     system,
-                    format!("システムの既定の{side}です。先に別の機器に切り替えてください。"),
+                    format!("システムの既定の{side}です。先に別のデバイスに切り替えてください。"),
                 ),
             );
         }
@@ -805,7 +808,7 @@ pub(super) fn list(c: &Controller) -> (Vec<Value>, bool) {
                         .get(d["uid"].as_str().unwrap_or_default())
                         .map(|(_, s)| json!(s))
                         .unwrap_or_default(),
-                    Err(_) => json!("配線の使用状況を確認できません。"),
+                    Err(_) => json!("ルーティングの使用状況を確認できません。"),
                 };
             }
         }
@@ -1378,7 +1381,7 @@ mod tests {
             command(&mut c, "provider.remove", &args)
                 .unwrap_err()
                 .to_string()
-                .contains("現在の配線")
+                .contains("現在のルーティング")
         );
         c.manual = None;
         c.draft = Some(graph.clone());

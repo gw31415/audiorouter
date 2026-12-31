@@ -80,7 +80,7 @@ int main(int argc,char **argv){@autoreleasepool{
     NSMutableDictionary *s=[@{@"token":@"1",@"title":@"ゲインを変更",@"label":@"ゲイン（dB）",@"value":@"-8",@"verb":@"変更",@"hint":@"−60 〜 20（0.5 刻み）",@"error":@""} mutableCopy];
     [edit update:s.copy main:w];NSRect original=edit.panel.frame;
     capture(edit.panel.contentView,@"01-edit.png");
-    s[@"error"]=@"変更を反映できません。\n機器の接続を確認してから、もう一度操作してください。";
+    s[@"error"]=@"変更を反映できません。\nデバイスの接続を確認してから、もう一度操作してください。";
     [edit update:s.copy main:w];capture(edit.panel.contentView,@"02-failure.png");
     NSRect failure=edit.panel.frame;
     s[@"error"]=@"";[edit update:s.copy main:w];

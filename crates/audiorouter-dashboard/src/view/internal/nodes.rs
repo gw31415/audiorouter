@@ -48,37 +48,124 @@ fn signature(g: &Value) -> Value {
     json!([rows, g["output_fx"]])
 }
 impl LivePatch {
+    fn cache_value(&self, d: &Definition) -> Value {
+        let bindings: BTreeMap<_, _> = self
+            .bindings
+            .iter()
+            .filter(|(k, _)| {
+                d.inputs.iter().any(|p| **k == format!("$in:{}", p.id))
+                    || d.outputs.iter().any(|p| **k == format!("$out:{}", p.id))
+            })
+            .collect();
+        // Imported route_N, device_N_M and FX identifiers refer to the
+        // snapshot at import, not the compacted array after a deletion.
+        let old = list(&self.snapshot["routes"]);
+        let applied = list(&self.proposed["routes"]);
+        let compacted = patch_graph::compact_routes(d, old, applied);
+        let imported = if compacted.is_some() { applied } else { old };
+        let ids: Vec<_> = imported.iter().map(|r| &r["id"]).collect();
+        let applied_ids: Vec<_> = applied.iter().map(|r| &r["id"]).collect();
+        let mut cache = json!({"definition":compacted.as_ref().unwrap_or(d),"bindings":bindings,"signature":signature(&self.proposed),"import_ids":ids,"applied_ids":applied_ids});
+        if compacted.is_none() {
+            patch_graph::rebase_gain_slots(&mut cache["definition"], old, applied);
+        }
+        cache
+    }
+    fn restore(cache: &Value, snapshot: &Value) -> Option<(Definition, BTreeMap<String, String>)> {
+        let expected = signature(&snapshot["graph"]);
+        if cache["signature"] != expected {
+            return None;
+        }
+        let mut saved: Definition = serde_json::from_value(cache["definition"].clone()).ok()?;
+        let bindings = serde_json::from_value(cache["bindings"].clone()).ok()?;
+        // Equal Gain values and identical endpoints can hide a stale mute
+        // target. Check identities independently of the rendered graph.
+        if let Some(ids) = cache.get("applied_ids") {
+            let ids = ids.as_array()?;
+            if ids.len() != list(&snapshot["routes"]).len()
+                || ids
+                    .iter()
+                    .enumerate()
+                    .any(|(i, id)| !id.is_string() || *id != snapshot["routes"][i]["id"])
+            {
+                return None;
+            }
+        }
+        if let Some(ids) = cache.get("import_ids") {
+            for (i, id) in ids.as_array()?.iter().enumerate() {
+                if !id.is_string() || *id != snapshot["routes"][i]["id"] {
+                    return None;
+                }
+            }
+        }
+        if cache.get("import_ids").is_none() || cache.get("applied_ids").is_none() {
+            // Older caches have no identities for newly generated edges. Only an unambiguous pair
+            // can be restored without knowing the original route order.
+            let mut pairs = std::collections::BTreeSet::new();
+            for row in list(&snapshot["routes"]) {
+                if !pairs.insert((row["from"].as_str()?, row["to"].as_str()?)) {
+                    return None;
+                }
+            }
+        }
+        let mut assignments = BTreeMap::new();
+        let compiled =
+            Self::compile_graph(&saved, &bindings, snapshot, Some(&mut assignments)).ok()?;
+        if signature(&compiled) != expected {
+            return None;
+        }
+        // Keep the layout and shared Gain nodes, but give each generated
+        // cable the same stable identity it would get on a fresh import.
+        // Editor::insert preserves this downstream ID across later edits.
+        if !assignments.is_empty() {
+            let mut ids = std::collections::BTreeSet::new();
+            for edge in &mut saved.edges {
+                if let Some(index) = assignments.remove(&edge.id) {
+                    edge.id = format!("route_{index}");
+                }
+                if !ids.insert(&edge.id) {
+                    return None;
+                }
+            }
+            if !assignments.is_empty()
+                || signature(&Self::compile_graph(&saved, &bindings, snapshot, None).ok()?)
+                    != expected
+            {
+                return None;
+            }
+        }
+        Some((saved, bindings))
+    }
     fn remember(&self, d: &Definition) {
         if let Some(path) = cache_path(&self.proposed)
             && let Some(dir) = path.parent()
             && std::fs::create_dir_all(dir).is_ok()
         {
             let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
-            let bindings: BTreeMap<_, _> = self
-                .bindings
-                .iter()
-                .filter(|(k, _)| {
-                    d.inputs.iter().any(|p| **k == format!("$in:{}", p.id))
-                        || d.outputs.iter().any(|p| **k == format!("$out:{}", p.id))
-                })
-                .collect();
-            let value =
-                json!({"definition":d,"bindings":bindings,"signature":signature(&self.proposed)});
+            let value = self.cache_value(d);
             if std::fs::write(&tmp, value.to_string()).is_ok() {
                 let _ = std::fs::rename(tmp, path);
             }
         }
     }
     fn compile(&self, d: &Definition) -> Result<Value, String> {
-        let (mut rows, outputs) = patch_graph::export(d, &self.bindings, &self.snapshot)?;
-        let mut g = self.snapshot["graph"].clone();
+        Self::compile_graph(d, &self.bindings, &self.snapshot, None)
+    }
+    fn compile_graph(
+        d: &Definition,
+        bindings: &BTreeMap<String, String>,
+        snapshot: &Value,
+        restoring: Option<&mut BTreeMap<String, usize>>,
+    ) -> Result<Value, String> {
+        let (mut rows, outputs) = patch_graph::export_checked(d, bindings, snapshot, restoring)?;
+        let mut g = snapshot["graph"].clone();
         for (i, row) in rows.iter_mut().enumerate() {
             if row["composite"]["ref"].is_object() {
-                let pos = list(&self.snapshot["routes"])
+                let pos = list(&snapshot["routes"])
                     .iter()
                     .position(|r| r["id"] == row["id"])
                     .unwrap_or(i);
-                row["composite"] = self.snapshot["graph"]["routes"][pos]["composite"].clone();
+                row["composite"] = snapshot["graph"]["routes"][pos]["composite"].clone();
             }
         }
         g["routes"] = json!(rows);
@@ -118,11 +205,7 @@ impl Dashboard {
         };
         if let Some(file) = cache_path(&snapshot["graph"]).and_then(|p| std::fs::read(p).ok())
             && let Ok(cache) = serde_json::from_slice::<Value>(&file)
-            && cache["signature"] == signature(&snapshot["graph"])
-            && let Ok(saved) = serde_json::from_value::<Definition>(cache["definition"].clone())
-            && let Ok(map) =
-                serde_json::from_value::<BTreeMap<String, String>>(cache["bindings"].clone())
-            && patch_graph::export(&saved, &map, &snapshot).is_ok()
+            && let Some((saved, map)) = LivePatch::restore(&cache, &snapshot)
         {
             d = saved;
             bindings = map;
@@ -251,7 +334,7 @@ impl Dashboard {
                         {
                             s.menu = Some(s.menu(&v["request"]));
                         } else {
-                            crate::failure::report(None, "配線が変更されました。");
+                            crate::failure::report(None, "ルーティングが変更されました。");
                         }
                     } else if list(&s.menu(&json!({"op":"picker"}))["items"]).is_empty() {
                         crate::failure::report(None, "登録済みの複合デバイスがありません。");
@@ -413,13 +496,22 @@ impl Dashboard {
                     let state = s.publication(n);
                     let ports = list(&state["ports"]);
                     let on = state["published"] == true;
-                    for i in 0..ports.len().max(1) {
-                        let title = if ports.len() > 1 {
-                            format!("他のアプリに公開（{}）", strval(&ports[i]))
-                        } else {
-                            "他のアプリに公開".into()
-                        };
-                        items.insert((1+i).min(items.len()),json!({"title":title,"op":format!("publish:{i}"),"enabled":true,"checked":on}));
+                    if state["uid"].is_string() {
+                        items.insert(1.min(items.len()),json!({"title":"他のアプリに公開","op":"publish:0:0","enabled":true,"checked":on}));
+                    } else {
+                        let mut pos = 1.min(items.len());
+                        for (i, port) in ports.iter().enumerate() {
+                            let suffix = if ports.len() > 1 {
+                                format!("（{}）", strval(port))
+                            } else {
+                                String::new()
+                            };
+                            for (channels, kind) in [(1, "モノラル"), (2, "ステレオ")] {
+                                let title = format!("{kind}の仮想入力を作成して公開{suffix}");
+                                items.insert(pos,json!({"title":title,"op":format!("publish:{i}:{channels}"),"enabled":true}));
+                                pos += 1;
+                            }
+                        }
                     }
                     menu["target"]["publication"] = state;
                     menu["target"]["revision"] = self.state.status["revision"].clone();
@@ -439,7 +531,7 @@ impl Dashboard {
                 }
                 s.menu = Some(menu);
                 cx.notify();
-                return true;
+                true
             }
             _ => false,
         }
@@ -452,7 +544,7 @@ impl Dashboard {
         cx: &mut Context<Self>,
     ) {
         let Some(s) = self.internal.as_ref().filter(|s| s.inline()) else {
-            crate::failure::report(None, "先に配線の下書きを確定してください。");
+            crate::failure::report(None, "先にルーティングの下書きを確定してください。");
             return;
         };
         if kind == "nested" {
@@ -505,7 +597,7 @@ impl Dashboard {
                         .find(|(k, v)| k.starts_with(side) && *v == handle)
                         .map(|(k, _)| k.clone())
                     else {
-                        crate::failure::report(None, "機器の接続先を特定できません。");
+                        crate::failure::report(None, "デバイスの接続先を特定できません。");
                         return true;
                     };
                     let ports = if side == "$in" {
@@ -546,12 +638,12 @@ impl Dashboard {
             .internal
             .as_ref()
             .filter(|s| s.inline())
-            .ok_or("配線図を開いてください。")?;
+            .ok_or("パッチベイを開いてください。")?;
         let t = &e["selection"];
         let root = s.edit.root();
         let digest = audiorouter::library::digest(&json!(root).to_string());
         if t["revision"] != self.state.status["revision"] || t["digest"] != digest {
-            return Err("配線が変更されました。再選択してください。".into());
+            return Err("ルーティングが変更されました。再選択してください。".into());
         }
         let name = strval(&e["name"]).trim();
         if !(1..=64).contains(&name.len())
@@ -629,7 +721,7 @@ fn portable_device(
             }
         }
         if pins.is_empty() {
-            return Err("配線のあるデバイスを選択してください。".into());
+            return Err("接続済みのデバイスを選択してください。".into());
         }
         // Koe is a single processor even though its legacy HAL card has two sides.
         let mut effect = None;
@@ -795,7 +887,7 @@ impl Dashboard {
             .internal
             .as_ref()
             .filter(|s| s.inline())
-            .ok_or("通常の配線図で設定してください。")?;
+            .ok_or("通常のパッチベイで設定してください。")?;
         let p = s.live.as_ref().unwrap();
         if p.pending || p.rev != self.state.status["revision"] || self.live.busy() {
             return Err("変更の適用後にお試しください。".into());
@@ -811,21 +903,27 @@ impl Dashboard {
             if !on {
                 return Err("公開先がありません。".into());
             }
+            let channels = v["channels"]
+                .as_u64()
+                .filter(|n| matches!(n, 1 | 2))
+                .ok_or("チャンネル数を選んでください。")?;
             let mut copy = Editor::new_patch(s.edit.root().clone());
             let outlet = (1..)
                 .map(|i| format!("public{i}"))
                 .find(|id| !p.bindings.contains_key(&format!("$out:{id}")))
                 .unwrap();
-            copy.action(&json!({"op":"device","side":"$out","port":{"id":outlet,"channels":1}}))?;
+            copy.action(
+                &json!({"op":"device","side":"$out","port":{"id":outlet,"channels":channels}}),
+            )?;
             copy.action(&json!({"op":"connect","from":[row["node"],port],"to":["$out",outlet]}))?;
             let mut bindings = p.bindings.clone();
             bindings.insert(format!("$out:{outlet}"), "id:pending".into());
             patch_graph::export(copy.root(), &bindings, &p.snapshot)
-                .map_err(|e| format!("入力と出力の配線を確認してください。{e}"))?;
+                .map_err(|e| format!("入力と出力のルーティングを確認してください。{e}"))?;
             let digest = audiorouter::library::digest(&json!([row["revision"], p.rev]).to_string());
             let id = format!("arfx_{}", &digest.trim_start_matches("sha256:")[..20]);
             let name = format!("AudioRouter · {}", strval(&row["name"]));
-            args["create"] = json!({"id":id,"name":name,"channels":1,"input_only":true,"published":false,"low_latency":true});
+            args["create"] = json!({"id":id,"name":name,"channels":channels,"input_only":true,"published":false});
             args["graph"] = json!(copy.root());
             args["bindings"] = json!(bindings);
             args["outlet"] = json!(format!("$out:{outlet}"));
@@ -872,7 +970,7 @@ pub(crate) fn publish(
                 .iter()
                 .any(|k| now["data"]["snapshot"][*k] != p.snapshot[*k])
         {
-            return Err("配線が変更されました。再度お試しください。".into());
+            return Err("ルーティングが変更されました。再度お試しください。".into());
         }
         call(
             "graph.apply",
@@ -891,5 +989,611 @@ pub(crate) fn publish(
     };
     p.remember(&d);
     call("virtual.update", set(v), applied["revision"].clone())
-        .map_err(|e| format!("配線は完了しましたが端子は非公開です。{e}"))
+        .map_err(|e| format!("接続は完了しましたが端子は非公開です。{e}"))
+}
+
+#[cfg(test)]
+mod cache_tests {
+    use super::*;
+    use audiorouter::composite::Node;
+
+    fn parallel_gains() -> (Editor, LivePatch) {
+        let rows = json!([
+            {"id":"a","from":"src","to":"dst","from_channels":[1,1],"to_channels":[1,2],
+             "mute":true,"nodes":[Node::gain("trim",-3.)],"bindings":{"nodes":{"trim":"a_db"}}},
+            {"id":"b","from":"src","to":"dst","from_channels":[2,2],"to_channels":[1,2],
+             "mute":false,"nodes":[Node::gain("trim",-4.)],"bindings":{"nodes":{"trim":"b_db"}}},
+            {"id":"c","from":"oth","to":"tap","from_channels":[1,1],"to_channels":[1,2],"mute":false}
+        ]);
+        let snapshot = json!({"routes":rows,"graph":{"routes":rows}});
+        let (d, bindings) = patch_graph::import(&snapshot).unwrap();
+        (
+            Editor::new_patch(d),
+            LivePatch {
+                snapshot,
+                bindings,
+                ..Default::default()
+            },
+        )
+    }
+
+    fn applied(p: &mut LivePatch, e: &Editor) -> Editor {
+        p.proposed = p.compile(e.root()).unwrap();
+        let next = json!({"routes":p.proposed["routes"],"graph":p.proposed});
+        let (saved, bindings) = LivePatch::restore(&p.cache_value(e.root()), &next).unwrap();
+        p.bindings = bindings;
+        p.snapshot = next;
+        assert_eq!(p.compile(&saved).unwrap(), p.proposed);
+        Editor::new_patch(saved)
+    }
+
+    #[::core::prelude::v1::test]
+    fn gain_inserted_into_a_pending_tap_inherits_the_selected_channels() {
+        for edge in ["device_1_0", "route_1"] {
+            for tap_first in [false, true] {
+                for depth in [1, 3] {
+                    let (mut e, mut p) = parallel_gains();
+                    e.action(&json!({"op":"add","kind":"gain"})).unwrap();
+                    let connect = json!({"op":"connect","from":"gain1","to":["$out","p2"]});
+                    let insert = json!({"op":"insert","existing":"gain1","edge":edge});
+                    if tap_first {
+                        e.action(&connect).unwrap();
+                        assert!(p.compile(e.root()).is_err());
+                        assert!(
+                            e.insertion_candidates(edge, &Value::Null)
+                                .iter()
+                                .any(|(_, spec)| spec["existing"] == "gain1")
+                        );
+                        e.action(&insert).unwrap();
+                    } else {
+                        e.action(&insert).unwrap();
+                        e.action(&connect).unwrap();
+                    }
+                    for _ in 1..depth {
+                        let wire = e
+                            .root()
+                            .edges
+                            .iter()
+                            .find(|w| w.to[0] == "gain1")
+                            .unwrap()
+                            .id
+                            .clone();
+                        e.action(&json!({"op":"insert","kind":"gain","edge":wire}))
+                            .unwrap();
+                    }
+                    let mut draft = e.root().clone();
+                    draft.outputs.reverse();
+                    draft.edges.reverse();
+                    let reversed = p.compile(&draft).unwrap();
+                    let saved = applied(&mut p, &e);
+                    assert_eq!(p.proposed, reversed);
+                    assert_eq!(saved.root().nodes.len(), 2 + depth);
+                    assert_eq!(p.proposed["routes"][3]["from_channels"], json!([2, 2]));
+                    assert_eq!(p.proposed["routes"][0]["mute"], true);
+                    assert_eq!(p.proposed["routes"][1]["bindings"]["nodes"]["trim"], "b_db");
+                }
+            }
+        }
+    }
+
+    #[::core::prelude::v1::test]
+    fn new_gain_uses_the_input_width_only_when_no_route_constrains_it() {
+        let (mut e, p) = parallel_gains();
+        let tap = json!({"op":"connect","from":"gain1","to":["$out","p2"]});
+        e.action(&json!({"op":"add","kind":"gain"})).unwrap();
+        e.action(&tap).unwrap();
+        e.action(&json!({"op":"connect","from":["$in","p1"],"to":"gain1"}))
+            .unwrap();
+        assert_eq!(
+            p.compile(e.root()).unwrap()["routes"][3]["from_channels"],
+            json!([1, 2])
+        );
+
+        let (mut e, p) = parallel_gains();
+        e.action(&json!({"op":"insert","kind":"gain","edge":"device_0_0"}))
+            .unwrap();
+        e.action(&json!({"op":"disconnect","id":"device_1_0"}))
+            .unwrap();
+        e.action(&json!({"op":"connect","from":"gain1","to":"device_1_0"}))
+            .unwrap();
+        e.action(&tap).unwrap();
+        assert!(p.compile(e.root()).unwrap_err().contains("入力チャンネル"));
+    }
+
+    #[::core::prelude::v1::test]
+    fn reconnecting_a_gain_preserves_its_native_binding_after_repeated_insertions() {
+        for channels in [[1, 1], [2, 2], [2, 1], [1, 2]] {
+            let (_, mut p) = parallel_gains();
+            p.snapshot["routes"][1]["from_channels"] = json!(channels);
+            p.snapshot["graph"]["routes"] = p.snapshot["routes"].clone();
+            let (d, bindings) = patch_graph::import(&p.snapshot).unwrap();
+            p.bindings = bindings;
+            let mut e = Editor::new_patch(d);
+            for stage in 0..=3 {
+                let wire = e
+                    .root()
+                    .edges
+                    .iter()
+                    .find(|w| w.to[0] == "device_1_0")
+                    .unwrap()
+                    .clone();
+                e.action(&json!({"op":"disconnect","id":wire.id})).unwrap();
+                assert!(p.compile(e.root()).is_err());
+                e.action(&json!({"op":"connect","from":wire.from,"to":wire.to}))
+                    .unwrap();
+                assert_eq!(p.compile(e.root()).unwrap(), p.snapshot["graph"]);
+                if stage == 0 {
+                    e.action(&json!({"op":"connect","from":"device_1_0","to":["$out","p2"]}))
+                        .unwrap();
+                }
+                e.action(&json!({"op":"insert","edge":wire.id,"kind":"gain"}))
+                    .unwrap();
+                e = applied(&mut p, &e);
+                assert_eq!(p.proposed["routes"][0]["mute"], true);
+                assert_eq!(p.proposed["routes"][1]["bindings"]["nodes"]["trim"], "b_db");
+                for i in [1, 3] {
+                    assert_eq!(
+                        p.proposed["routes"][i]["nodes"][stage + 1],
+                        json!(Node::gain("trim", -4.))
+                    );
+                    assert_eq!(p.proposed["routes"][i]["from_channels"], json!(channels));
+                }
+            }
+        }
+    }
+
+    #[::core::prelude::v1::test]
+    fn reconnect_parallel_gain_pins_in_any_order() {
+        let (_, mut p) = parallel_gains();
+        let mut third = p.snapshot["routes"][0].clone();
+        third["id"] = json!("c");
+        third["nodes"] = json!([Node::gain("trim", -5.)]);
+        third["bindings"]["nodes"]["trim"] = json!("c_db");
+        third["from_channels"] = json!([2, 1]);
+        p.snapshot["routes"][2] = third;
+        p.snapshot["graph"]["routes"] = p.snapshot["routes"].clone();
+        let (d, bindings) = patch_graph::import(&p.snapshot).unwrap();
+        p.bindings = bindings;
+        let orders = [
+            [0, 1, 2],
+            [0, 2, 1],
+            [1, 0, 2],
+            [1, 2, 0],
+            [2, 0, 1],
+            [2, 1, 0],
+        ];
+        for sides in [1, 2, 3] {
+            for unplug in orders {
+                for plug in orders {
+                    let mut e = Editor::new_patch(d.clone());
+                    // Keep one input disconnected across both-side edits so
+                    // the live editor cannot apply an intermediate deletion.
+                    if sides == 3 {
+                        e.action(&json!({"op":"add","kind":"gain"})).unwrap();
+                        e.action(&json!({"op":"connect","from":"gain1","to":["$out","p1"]}))
+                            .unwrap();
+                    }
+                    let wires = |i| {
+                        d.edges.iter().filter(move |w| {
+                            (sides & 1 != 0 && w.id == format!("device_{i}_0"))
+                                || (sides & 2 != 0 && w.id == format!("route_{i}"))
+                        })
+                    };
+                    for wire in unplug.into_iter().flat_map(wires) {
+                        e.action(&json!({"op":"disconnect","id":wire.id})).unwrap();
+                    }
+                    for wire in plug.into_iter().flat_map(wires) {
+                        e.action(&json!({"op":"connect","from":wire.from,"to":wire.to}))
+                            .unwrap();
+                    }
+                    if sides == 3 {
+                        assert!(p.compile(e.root()).is_err());
+                        e.action(&json!({"op":"delete","id":"gain1"})).unwrap();
+                    }
+                    assert_eq!(p.compile(e.root()).unwrap(), p.snapshot["graph"]);
+                    let mut saved = applied(&mut p, &e);
+                    saved
+                        .action(&json!({"op":"insert","edge":"route_1","kind":"gain"}))
+                        .unwrap();
+                    let result = p.compile(saved.root()).unwrap();
+                    for i in [0, 2] {
+                        assert_eq!(result["routes"][i], p.snapshot["routes"][i]);
+                    }
+                    assert_eq!(result["routes"][1]["nodes"][1]["id"], "gain1");
+                }
+            }
+        }
+    }
+
+    #[::core::prelude::v1::test]
+    fn ambiguous_parallel_replacements_do_not_take_the_first_binding() {
+        let (mut e, p) = parallel_gains();
+        for i in [0, 1] {
+            e.action(&json!({"op":"disconnect","id":format!("route_{i}")}))
+                .unwrap();
+        }
+        for src in ["device_1_0", "trim"] {
+            e.action(&json!({"op":"add","kind":"gain"})).unwrap();
+            let id = e.root().nodes.last().unwrap().id.clone();
+            e.action(&json!({"op":"connect","from":src,"to":id}))
+                .unwrap();
+            e.action(&json!({"op":"connect","from":id,"to":["$out","p1"]}))
+                .unwrap();
+        }
+        assert!(p.compile(e.root()).unwrap_err().contains("平行"));
+    }
+
+    #[::core::prelude::v1::test]
+    fn moving_a_gain_to_another_output_preserves_only_its_channels() {
+        let (mut e, p) = parallel_gains();
+        e.action(&json!({"op":"disconnect","id":"route_1"}))
+            .unwrap();
+        e.action(&json!({"op":"connect","from":"device_1_0","to":["$out","p2"]}))
+            .unwrap();
+        let result = p.compile(e.root()).unwrap();
+        assert_eq!(result["routes"][0], p.snapshot["routes"][0]);
+        assert_eq!(result["routes"][1], p.snapshot["routes"][2]);
+        let moved = &result["routes"][2];
+        assert_eq!(moved["from_channels"], json!([2, 2]));
+        assert_eq!(moved["to"], "tap");
+        assert_eq!(moved["nodes"], p.snapshot["routes"][1]["nodes"]);
+        assert_ne!(moved["id"], "b");
+        assert_eq!(moved["bindings"], json!({}));
+    }
+
+    #[::core::prelude::v1::test]
+    fn changing_a_gain_source_does_not_steal_an_existing_route() {
+        let (_, mut p) = parallel_gains();
+        let mut other = p.snapshot["routes"][0].clone();
+        other["id"] = json!("other");
+        other["from"] = json!("oth");
+        p.snapshot["routes"]
+            .as_array_mut()
+            .unwrap()
+            .push(other.clone());
+        p.snapshot["graph"]["routes"] = p.snapshot["routes"].clone();
+        let (d, bindings) = patch_graph::import(&p.snapshot).unwrap();
+        p.bindings = bindings;
+        let mut e = Editor::new_patch(d);
+        e.action(&json!({"op":"disconnect","id":"device_1_0"}))
+            .unwrap();
+        e.action(&json!({"op":"connect","from":["$in","p2"],"to":"device_1_0"}))
+            .unwrap();
+        let out = p.compile(e.root()).unwrap();
+        assert_eq!(out["routes"][2], other);
+        let new = &out["routes"][3];
+        assert_eq!(new["from"], "oth");
+        assert_eq!(new["bindings"], json!({}));
+        assert_eq!(new["mute"], false);
+        assert_eq!(new["nodes"][0]["id"], "device_1_0");
+    }
+
+    #[::core::prelude::v1::test]
+    fn inserting_an_aliased_gain_into_its_namesake_is_ambiguous() {
+        let (mut e, p) = parallel_gains();
+        for id in ["route_1", "device_1_0"] {
+            e.action(&json!({"op":"disconnect","id":id})).unwrap();
+        }
+        e.action(&json!({"op":"insert","edge":"route_0","existing":"device_1_0"}))
+            .unwrap();
+        assert!(p.compile(e.root()).unwrap_err().contains("重複"));
+    }
+
+    #[::core::prelude::v1::test]
+    fn inserting_before_a_shared_aliased_gain_keeps_one_editable_chain() {
+        let (mut e, mut p) = parallel_gains();
+        e.action(&json!({"op":"connect","from":"device_1_0","to":["$out","p2"]}))
+            .unwrap();
+        e = applied(&mut p, &e);
+        for stage in 1..=3 {
+            let wire = e
+                .root()
+                .edges
+                .iter()
+                .find(|w| w.to[0] == "device_1_0")
+                .unwrap()
+                .id
+                .clone();
+            e.action(&json!({"op":"insert","edge":wire,"kind":"gain"}))
+                .unwrap();
+            e = applied(&mut p, &e);
+            assert_eq!(e.root().nodes.len(), 2 + stage);
+            for i in [1, 3] {
+                assert_eq!(p.proposed["routes"][i]["nodes"][stage]["id"], "trim");
+                assert_eq!(p.proposed["routes"][i]["from_channels"], json!([2, 2]));
+            }
+        }
+    }
+
+    #[::core::prelude::v1::test]
+    fn cached_gain_layout_survives_repeated_publication() {
+        let rows = json!([{"id":"mic","from":"mic","to":"bus","mute":false,"from_channels":[2,2],"to_channels":[1,2]}]);
+        let snapshot = json!({"routes":rows,"graph":{"routes":rows}});
+        let (d, bindings) = patch_graph::import(&snapshot).unwrap();
+        let mut editor = Editor::new_patch(d);
+        editor
+            .action(&json!({"op":"insert","edge":"route_0","kind":"gain"}))
+            .unwrap();
+        let mut d = editor.root().clone();
+        let mut p = LivePatch {
+            snapshot,
+            bindings,
+            ..Default::default()
+        };
+        for i in 0..=3 {
+            if i > 0 {
+                let id = format!("tap{i}");
+                d.outputs.push(Port {
+                    id: id.clone(),
+                    channels: 2,
+                });
+                p.bindings.insert(format!("$out:{id}"), id.clone());
+                d.edges.push(audiorouter::composite::Edge {
+                    id: id.clone(),
+                    from: d
+                        .edges
+                        .iter()
+                        .find(|e| e.id == "route_0")
+                        .unwrap()
+                        .from
+                        .clone(),
+                    to: ["$out".into(), id],
+                });
+            }
+            p.proposed = p.compile(&d).unwrap();
+            let next = json!({"routes":p.proposed["routes"],"graph":p.proposed});
+            assert!(
+                list(&next["routes"])
+                    .iter()
+                    .all(|r| r["from_channels"] == json!([2, 2]))
+            );
+            let mut cache = p.cache_value(&d);
+            if i == 0 {
+                cache.as_object_mut().unwrap().remove("import_ids");
+            }
+            let (saved, bindings) = LivePatch::restore(&cache, &next).unwrap();
+            if i > 0 {
+                d.edges.last_mut().unwrap().id = format!("route_{i}");
+            }
+            assert_eq!(saved, d);
+            assert_eq!(
+                p.proposed,
+                LivePatch::compile_graph(&saved, &bindings, &next, None).unwrap()
+            );
+            p.snapshot = next;
+            p.bindings = bindings;
+            d = saved;
+        }
+    }
+
+    #[::core::prelude::v1::test]
+    fn deleting_routes_preserves_shared_gain_ownership_and_later_taps() {
+        for gain in ["trim", "device_1_0"] {
+            for removed in [0, 1, 2, 3, 4] {
+                for depth in [0, 4] {
+                    let (mut e, mut p) = parallel_gains();
+                    let first = if gain == "trim" { "other_trim" } else { "trim" };
+                    if first != "trim" {
+                        p.snapshot["routes"][0]["nodes"][0]["id"] = json!(first);
+                        p.snapshot["routes"][0]["bindings"]["nodes"] = json!({(first):"a_db"});
+                        p.snapshot["graph"]["routes"] = p.snapshot["routes"].clone();
+                        e = Editor::new_patch(patch_graph::import(&p.snapshot).unwrap().0);
+                    }
+                    // Keep two taps so even removing the original owner leaves
+                    // one shared chain. The third output starts unconnected.
+                    let mut d = e.root().clone();
+                    d.outputs.push(Port {
+                        id: "p3".into(),
+                        channels: 2,
+                    });
+                    p.bindings.insert("$out:p3".into(), "tap2".into());
+                    e = Editor::new_patch(d);
+                    for output in ["p2", "p3"] {
+                        e.action(&json!({"op":"connect","from":gain,"to":["$out",output]}))
+                            .unwrap();
+                        e = applied(&mut p, &e);
+                    }
+                    for _ in 0..depth {
+                        let wire = e
+                            .root()
+                            .edges
+                            .iter()
+                            .find(|w| w.to[0] == gain)
+                            .unwrap()
+                            .id
+                            .clone();
+                        e.action(&json!({"op":"insert","kind":"gain","edge":wire}))
+                            .unwrap();
+                        e = applied(&mut p, &e);
+                    }
+                    let mut expected = p.snapshot["routes"].clone();
+                    expected.as_array_mut().unwrap().remove(removed);
+                    if removed == 0 {
+                        e.action(&json!({"op":"delete","id":first})).unwrap();
+                    } else {
+                        e.action(&json!({"op":"disconnect","id":format!("route_{removed}")}))
+                            .unwrap();
+                    }
+                    e = applied(&mut p, &e);
+                    assert_eq!(p.proposed["routes"], expected);
+                    assert_eq!(e.root().nodes.len(), depth + 2 - usize::from(removed == 0));
+                    e.action(&json!({"op":"set","id":gain,"key":"gain","value":-15}))
+                        .unwrap();
+                    for row in expected.as_array_mut().unwrap() {
+                        if row["from_channels"] == json!([2, 2]) {
+                            row["nodes"][depth]["gain_db"] = json!(-15.);
+                        }
+                    }
+                    e = applied(&mut p, &e);
+                    assert_eq!(p.proposed["routes"], expected);
+                    let mut d = e.root().clone();
+                    d.outputs.push(Port {
+                        id: "p4".into(),
+                        channels: 2,
+                    });
+                    p.bindings.insert("$out:p4".into(), "tap3".into());
+                    e = Editor::new_patch(d);
+                    e.action(&json!({"op":"connect","from":gain,"to":["$out","p4"]}))
+                        .unwrap();
+                    let _ = applied(&mut p, &e);
+                    let tap = &p.proposed["routes"][4];
+                    assert_eq!(tap["from_channels"], json!([2, 2]));
+                    assert_eq!(tap["nodes"][depth]["id"], "trim");
+                    assert_eq!(tap["nodes"][depth]["gain_db"], -15.);
+                }
+            }
+        }
+    }
+
+    #[::core::prelude::v1::test]
+    fn cached_parallel_edges_do_not_follow_compacted_indices() {
+        for equal in [false, true] {
+            let rows: Vec<_> = ["a", "b", "c"].iter().enumerate().map(|(i,id)| {
+                let node = if equal { Node::gain("trim",-10.) } else { Node::gain(id,-10.*i as f32) };
+                json!({"id":id,"from":"mic","to":"bus","mute":i==2,"from_channels":[1],"to_channels":[1],"nodes":[node]})
+            }).collect();
+            let snapshot = json!({"routes":rows,"graph":{"routes":rows}});
+            let (mut d, bindings) = patch_graph::import(&snapshot).unwrap();
+            let mut p = LivePatch {
+                snapshot,
+                bindings,
+                ..Default::default()
+            };
+            d.edges
+                .retain(|e| e.id != "route_0" && e.id != "device_0_0");
+            d.nodes.remove(0);
+            p.proposed = p.compile(&d).unwrap();
+            let next = json!({"routes":p.proposed["routes"],"graph":p.proposed});
+            assert_eq!(next["routes"], json!(&rows[1..]));
+            let mut invalid = p.cache_value(&d);
+            let (saved, bindings) = LivePatch::restore(&invalid, &next).unwrap();
+            assert_eq!(
+                LivePatch::compile_graph(&saved, &bindings, &next, None).unwrap(),
+                p.proposed
+            );
+            invalid["import_ids"] = json!(["a", "b", "c"]);
+            assert!(LivePatch::restore(&invalid, &next).is_none());
+            invalid.as_object_mut().unwrap().remove("import_ids");
+            assert!(LivePatch::restore(&invalid, &next).is_none());
+            let (fresh, bindings) = patch_graph::import(&next).unwrap();
+            let p = LivePatch {
+                snapshot: next.clone(),
+                bindings,
+                proposed: next["graph"].clone(),
+                ..Default::default()
+            };
+            let cache = p.cache_value(&fresh);
+            let (saved, _) = LivePatch::restore(&cache, &next).unwrap();
+            assert_eq!(saved, fresh);
+            assert_eq!(p.compile(&saved).unwrap(), p.proposed);
+            let mut stale = cache;
+            stale["definition"]["nodes"][0]["gain_db"] = json!(-42.);
+            assert!(LivePatch::restore(&stale, &next).is_none());
+        }
+    }
+    #[::core::prelude::v1::test]
+    fn generated_parallel_taps_keep_identity_after_reorder_insert_and_delete() {
+        for equal in [false, true] {
+            for removed in 0..3 {
+                let rows: Vec<_> = ["a", "b", "c", "bus"]
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, id)| {
+                        let channels = match (equal, i) {
+                            (false, 1) => [2, 2],
+                            (false, 2) => [2, 1],
+                            _ => [1, 1],
+                        };
+                        let gain = if equal {
+                            Node::gain("trim", -6.)
+                        } else {
+                            Node::gain(id, -3. * i as f32)
+                        };
+                        json!({
+                            "id":id, "from":if i==3 {"other"} else {"mic"}, "to":id,
+                            "mute":false, "from_channels":channels, "to_channels":[1,2], "nodes":[gain]
+                        })
+                    })
+                    .collect();
+                let snapshot = json!({"routes":rows,"graph":{"routes":rows}});
+                let (mut d, bindings) = patch_graph::import(&snapshot).unwrap();
+                let mut p = LivePatch {
+                    snapshot,
+                    bindings,
+                    ..Default::default()
+                };
+                let sources = if equal {
+                    ["trim", "device_1_0", "device_2_0"]
+                } else {
+                    ["a", "b", "c"]
+                };
+                for (i, src) in sources.iter().enumerate() {
+                    let mut edit = Editor::new_patch(d);
+                    edit.action(&json!({"op":"connect","from":src,"to":["$out","p4"]}))
+                        .unwrap();
+                    d = edit.root().clone();
+                    p.proposed = p.compile(&d).unwrap();
+                    let mut next = json!({"routes":p.proposed["routes"],"graph":p.proposed});
+                    assert_eq!(
+                        next["routes"][i + 4]["from_channels"],
+                        rows[i]["from_channels"]
+                    );
+                    // A mute change is independent of the saved canvas.
+                    next["routes"][i + 4]["mute"] = json!(i == 1);
+                    next["graph"]["routes"] = next["routes"].clone();
+                    let cache = p.cache_value(&d);
+                    (d, p.bindings) = LivePatch::restore(&cache, &next).unwrap();
+                    assert_eq!(d.nodes.len(), 4);
+                    if i == 2 {
+                        let mut legacy = cache.clone();
+                        legacy.as_object_mut().unwrap().remove("applied_ids");
+                        assert!(LivePatch::restore(&legacy, &next).is_none());
+                        let mut stale = cache;
+                        stale["applied_ids"].as_array_mut().unwrap().swap(4, 6);
+                        assert!(LivePatch::restore(&stale, &next).is_none());
+                    }
+                    p.snapshot = next;
+                    d.edges.reverse();
+                    assert_eq!(p.compile(&d).unwrap(), p.snapshot["graph"]);
+                }
+                let keep = 4 + (removed + 1) % 3;
+                let mut edit = Editor::new_patch(d);
+                edit.action(&json!({"op":"insert","kind":"gain","edge":format!("route_{keep}")}))
+                    .unwrap();
+                edit.action(&json!({"op":"set","id":"gain1","key":"gain","value":-15}))
+                    .unwrap();
+                p.proposed = p.compile(edit.root()).unwrap();
+                let mut expected = p.snapshot["routes"].clone();
+                expected[keep]["nodes"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(json!(Node::gain("gain1", -15.)));
+                assert_eq!(p.proposed["routes"], expected);
+                let next = json!({"routes":expected,"graph":p.proposed});
+                let (saved, bindings) =
+                    LivePatch::restore(&p.cache_value(edit.root()), &next).unwrap();
+                p.snapshot = next;
+                p.bindings = bindings;
+                let mut edit = Editor::new_patch(saved);
+                edit.action(&json!({"op":"disconnect","id":format!("route_{}",removed+4)}))
+                    .unwrap();
+                p.proposed = p.compile(edit.root()).unwrap();
+                expected.as_array_mut().unwrap().remove(removed + 4);
+                assert_eq!(p.proposed["routes"], expected);
+                let next = json!({"routes":expected,"graph":p.proposed});
+                let (restored, bindings) =
+                    LivePatch::restore(&p.cache_value(edit.root()), &next).unwrap();
+                assert_eq!(restored.nodes.len(), edit.root().nodes.len());
+                assert_eq!(
+                    LivePatch::compile_graph(&restored, &bindings, &next, None).unwrap(),
+                    p.proposed
+                );
+                let (fresh, bindings) = patch_graph::import(&next).unwrap();
+                assert_eq!(
+                    LivePatch::compile_graph(&fresh, &bindings, &next, None).unwrap(),
+                    p.proposed
+                );
+            }
+        }
+    }
 }

@@ -94,7 +94,7 @@ mod tests {
         assert!(!builtin_mix("Koe_UID", crate::virtual_devices::BUNDLE_ID));
         assert!(builtin_mix(uid, crate::virtual_devices::BUNDLE_ID));
         let old = "dev.amas.audiorouter.0123456789abcdef0123456789abcdef";
-        assert!(builtin_mix(old, crate::virtual_devices::BUNDLE_ID));
+        assert!(!builtin_mix(old, crate::virtual_devices::BUNDLE_ID));
         assert!(!builtin_mix(old, "dev.amas.audiorouter.driver"));
     }
 }

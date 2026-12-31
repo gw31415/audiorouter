@@ -9,35 +9,21 @@ and the service. This puts config and state in separate subdirectories.
 ## Adjust the current preset
 
 Follow the [quick start](../guide/quick-start.md) to initialize the service.
-The starter rule selects the named preset `desk` even when no microphone
-is present. Inspect its generated controls and current values before editing.
+A new configuration starts empty. Add a preset in `presets/` and select it with
+`audiorouter preset apply ID`. Inspect the available parameters with
+`audiorouter param list --json`. Use **別名で保存…** or
+`audiorouter scene save night` to save the current parameters.
+Select the saved scene with `audiorouter scene apply night`.
 
-```sh
-audiorouter selection show --json
-audiorouter param list --json
-audiorouter preset form voice --set pitch=2 --json
+For automatic selection at launch and on device changes, edit `main.luau`.
+
+```lua
+return { select = function(ctx) return ctx:scene("night") end }
 ```
 
-A form preview has no effect on audio. Each field has its own ID, type,
-value and source. Use option IDs for writes. For example, after choosing
-a microphone ID from the input options, update the selected `desk` preset.
+A preset marked `scene_only = true` is available through its named scenes.
+Select the scene by ID even if there is only one.
 
-```sh
-audiorouter param set "input_device=$INPUT_ID" output_device=@auto
-audiorouter scene save desk --overwrite
-```
-
-This corresponds to changing **入力** and **出力** in the dashboard, then
-choosing **上書き保存…**. The dashboard lists named copies alongside
-their source presets. The CLI calls a named copy a scene. To make a new
-one, use **別名で保存…** or `scene save night`, then select it with
-`scene apply night`. Applying a scene can start audio immediately.
-
-In the supplied presets, `@none` leaves input unassigned. `@auto` follows
-the chosen microphone's verified headphone output or a uniquely paired
-hardware endpoint. A separate explicit output takes precedence even when
-disconnected. The `voice` preset can keep sending to Koe without the
-headphone return. Adjust Pitch and Formant in the Koe panel and levels on Gain cards.
 
 ## Source and state
 
@@ -47,21 +33,20 @@ headphone return. Adjust Pitch and Formant in the Koe panel and levels on Gain c
 - `presets/<id>.luau` defines a dynamic preset. A static
   `presets/<id>.toml` can specify a `[graph]` including `[[graph.routes]]`.
   For a static copy send `preset.create` with `id` and `graph`.
-- `scenes/<id>.toml` contains `preset = "voice"`, `version = 1` and a
-  `[params]` table. Saving a scene leaves the current selection and startup
-  choice unchanged. Use `--overwrite` to update an existing scene.
-- `devices.toml` can define a `[roles]` table. Local `role bind` overrides
-  those entries. The starter presets use `headset_mic` and `headset_out`
-  as optional defaults. Scene values and live assignments take precedence.
-  Other presets can choose their own defaults and field names.
-  `virtual.toml` can contain `[[virtual_devices]]`.
+- `scenes/<id>.toml` uses `version = 4`, `preset = "voice"`, a `[params]` table
+  and a `[required_output_fx]` table. Leave the latter empty when there are
+  no output effects. Use `scene save` to record the instance ID and exact
+  source reference of each output effect. Disconnected outputs retain these
+  references until they return. Saving leaves the selection rule unchanged.
+  Use `--overwrite` to update an existing scene.
+- `virtual.toml` can contain `[[virtual_devices]]`.
 - `dashboard.luau` overrides the bundled dashboard. Inspect its definition
   with `audiorouter view get dashboard --source --json` and its evaluated
   tree with `audiorouter view tree --json`.
 
 Deleting an unused preset with `preset delete ID` or the dashboard removes it
-from the catalog immediately. Presets in use by a scene, the current selection,
-or the startup setting must be unlinked first. Direct source file edits remain
+from the catalog immediately. Unlink references from scenes and the
+selection rule first. Direct source file edits remain
 pending until `config reload`.
 Use `config check` to validate and `config plan` to inspect the proposed
 changes. `config test --inventory FILE --json` evaluates the candidate
@@ -78,7 +63,24 @@ device evaluates the accepted sources again. Live parameters are scoped to
 the scene or preset, can be discarded with `live reset`, and do not survive
 a restart. Replacing a scene or changing its source preset clears affected
 live overrides. Unrelated live changes remain. Use `selection auto` to resume automatic selection immediately.
-Use `startup set auto` for future launches.
+Applied, unsaved wiring linked to a preset or scene follows that selection
+across automatic switches, even when no selection is available temporarily.
+Each selection uses its own wiring. Explicit selection (including `selection auto`),
+configuration activation, switching to a standalone graph, and restart discard
+these edits. Deleting, renaming or overwriting a scene retires its own edit.
+The service reevaluates `main.luau` on every launch.
+
+Preview edits to `virtual.toml` with `virtual plan` and publish the reviewed
+changes with `virtual publish`. Use `config diff` to inspect pending changes.
+Checks, simulation, planning, reload and rollback require matching published
+devices. Checks evaluate the automatic selection and selectable presets
+and scenes, including those not currently active. Disabled entries still
+undergo structural checks, including saved FX references. Their build
+functions run only when the catalog makes the entry available. Test each
+hardware-dependent branch with a matching inventory. Unknown saved
+parameters and route-level `gain_db` are errors. Put Gain devices in
+`nodes` using a dense list such as `{g:gain("trim", -12)}`. Named keys
+and gaps in the list are errors.
 
 ## Saving edited processor routes
 
@@ -86,38 +88,35 @@ With a processor preset active, apply pending wiring before running
 `audiorouter scene save desk_mix`. This saves the applied engine settings
 and routes alongside the parameters. Pending routes are excluded.
 `audiorouter scene apply desk_mix` runs the original preset first. The
-service restores the routes only when its device aliases, roles, route
-structure and processor bindings still match. Selecting the preset
-directly returns to its own routing.
+service restores unambiguous connections whose endpoints and channels
+still match. A missing output suspends the affected branch. The stored
+patch remains available when the device returns.
 
-The optional `[overlay]` table contains a generated `base` fingerprint,
+When only Gain chains change on a Luau preset, the service can save a
+separate `[overlay.gains.<route_id>]` entry for each edited connection.
+The preset still chooses devices, channels and mute values. A microphone
+switch can therefore change the channel map while keeping the Gain chain
+on the same logical connection. Bound Gain nodes that remain in the chain
+follow their parameters. A missing branch suspends its edit until it returns.
+The service rejects a changed endpoint, a reassigned route ID on the same
+cable, or a mismatch in the original Gain chain or its bindings.
+
+To restore one preset chain, remove its entire entry under `overlay.gains`,
+including nested tables. An empty `nodes` list explicitly removes the chain.
+To discard all Gain edits, remove the entire Gain-only overlay. Review
+`config plan` before `config reload`. Keep Gain-only entries separate from
+other overlay formats. An engine-only change can use `[overlay.engine]` alone.
+
+A full wiring overlay contains a generated `base` fingerprint,
 `[overlay.engine]`, a device-name to boolean `[overlay.limiters]` table and
-`[[overlay.routes]]` entries. Edit channels or
+`[[overlay.routes]]` entries. Keep each generated `route_id` with its
+original cable. It identifies the preset bindings when parallel cables
+share the same endpoints. Additional cables use `manual = true`. Edit channels or
 unbound levels there, then review `config plan` before `config reload`.
 Bound gain and mute values follow the preset parameters. The scene cannot
-supply its own processor lease or role mapping. Keep the managed
-send and use exact `id:` references for additional endpoints. Additional
-physical outputs must be verified headphones.
-
-If the preset topology changes or an added physical output becomes unsafe,
-the scene suspends its routes and retries on inventory changes. Inspect
-`data.snapshot.reason` in `status --json`. For intentional changes to the
-preset topology, reapply the preset, edit its wiring and save the scene
-again. Routes waiting for missing devices can resume on reconnection.
-
-## Assigning device roles
-
-Open 「設定」 → 「機器の役割」. Choose an existing role or enter a new key
-such as `headset_mic`. Choose a device and confirm its ID. The local
-override persists in the service's accepted state across restarts. It
-leaves `devices.toml` unchanged. 「上書きを解除」 restores the file value,
-or leaves the role unset if there is none. Disconnected IDs stay listed.
-A matching display name does not replace a missing ID.
-
-A role affects only presets that reference it. If a preset uses the role
-as a default, a live or saved device selection takes priority. Changing
-a role used directly in routing or automatic selection can immediately
-change the active output. Review the confirmation before applying it.
+supply its own processor lease. Use exact `id:` references for additional
+endpoints. Extra physical outputs must be verified headphones. Use Gain
+devices for level adjustments and the cable mute for silence.
 
 ## Editing additional parameters
 
@@ -128,7 +127,7 @@ preset’s parameter IDs, including hidden fields.
 
 Adjust pitch and formant on the Koe node. These changes are temporary.
 「一時的な変更を取り消す…」 discards live parameter changes across the
-preset. To discard only the starter preset’s voice adjustments, run
+preset. To discard only the example voice preset’s adjustments, run
 `audiorouter processor reset voice_fx`. Use 「別名で保存…」 or
 「上書き保存…」 to save current values, including voice settings,
 along with the applied wiring.
@@ -202,7 +201,7 @@ Channels are one-based pairs. The graph and form share the binding for
 Supported types are number, integer, boolean, string, enum, multiselect, device and matrix.
 A device holds an endpoint ID. Optional `direction` (input or output) and
 `channels` (minimum count) filter the available choices. Disconnected
-saved IDs stay selected with `unavailable=true`. New assignments must
+saved IDs stay selected with `unavailable=true`. New selections must
 match an available option. `accept(d)` filters inventory candidates.
 `choices` adds named options with IDs beginning with `@`. It can be a list
 or a function of `(ctx, p)`, for example to label the current automatic
@@ -278,7 +277,7 @@ setting and resumes its own setting when switched back to physical hardware.
 `virtual.toml` to the driver. The commands `virtual create stream --name
 Stream --channels 2`, `virtual update stream --name Broadcast` and
 `virtual remove stream` update the file as well. Use `driver status` to
-inspect availability. You can bind published endpoints to roles.
+inspect availability. You can assign published endpoints to I/O names.
 
 ### Using a published device in a preset
 
@@ -343,16 +342,17 @@ or the [dashboard](../guide/dashboard.md#app-audio-inputs). Each input has
 two channels at 48 kHz and no output channels. AppCapture keeps the selected
 applications per device. A scene stores wiring and parameter values.
 
-For example, bind the role `music` to the input **アプリ音声** in
-**設定 → 一般 → 機器の役割…**. Publish a stereo mix with ID `stream`
+Find the **アプリ音声** input with `audiorouter device list --json`
+and use its ID for `appID` below. Publish a stereo mix with ID `stream`
 and display name **AU WET**. Inside a preset's build function, add these
 routes to a graph with an existing Koe processor `fx`.
 
 ```lua
 local mix = g:virtual("stream")
 g:route("voice", fx.capture, mix, {channels = {{1, 1}, {1, 2}}})
-if ctx.roles.music then
-    g:route("music", ctx:input("music"), mix, {
+local appID = "REPLACE_WITH_APP_INPUT_ID"
+if ctx:available(appID, "input") and ctx:channels(appID, "input") >= 2 then
+    g:route("music", ctx:input("music", appID), mix, {
         channels = {{1, 1}, {2, 2}}, nodes = {g:gain("trim", -6)}, mute = false,
     })
 end
@@ -365,8 +365,8 @@ Applying a preset or opening device settings can immediately restore
 selected audio to an enabled route or direct reader. Muting one route leaves direct listeners and
 other routes unaffected.
 
-Renaming an input preserves its device ID. A same-name replacement needs
-a new role assignment. AppCapture excludes selected players and helpers
+Renaming an input preserves its device ID. If you recreate an input with
+the same name, update the preset with its new ID. AppCapture excludes selected players and helpers
 whose input use would create a feedback loop. For example, a player
 reading **AU WET** cannot join an input routed into that mix. It can
 still join an independent input. Check which devices the player reads. Third-party

@@ -1,13 +1,13 @@
 [package]
 name = "audiorouter-dashboard"
-version = "0.17.0"
+version = "0.18.0"
 edition = "2024"
 description = "Native GPUI dashboard for audiorouter"
 license = "Apache-2.0"
 repository = "https://github.com/gw31415/audiorouter"
 
 [dependencies]
-audiorouter = { path = "../..", version = "=0.17.0" }
+audiorouter = { path = "../..", version = "=0.18.0" }
 gpui = "=0.2.2"
 serde_json = "1"
 unicode-segmentation = "1"

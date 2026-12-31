@@ -5,7 +5,7 @@ use super::*;
 fn inventory(devices: &Value, visible: impl Fn(&str) -> bool) -> Value {
     let mut rows = BTreeMap::new();
     let mut kinds =
-        vec![json!({"key":["","connected"],"title":"接続済みの機器","source":"システム"})];
+        vec![json!({"key":["","connected"],"title":"接続済みのデバイス","source":"システム"})];
     for d in list(&devices["all"]) {
         let key = view::group::key(d);
         let uid = strval(&d["uid"]);
@@ -13,7 +13,7 @@ fn inventory(devices: &Value, visible: impl Fn(&str) -> bool) -> Value {
             continue;
         }
         let id = format!("device:{key}");
-        let row=rows.entry(uid).or_insert_with(||json!({"uid":uid,"pin":id,"name":d["name"],"key":["","connected"],"title":if d["physical"]==true{"物理機器"}else{"接続済みの機器"},"source":"システム","status":"接続済み","shown":visible(&id),"inputs":0,"outputs":0}));
+        let row=rows.entry(uid).or_insert_with(||json!({"uid":uid,"pin":id,"name":d["name"],"key":["","connected"],"title":if d["physical"]==true{"物理デバイス"}else{"接続済みのデバイス"},"source":"システム","status":"接続済み","shown":visible(&id),"inputs":0,"outputs":0}));
         for (field, prop) in [
             ("inputs", "maxInputChannels"),
             ("outputs", "maxOutputChannels"),
@@ -81,7 +81,7 @@ fn inventory(devices: &Value, visible: impl Fn(&str) -> bool) -> Value {
             } else if !notice.is_empty() {
                 notice.as_str()
             } else if !list(&p["devices"]).iter().any(|d| d["kind"] == k["id"]) {
-                "登録済みの機器はありません。"
+                "登録済みのデバイスはありません。"
             } else {
                 ""
             });
@@ -184,7 +184,7 @@ fn inventory(devices: &Value, visible: impl Fn(&str) -> bool) -> Value {
             }
         }
     }
-    kinds.push(json!({"key":["","offline"],"title":"未接続の機器","source":"名前で仮置き","offline":true,"createFields":[{"key":"name","title":"名前","type":"text","required":true,"maxBytes":512}]}));
+    kinds.push(json!({"key":["","offline"],"title":"未接続のデバイス","source":"名前で仮置き","offline":true,"createFields":[{"key":"name","title":"名前","type":"text","required":true,"maxBytes":512}]}));
     let mut counts = BTreeMap::new();
     for row in rows.values() {
         *counts
@@ -254,8 +254,7 @@ impl Dashboard {
         }
         let controls =
             view::device_edit::manager_controls(self.data(), &self.state.devices, key, &links);
-        let editable =
-            !list(&controls["editors"]).is_empty() || controls["limiter"]["enabled"] == true;
+        let editable = controls["limiter"]["enabled"] == true;
         let mut row =
             json!({"uid":key,"key":["","connected"],"name":card.title,"hasSettings":editable});
         if editable {
@@ -322,7 +321,7 @@ impl Dashboard {
                 .into_iter()
                 .filter_map(Device::processing)
             {
-                let mut kind = json!({"key":["local",class.kind],"source":"AudioRouter","title":class.title,"id":class.kind,"node":true,"device":class.descriptor(),"createFields":[],"notice":if class.kind=="nested"{"登録済みの複合デバイスを選びます。"}else{"端子をドラッグして配線できます。"}});
+                let mut kind = json!({"key":["local",class.kind],"source":"AudioRouter","title":class.title,"id":class.kind,"node":true,"device":class.descriptor(),"createFields":[],"notice":if class.kind=="nested"{"登録済みの複合デバイスを選びます。"}else{"端子をドラッグして接続できます。"}});
                 if class.kind != "mix" {
                     kind["create"] = json!("processing");
                     kind["createFields"] = json!([{"key":"name","type":"text","title":"名前","required":false,"maxBytes":127,"placeholder":"空欄の場合は自動で命名"}]);
@@ -357,11 +356,11 @@ impl Dashboard {
                 ])
                 .to_string();
                 let editor = if class.settings().contains(&"patchbay") {
-                    "内部配線を開く"
+                    "内部ルーティングを開く"
                 } else if class.settings().contains(&"parameters") {
                     "設定を開く…"
                 } else {
-                    "配線図で表示"
+                    "パッチベイで表示"
                 };
                 catalog["rows"].as_array_mut().unwrap().push(json!({"uid":uid,"pin":uid,"node":n.id,"name":name,"shown":true,"key":["local",class.kind],"source":"AudioRouter","title":class.title,"hasSettings":true,"status":n.id,"device":class.descriptor(),"editor":editor,"publication":publication,"values":values,"parameters":fields,"revision":revision,"renameOp":"node.rename","nameBytes":127,"busy":false}));
             }
@@ -379,109 +378,11 @@ impl Dashboard {
                         .any(|v| v["publication"]["published"] == true);
                     let class = Device::processing("nested").unwrap().visibility(public);
                     let revision = json!([scope, members, name, public]).to_string();
-                    catalog["rows"].as_array_mut().unwrap().push(json!({"uid":uid,"pin":uid,"node":uid,"name":name,"shown":true,"key":["local",class.kind],"source":"AudioRouter","title":class.title,"hasSettings":true,"status":class.title,"device":class.descriptor(),"editor":"内部配線を開く","values":{},"parameters":[],"revision":revision,"renameOp":"node.rename","nameBytes":127,"busy":false}));
+                    catalog["rows"].as_array_mut().unwrap().push(json!({"uid":uid,"pin":uid,"node":uid,"name":name,"shown":true,"key":["local",class.kind],"source":"AudioRouter","title":class.title,"hasSettings":true,"status":class.title,"device":class.descriptor(),"editor":"内部ルーティングを開く","values":{},"parameters":[],"revision":revision,"renameOp":"node.rename","nameBytes":127,"busy":false}));
                 }
             }
         }
         catalog
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[::core::prelude::v1::test]
-    fn missing_cards_bind_registered_devices_by_uid() {
-        let devices = json!({
-            "virtual":[{"id":"bus","uid":"v","name":"Same"}],
-            "virtual_refs":[{"id":"bus","uid":"v"}]
-        });
-        let data = json!({
-            "graph":{"routes":[{"from":"bus","to":"fx"}]},
-            "snapshot":{"processors":[{"id":"koe","device":"fx","uid":"p"}]}
-        });
-        let (cards, _) = view::group::displayed_cards(&data, &devices);
-        let mut catalog = json!({"rows":[
-            {"uid":"v","name":"Same","shown":false,"pin":"device:coreaudio:v"},
-            {"uid":"p","shown":false,"pin":"device:coreaudio:p"},
-            {"uid":"other","name":"Same","shown":false}
-        ]});
-        bind_missing_cards(&mut catalog, &data, &devices, &cards);
-        let rows = list(&catalog["rows"]);
-        assert_eq!(rows[0]["pin"], "missing:bus");
-        assert_eq!(rows[1]["pin"], "missing:fx");
-        assert_eq!(rows[0]["shown"], true);
-        assert_eq!(rows[1]["shown"], true);
-        assert_eq!(rows[2]["shown"], false);
-    }
-
-    #[::core::prelude::v1::test]
-    fn distinguish_unqueried_from_empty_and_keep_verified_hal_rows_selectable() {
-        let mut p = json!({"id":"org.example","name":"Example","transport":"service","selection":{},"kinds":[{"id":"audio","title":"Input","uidPrefix":"org.example.audio.","inputs":2,"outputs":0,"remove":"forget"}],"queried":false,"devices":[]});
-        let item = |provider: &Value| inventory(&json!({"providers":[provider]}), |_| false);
-        assert!(strval(&item(&p)["kinds"][1]["notice"]).contains("未確認"));
-        assert!(strval(&item(&p)["notice"]).contains("未確認"));
-        assert_eq!(item(&p)["kinds"][1]["inspect"], false);
-        p["inspect"] = json!("inventory");
-        assert_eq!(item(&p)["kinds"][1]["inspect"], true);
-        p["pending"] = json!(true);
-        assert!(strval(&item(&p)["kinds"][1]["notice"]).contains("更新中"));
-        p["pending"] = json!(false);
-        p["queried"] = json!(true);
-        assert!(strval(&item(&p)["kinds"][1]["notice"]).contains("ありません"));
-        p["error"] = json!("timeout");
-        assert!(strval(&item(&p)["failures"][0]).contains("失敗"));
-        assert_eq!(item(&p)["notice"], "");
-        assert_eq!(item(&p)["kinds"][1]["notice"], "前回の一覧");
-        let uid = "org.example.audio.42";
-        assert!(view::group::provider(&json!({"providers":[p]}), uid).is_none());
-        p["devices"] = json!([{"uid":uid,"name":"Input","kind":"audio","halOnly":true}]);
-        let data = json!({"providers":[p],"all":[{"uid":uid,"id":"coreaudio:org.example.audio.42","name":"Input"}]});
-        assert!(view::group::provider(&data, uid).is_some());
-        let catalog = inventory(&data, |_| false);
-        assert_eq!(list(&catalog["rows"]).len(), 1);
-        assert_eq!(catalog["rows"][0]["key"], json!(["org.example", "audio"]));
-        assert_eq!(catalog["rows"][0]["busy"], true);
-        assert_eq!(catalog["rows"][0]["status"], "公開中・設定未確認");
-    }
-    #[::core::prelude::v1::test]
-    fn rename_requires_a_live_declared_name_and_stable_owner() {
-        let mut p: Value = serde_json::from_str(include_str!(
-            "../../../tests/fixtures/selection-provider.json"
-        ))
-        .unwrap();
-        p["devices"] = json!([{"uid":"dev.amas.appcapture.test","name":"A","kind":"input","revision":2,"active":true}]);
-        let operation = |provider: &Value| {
-            inventory(&json!({"providers":[provider]}), |_| false)["rows"][0]["renameOp"].clone()
-        };
-        assert!(operation(&p).is_null());
-        p["owner_epoch"] = json!("owner");
-        assert_eq!(operation(&p), "provider.rename");
-        p["devices"][0]["readonly"] = json!(true);
-        assert!(operation(&p).is_null());
-        p["devices"][0]["readonly"] = json!(false);
-        p["kinds"][0]["rename"] = Value::Null;
-        assert!(operation(&p).is_null());
-    }
-    #[::core::prelude::v1::test]
-    fn merge_by_uid_keep_unpublished_and_same_name_distinct() {
-        let mut provider: Value =
-            serde_json::from_str(include_str!("../../../protocol/tests/device-provider.json"))
-                .unwrap();
-        provider["devices"] = json!([{"uid":"x","kind":"line","name":"A","revision":7,"busy":true},{"uid":"z","kind":"line","name":"A","revision":9}]);
-        let data = json!({"all":[{"uid":"x","id":"coreaudio:x","name":"Old"},{"uid":"y","id":"coreaudio:y","name":"A"},{"uid":"x","id":"system:input","name":"Alias"}],"providers":[provider]});
-        let result = inventory(&data, |id| id == "device:coreaudio:x");
-        let rows = list(&result["rows"]);
-        assert_eq!(rows.len(), 3);
-        assert_eq!(rows[0]["shown"], true);
-        assert_eq!(rows[0]["busy"], true);
-        assert_eq!(rows[0]["name"], "A");
-        assert_eq!(rows[2]["status"], "未接続");
-        assert_eq!(list(&result["kinds"]).len(), 4);
-        assert_eq!(result["notice"], "");
-        let missing = inventory(&Value::Null, |_| false);
-        assert_eq!(missing["notice"], "");
-        assert_eq!(list(&missing["failures"]).len(), 1);
     }
 }
 
@@ -547,6 +448,29 @@ impl Dashboard {
         }
         let op = strval(&e["op"]);
         let v = &e["value"];
+        if op == "mixRate" {
+            if e["window"] != "devices"
+                || e["rev"] != self.state.status["revision"]
+                || e["inventory"] != self.state.status["inventory_generation"]
+                || !has_virtual_mixes(self.data(), &self.state.devices)
+                || self.data()["has_draft"] == true
+                || self.data()["virtual_restore_error"].is_string()
+                || !matches!(
+                    self.data()["virtual_sample_rate"].as_u64(),
+                    Some(44100 | 48000)
+                )
+                || !matches!(v.as_u64(), Some(44100 | 48000))
+            {
+                reply(
+                    serial,
+                    Some("設定が変更されました。現在の値を確認してください。".into()),
+                );
+                cx.notify();
+            } else if v != &self.data()["virtual_sample_rate"] {
+                self.act(ask("virtual.rate", json!({"sample_rate":v}), "", ""), w, cx);
+            }
+            return;
+        }
         let mut catalog = self.device_inventory();
         if e["window"] == "device_settings" {
             let (target, card) = WINDOWS.with_borrow(|forms| {
@@ -627,12 +551,7 @@ impl Dashboard {
                 {
                     return conflict();
                 }
-                match view::device_edit::manager_action(
-                    self.data(),
-                    &self.state.devices,
-                    &d["routing"],
-                    v,
-                ) {
+                match view::device_edit::manager_action(self.data(), &d["routing"]) {
                     Ok(action) => self.act(action, w, cx),
                     Err(error) => reply(serial, Some(error.into())),
                 }
@@ -780,5 +699,103 @@ impl Dashboard {
         if self.tx.try_send((op.into(), args, Value::Null)).is_err() {
             reply(serial, Some("操作が混み合っています。".into()));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[::core::prelude::v1::test]
+    fn missing_cards_bind_registered_devices_by_uid() {
+        let devices = json!({
+            "virtual":[{"id":"bus","uid":"v","name":"Same"}],
+            "virtual_refs":[{"id":"bus","uid":"v"}]
+        });
+        let data = json!({
+            "graph":{"routes":[{"from":"bus","to":"fx"}]},
+            "snapshot":{"processors":[{"id":"koe","device":"fx","uid":"p"}]}
+        });
+        let (cards, _) = view::group::displayed_cards(&data, &devices);
+        let mut catalog = json!({"rows":[
+            {"uid":"v","name":"Same","shown":false,"pin":"device:coreaudio:v"},
+            {"uid":"p","shown":false,"pin":"device:coreaudio:p"},
+            {"uid":"other","name":"Same","shown":false}
+        ]});
+        bind_missing_cards(&mut catalog, &data, &devices, &cards);
+        let rows = list(&catalog["rows"]);
+        assert_eq!(rows[0]["pin"], "missing:bus");
+        assert_eq!(rows[1]["pin"], "missing:fx");
+        assert_eq!(rows[0]["shown"], true);
+        assert_eq!(rows[1]["shown"], true);
+        assert_eq!(rows[2]["shown"], false);
+    }
+
+    #[::core::prelude::v1::test]
+    fn distinguish_unqueried_from_empty_and_keep_verified_hal_rows_selectable() {
+        let mut p = json!({"id":"org.example","name":"Example","transport":"service","selection":{},"kinds":[{"id":"audio","title":"Input","uidPrefix":"org.example.audio.","inputs":2,"outputs":0,"remove":"forget"}],"queried":false,"devices":[]});
+        let item = |provider: &Value| inventory(&json!({"providers":[provider]}), |_| false);
+        assert!(strval(&item(&p)["kinds"][1]["notice"]).contains("未確認"));
+        assert!(strval(&item(&p)["notice"]).contains("未確認"));
+        assert_eq!(item(&p)["kinds"][1]["inspect"], false);
+        p["inspect"] = json!("inventory");
+        assert_eq!(item(&p)["kinds"][1]["inspect"], true);
+        p["pending"] = json!(true);
+        assert!(strval(&item(&p)["kinds"][1]["notice"]).contains("更新中"));
+        p["pending"] = json!(false);
+        p["queried"] = json!(true);
+        assert!(strval(&item(&p)["kinds"][1]["notice"]).contains("ありません"));
+        p["error"] = json!("timeout");
+        assert!(strval(&item(&p)["failures"][0]).contains("失敗"));
+        assert_eq!(item(&p)["notice"], "");
+        assert_eq!(item(&p)["kinds"][1]["notice"], "前回の一覧");
+        let uid = "org.example.audio.42";
+        assert!(view::group::provider(&json!({"providers":[p]}), uid).is_none());
+        p["devices"] = json!([{"uid":uid,"name":"Input","kind":"audio","halOnly":true}]);
+        let data = json!({"providers":[p],"all":[{"uid":uid,"id":"coreaudio:org.example.audio.42","name":"Input"}]});
+        assert!(view::group::provider(&data, uid).is_some());
+        let catalog = inventory(&data, |_| false);
+        assert_eq!(list(&catalog["rows"]).len(), 1);
+        assert_eq!(catalog["rows"][0]["key"], json!(["org.example", "audio"]));
+        assert_eq!(catalog["rows"][0]["busy"], true);
+        assert_eq!(catalog["rows"][0]["status"], "公開中・設定未確認");
+    }
+    #[::core::prelude::v1::test]
+    fn rename_requires_a_live_declared_name_and_stable_owner() {
+        let mut p: Value = serde_json::from_str(include_str!(
+            "../../../tests/fixtures/selection-provider.json"
+        ))
+        .unwrap();
+        p["devices"] = json!([{"uid":"dev.amas.appcapture.test","name":"A","kind":"input","revision":2,"active":true}]);
+        let operation = |provider: &Value| {
+            inventory(&json!({"providers":[provider]}), |_| false)["rows"][0]["renameOp"].clone()
+        };
+        assert!(operation(&p).is_null());
+        p["owner_epoch"] = json!("owner");
+        assert_eq!(operation(&p), "provider.rename");
+        p["devices"][0]["readonly"] = json!(true);
+        assert!(operation(&p).is_null());
+        p["devices"][0]["readonly"] = json!(false);
+        p["kinds"][0]["rename"] = Value::Null;
+        assert!(operation(&p).is_null());
+    }
+    #[::core::prelude::v1::test]
+    fn merge_by_uid_keep_unpublished_and_same_name_distinct() {
+        let mut provider: Value =
+            serde_json::from_str(include_str!("../../../protocol/tests/device-provider.json"))
+                .unwrap();
+        provider["devices"] = json!([{"uid":"x","kind":"line","name":"A","revision":7,"busy":true},{"uid":"z","kind":"line","name":"A","revision":9}]);
+        let data = json!({"all":[{"uid":"x","id":"coreaudio:x","name":"Old"},{"uid":"y","id":"coreaudio:y","name":"A"},{"uid":"x","id":"system:input","name":"Alias"}],"providers":[provider]});
+        let result = inventory(&data, |id| id == "device:coreaudio:x");
+        let rows = list(&result["rows"]);
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0]["shown"], true);
+        assert_eq!(rows[0]["busy"], true);
+        assert_eq!(rows[0]["name"], "A");
+        assert_eq!(rows[2]["status"], "未接続");
+        assert_eq!(list(&result["kinds"]).len(), 4);
+        assert_eq!(result["notice"], "");
+        let missing = inventory(&Value::Null, |_| false);
+        assert_eq!(missing["notice"], "");
+        assert_eq!(list(&missing["failures"]).len(), 1);
     }
 }

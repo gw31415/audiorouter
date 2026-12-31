@@ -55,7 +55,6 @@ impl Dashboard {
         }
         if let Err(error) = self.live.mutes.finish(reply, next, &self.tx) {
             crate::failure::report(None, &error);
-            return;
         }
     }
 }

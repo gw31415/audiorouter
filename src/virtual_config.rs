@@ -10,6 +10,7 @@ pub struct File {
     pub virtual_devices: Vec<Entry>,
 }
 #[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Entry {
     pub id: String,
     #[serde(default)]

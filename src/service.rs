@@ -87,12 +87,16 @@ fn start() -> Result<()> {
     Ok(())
 }
 fn stop() -> Result<()> {
-    if running()? {
-        let v = audiorouter::request("service.stop", json!({}))?;
-        ensure!(v["ok"] == true, "{v}");
-        wait_stopped()?;
+    // A status probe competes for an ordinary listener. Send the urgent
+    // stop directly so it can close the audio gate even if the writer stalls.
+    match audiorouter::request("service.stop", json!({})) {
+        Ok(v) => {
+            ensure!(v["ok"] == true, "{v}");
+            wait_stopped()
+        }
+        Err(e) if offline(&e) => Ok(()),
+        Err(e) => Err(e.into()),
     }
-    Ok(())
 }
 #[cfg(not(windows))]
 fn registration() -> Result<std::path::PathBuf> {

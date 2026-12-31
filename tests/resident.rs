@@ -45,9 +45,54 @@ fn resident_roundtrip_with_disconnected_endpoints() {
     s.ok(&["service", "start"]);
     s.ok(&["config", "init"]);
     s.ok(&["config", "reload"]);
+    assert_eq!(s.ok(&["preset", "list"]), json!([]));
+    support::example(&s.0.path().join("config"));
+    s.ok(&["config", "init"]);
+    s.ok(&["config", "reload"]);
+    let schema = s.ok(&["schema"]);
+    for op in ["preset.create", "preset.update"] {
+        let method = &schema["methods"][op];
+        assert_eq!(
+            method["args"]["graph"],
+            json!({"type":"object","required":false})
+        );
+        assert_eq!(method["args"]["source"]["required"], false);
+        assert_eq!(method["one_of"], json!([["source"], ["graph"]]));
+        assert_eq!(method["requires"]["format"], "source");
+    }
+    let graph = json!({"routes":[{"from":"mic","to":"speaker","from_channels":[1],"to_channels":[1],"gain_db":-42}]});
+    for op in ["graph.apply", "graph.validate", "preset.create"] {
+        assert_eq!(
+            s.rpc(
+                op,
+                json!({"graph":graph,"id":"old","dry_run":op=="graph.apply"})
+            )["ok"],
+            false
+        );
+    }
+    for op in [
+        "assignment.list",
+        "assignment.show",
+        "assignment.set",
+        "assignment.clear",
+        "role.list",
+        "startup.set",
+        "startup.get",
+        "startup.show",
+        "mic.mute",
+        "mic.unmute",
+        "panic",
+        "panic.clear",
+    ] {
+        assert!(schema["methods"].get(op).is_none());
+        assert_eq!(
+            s.rpc(op, json!({"id":"monitor","value":"123"}))["ok"],
+            false
+        );
+    }
     assert_eq!(s.rpc("graph.apply", json!({"graph":[]}))["ok"], false);
-    assert_eq!(s.cli(&["panic", "--dry-run"])["ok"], false);
-    assert_eq!(s.ok(&["status"])["panic"], false);
+    assert!(s.ok(&["status"]).get("panic").is_none());
+    assert!(s.ok(&["status"]).get("muted").is_none());
     assert_eq!(
         s.cli(&["preset", "apply", "voice", "--dry-rnu"])["ok"],
         false
@@ -109,7 +154,6 @@ fn resident_roundtrip_with_disconnected_endpoints() {
     assert_eq!(s.ok(&["status"])["snapshot"]["params"]["pitch"], 2);
     assert_eq!(s.rpc("batch",json!({"operations":[{"op":"param.set","args":{"set":{"pitch":9}}},{"op":"param.set","args":{"set":{"formant":555}}}]}))["ok"],false);
     assert_eq!(s.ok(&["status"])["snapshot"]["params"]["pitch"], 2);
-    let schema = s.ok(&["schema"]);
     for method in schema["operations"].as_array().unwrap() {
         assert!(schema["methods"][method.as_str().unwrap()].is_object());
     }
@@ -138,6 +182,18 @@ fn resident_roundtrip_with_disconnected_endpoints() {
     s.ok(&["config", "reload"]);
     s.ok(&["preset", "apply", "test"]);
     let mut managed = s.ok(&["graph", "get"]);
+    assert_eq!(managed["routes"][0]["id"], "send");
+    for command in ["get", "show", "export"] {
+        let graph = s.ok(&["graph", command]);
+        assert_eq!(graph, managed);
+        let checked = s.rpc("graph.validate", json!({"graph":graph}));
+        assert_eq!(checked["ok"], true, "{checked}");
+        let preview = s.rpc(
+            "graph.apply",
+            json!({"graph":checked["data"],"dry_run":true}),
+        );
+        assert_eq!(preview["data"]["preview"], checked["data"]);
+    }
     assert_eq!(s.rpc("graph.apply", json!({"graph":managed}))["ok"], true);
     assert_eq!(
         s.rpc("engine.set", json!({"set":{"buffer_size":32}}))["ok"],
@@ -152,10 +208,16 @@ fn resident_roundtrip_with_disconnected_endpoints() {
         32
     );
     assert_eq!(s.ok(&["route", "show", "send"])["id"], "send");
-    managed["routes"][0]["to"] = json!("unauthorized_replacement");
+    managed["routes"][0]["to"] = json!("other_destination");
     assert_eq!(
         s.rpc("graph.apply", json!({"graph":managed,"dry_run":true}))["error"]["code"],
         "conflict"
+    );
+    // Replacing an endpoint creates a different cable.
+    managed["routes"][0].as_object_mut().unwrap().remove("id");
+    assert_eq!(
+        s.rpc("graph.apply", json!({"graph":managed,"dry_run":true}))["ok"],
+        true
     );
     s.ok(&["param", "set", "pitch=4"]);
     assert_eq!(
@@ -168,12 +230,18 @@ fn resident_roundtrip_with_disconnected_endpoints() {
         true
     );
     assert_eq!(s.cli(&["processor", "get", "voice_fx"])["ok"], false);
-    s.ok(&["panic"]);
-    for _ in 0..3 {
-        s.ok(&["service", "restart"]);
-        assert_eq!(s.ok(&["status"])["panic"], true);
-    }
-    s.ok(&["panic", "clear"]);
+    let graph = json!({"routes":[{"id":"external","from":"id:missing_a","to":"id:missing_b","from_channels":[1],"to_channels":[1]}]});
+    let checked = s.rpc("graph.validate", json!({"graph":graph}));
+    assert_eq!(checked["ok"], true);
+    let result = s.rpc("graph.apply", json!({"graph":checked["data"]}));
+    assert_eq!(result["ok"], true);
+    assert_eq!(s.ok(&["graph", "export"]), checked["data"]);
+    s.ok(&["service", "stop"]);
+    std::fs::write(s.0.path().join("state/unclean"), "running").unwrap();
+    s.ok(&["service", "start"]);
+    assert_eq!(s.ok(&["status"])["paused"], true);
+    s.ok(&["engine", "resume"]);
+    assert_eq!(s.ok(&["status"])["paused"], false);
     s.ok(&["engine", "pause"]);
     let new = s.0.path().join("other");
     std::fs::create_dir(&new).unwrap();
@@ -186,3 +254,5 @@ fn resident_roundtrip_with_disconnected_endpoints() {
     s.ok(&["service", "stop"]);
     assert_eq!(s.ok(&["status"])["running"], false);
 }
+
+mod support;

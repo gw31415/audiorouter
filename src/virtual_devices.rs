@@ -20,7 +20,7 @@ pub fn published_ids(dir: &Path, root: &Path) -> AnyResult<BTreeMap<String, Stri
         return Ok(BTreeMap::new());
     }
     let config = serde_json::from_value(data["published"]["config"].clone())?;
-    let reg = Registry::read(dir, data)?;
+    let reg = Registry::read(data)?;
     reg.validate(&config)?;
     reg.entries
         .iter()
@@ -35,8 +35,6 @@ pub const UID_PREFIX: &str = "dev.amas.virtualmix.";
 pub struct Registry {
     owner: [u8; 8],
     entries: BTreeMap<String, Identity>,
-    #[serde(skip)]
-    preserved: BTreeSet<String>,
     #[cfg(target_os = "macos")]
     #[serde(skip)]
     expected_previous: Option<Vec<u8>>,
@@ -56,9 +54,8 @@ fn random<const N: usize>() -> AnyResult<[u8; N]> {
     getrandom::fill(&mut bytes).map_err(|e| anyhow::anyhow!("{e}"))?;
     Ok(bytes)
 }
-const ORIGINAL: &str = "dev.amas.audiorouter.";
-fn uid(uuid: &[u8; 16], original: bool) -> String {
-    let prefix = if original { ORIGINAL } else { UID_PREFIX };
+fn uid(uuid: &[u8; 16]) -> String {
+    let prefix = UID_PREFIX;
     format!("{prefix}{:032x}", u128::from_be_bytes(*uuid))
 }
 impl Registry {
@@ -75,29 +72,8 @@ impl Registry {
         Ok(())
     }
 
-    // The configuration and registry format stay portable. Import only
-    // machine-local, explicitly observed UIDs, never names or timestamps.
-    pub fn read(dir: &Path, data: Value) -> AnyResult<Self> {
-        let mut reg: Self = serde_json::from_value(data)?;
-        let file = dir.join("preserved-mix-uids.json");
-        if file.try_exists()? {
-            reg.preserved = serde_json::from_slice(&std::fs::read(file)?)?;
-            ensure!(
-                reg.preserved
-                    .iter()
-                    .all(|id| id.starts_with(ORIGINAL) && crate::devices::mix_token(id).is_some()),
-                "invalid mix UID receipt"
-            );
-        }
-        Ok(reg)
-    }
-    fn full_uid(&self, uuid: &[u8; 16]) -> String {
-        let old = uid(uuid, true);
-        if self.preserved.contains(&old) {
-            old
-        } else {
-            uid(uuid, false)
-        }
+    pub fn read(data: Value) -> AnyResult<Self> {
+        Ok(serde_json::from_value(data)?)
     }
     // The logical key belongs in portable virtual.toml; only the private
     // registry holds the machine-local UUID. Removing a key retires its UUID.
@@ -177,7 +153,7 @@ impl Registry {
             .collect()
     }
     pub fn device_uid(&self, name: &str) -> AnyResult<String> {
-        Ok(self.full_uid(&self.uuid(name)?))
+        Ok(uid(&self.uuid(name)?))
     }
     fn uuid(&self, name: &str) -> AnyResult<[u8; 16]> {
         Ok(self
@@ -191,7 +167,7 @@ impl Registry {
         self.entries
             .iter()
             .filter(|(id, _)| !next.entries.contains_key(*id))
-            .map(|(_, entry)| self.full_uid(&entry.uuid))
+            .map(|(_, entry)| uid(&entry.uuid))
             .collect()
     }
     pub fn describe(&self, id: &str, d: &crate::config::VirtualDeviceConfig) -> Value {
@@ -201,7 +177,7 @@ impl Registry {
         v["low_latency"] = json!(d.low_latency);
         v["id"] = json!(id);
         v["limiter"] = json!(self.entries.get(id).is_some_and(|e| e.limiter));
-        v["uid"] = json!(self.entries.get(id).map(|e| self.full_uid(&e.uuid)));
+        v["uid"] = json!(self.entries.get(id).map(|e| uid(&e.uuid)));
         v
     }
 }
@@ -249,7 +225,6 @@ mod mac {
     // Flag opt-outs only, keeping legacy records in automatic mode.
     const DISABLE_LOW_LATENCY: u32 = 1 << 31;
     const INPUT_ONLY: u32 = 1 << 30;
-    const PRESERVE_UID: u32 = 1 << 29;
     const MAX: usize = 32;
     type Owner = [u8; 8];
     const INSTALL: &str = "VirtualMix.driver unavailable. Install VirtualMix from https://github.com/gw31415/virtualmix before using [[virtual_devices]].";
@@ -288,15 +263,6 @@ mod mac {
             } else {
                 DISABLE_LOW_LATENCY
             };
-            let name = registry
-                .device_uid(&dev.name)
-                .map_err(|e| AppError::config(e.to_string()))?;
-            let flags = flags
-                | if name.starts_with(ORIGINAL) {
-                    PRESERVE_UID
-                } else {
-                    0
-                };
             record[12..16].copy_from_slice(
                 &(u32::from(dev.channels)
                     | flags
@@ -468,11 +434,7 @@ mod mac {
                     && (candidate[15] ^ record[15]) & 0x60 == 0
                     && candidate[16..144] == record[16..144]
             });
-            if !same_format
-                && let Some(object) = device_id(&uid(
-                    record[144..].try_into().unwrap(),
-                    record[15] & 0x20 != 0,
-                ))
+            if !same_format && let Some(object) = device_id(&uid(record[144..].try_into().unwrap()))
             {
                 let mut running = 0u32;
                 let mut size = 4u32;
@@ -613,33 +575,6 @@ input_only = true
             assert_eq!(&bytes[20..24], &[16, 0, 0, 0x80]);
             assert_eq!(&bytes[RECORD + 20..RECORD + 24], &[2, 0, 0, 0x40]);
             assert_eq!(previous(key, &bytes[8..]).unwrap(), bytes);
-            let old = uid(&reg.uuid("Voice").unwrap(), true);
-            let state = tempfile::tempdir().unwrap();
-            std::fs::write(
-                state.path().join("preserved-mix-uids.json"),
-                json!([old]).to_string(),
-            )
-            .unwrap();
-            let mut restored = Registry::read(state.path(), json!(reg)).unwrap();
-            assert_eq!(json!(reg), json!(restored));
-            assert_eq!(restored.device_uid("Voice").unwrap(), old);
-            let flags = packet(&restored, &plan).unwrap();
-            assert_eq!(flags[23], 0x80);
-            assert_eq!(flags[RECORD + 23], 0x60);
-            restored
-                .reconcile(&[("two".into(), "Renamed".into())])
-                .unwrap();
-            assert_eq!(restored.device_uid("Renamed").unwrap(), old);
-            restored.reconcile(&[]).unwrap();
-            restored
-                .reconcile(&[("two".into(), "Voice".into())])
-                .unwrap();
-            assert!(
-                restored
-                    .device_uid("Voice")
-                    .unwrap()
-                    .starts_with(UID_PREFIX)
-            );
         }
 
         #[test]
@@ -671,32 +606,6 @@ input_only = true
 #[cfg(test)]
 mod registry_tests {
     use super::*;
-    #[test]
-    #[ignore = "requires a 0.8 state backup, matching configuration and captured live status"]
-    fn preserved_mixes_restore_identical_uids_without_publishing() {
-        let dir = std::path::PathBuf::from(std::env::var_os("MIX_STATE").unwrap());
-        let saved: Value =
-            serde_json::from_slice(&std::fs::read(dir.join("virtual-registry.json")).unwrap())
-                .unwrap();
-        let root = Path::new(saved["published"]["root"].as_str().unwrap());
-        let ids = published_ids(&dir, root).unwrap();
-        let status: Value =
-            serde_json::from_slice(&std::fs::read(dir.join("status")).unwrap()).unwrap();
-        let expected = &status["data"]["virtual_devices"];
-        let registry = Registry::read(&dir, saved.clone()).unwrap();
-        let config = serde_json::from_value(saved["published"]["config"].clone()).unwrap();
-        assert_eq!(
-            json!(registry.published_entries(&config).unwrap()),
-            *expected
-        );
-        assert_eq!(ids.len(), expected.as_array().unwrap().len());
-        assert!(!ids.is_empty());
-        for d in expected.as_array().unwrap() {
-            let id = d["id"].as_str().unwrap();
-            assert_eq!(ids[id], d["uid"]);
-            assert!(ids[id].starts_with(ORIGINAL));
-        }
-    }
     #[test]
     fn rejects_ambiguous_ids() {
         for id in [" ", "id:abc", "system:input", "system:output"] {
@@ -823,7 +732,7 @@ pub(crate) mod publication {
             policy: (Option<String>, Option<String>),
         ) -> Result<Self> {
             let saved: Value = serde_json::from_str(&registry.1)?;
-            let reg = Registry::read(dir, saved)?;
+            let reg = Registry::read(saved)?;
             let journal = Self {
                 schema: 1,
                 root: root.canonicalize()?,
@@ -835,7 +744,7 @@ pub(crate) mod publication {
                 expected: reg
                     .entries
                     .iter()
-                    .map(|(id, e)| (id.clone(), reg.full_uid(&e.uuid)))
+                    .map(|(id, e)| (id.clone(), uid(&e.uuid)))
                     .collect(),
                 files: [
                     Target::new(source.0, Some(source.1)),
@@ -850,7 +759,7 @@ pub(crate) mod publication {
             };
             ensure!(!pending(dir)?, "conflict: pending virtual publication");
             journal.check(dir, root)?;
-            journal.plan(dir)?;
+            journal.plan()?;
             // Never replace another writer's intent in the check/create gap.
             use std::io::Write;
             let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
@@ -895,7 +804,7 @@ pub(crate) mod publication {
                 let file = &self.files[index];
                 ensure!(
                     (self.stage <= index + 1 && current == file.old)
-                        || (self.stage >= index + 1 && current == file.next),
+                        || (self.stage > index && current == file.next),
                     "conflict: external change to {}",
                     path.display()
                 );
@@ -911,7 +820,7 @@ pub(crate) mod publication {
         pub fn policy(&self) -> (Option<&str>, Option<&str>) {
             (self.files[2].old.as_deref(), self.files[2].next.as_deref())
         }
-        pub fn plan(&self, dir: &Path) -> Result<(Registry, ValidatedConfig)> {
+        pub fn plan(&self) -> Result<(Registry, ValidatedConfig)> {
             let saved: Value =
                 serde_json::from_str(self.files[1].next.as_deref().context("missing registry")?)?;
             ensure!(
@@ -922,7 +831,7 @@ pub(crate) mod publication {
                 saved["published"]["config"].clone(),
             )?)
             .map_err(|errors| anyhow::anyhow!(errors.join("; ")))?;
-            let mut reg = Registry::read(dir, saved)?;
+            let mut reg = Registry::read(saved)?;
             reg.validate(&plan.config)?;
             ensure!(
                 reg.owner == self.owner
@@ -930,7 +839,7 @@ pub(crate) mod publication {
                     && reg
                         .entries
                         .iter()
-                        .all(|(id, e)| self.expected.get(id) == Some(&reg.full_uid(&e.uuid))),
+                        .all(|(id, e)| self.expected.get(id) == Some(&uid(&e.uuid))),
                 "conflict: publication ownership or UID changed"
             );
             let file: File = toml::from_str(self.source()?)?;
@@ -949,7 +858,7 @@ pub(crate) mod publication {
             let mut prior = None;
             if let Some(old) = self.files[1].old.as_deref() {
                 let saved: Value = serde_json::from_str(old)?;
-                let previous = Registry::read(dir, saved.clone())?;
+                let previous = Registry::read(saved.clone())?;
                 ensure!(
                     previous.owner == self.owner,
                     "conflict: publication owner changed"
@@ -1106,7 +1015,7 @@ pub(crate) mod publication {
                 }
                 drop(j);
                 let mut loaded = Journal::load(dir, &root).unwrap().unwrap();
-                let (reg, plan) = loaded.plan(dir).unwrap();
+                let (reg, plan) = loaded.plan().unwrap();
                 assert_eq!(reg.device_uid("Voice").unwrap(), uid);
                 assert!(plan.config.virtual_devices[0].input_only);
                 loaded.finish(dir, &root).unwrap();

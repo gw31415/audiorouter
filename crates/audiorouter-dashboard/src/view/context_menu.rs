@@ -13,8 +13,11 @@ fn background(empty: bool, adjust: bool, zoom: f32, layout: &patchbay::Layout) -
         }
     } else {
         let locked = layout.locked;
-        items.extend([Value::Null, item("align", "機器を整列", layout.can_align())]);
-        let mut lock = item("lock", "機器の位置を固定", true);
+        items.extend([
+            Value::Null,
+            item("align", "デバイスを整列", layout.can_align()),
+        ]);
+        let mut lock = item("lock", "デバイスの位置を固定", true);
         lock["checked"] = json!(locked);
         items.extend([
             lock,
@@ -300,7 +303,7 @@ fn card_items(
         if !items.is_empty() {
             items.push(Value::Null);
         }
-        items.push(item("unpin", "配線図から取り除く", !pending));
+        items.push(item("unpin", "パッチベイから取り除く", !pending));
         if pending {
             items.push(json!({"title":"下書きで使用中","enabled":false}));
         }
@@ -363,13 +366,25 @@ impl Dashboard {
                 {
                     let choices =
                         self.boundary_publications(self.layout.fold_actions(key).0.unwrap());
+                    let mut pos = 1;
                     for (i, r) in choices.iter().enumerate() {
-                        let title = if choices.len() == 1 {
-                            "他のアプリに公開".into()
+                        let suffix = if choices.len() > 1 {
+                            format!("（{}）", strval(&r["label"]))
                         } else {
-                            format!("他のアプリに公開（{}）", strval(&r["label"]))
+                            String::new()
                         };
-                        rows.insert(1+i,json!({"title":title,"op":format!("boundary:{i}"),"enabled":!draft,"checked":r["publication"]["published"]==true}));
+                        let options: &[(u16, &str)] = if r["publication"]["uid"].is_string() {
+                            &[(0, "他のアプリに公開")]
+                        } else {
+                            &[
+                                (1, "モノラルの仮想入力を作成して公開"),
+                                (2, "ステレオの仮想入力を作成して公開"),
+                            ]
+                        };
+                        for (channels, title) in options {
+                            rows.insert(pos,json!({"title":format!("{title}{suffix}"),"op":format!("boundary:{i}:{channels}"),"enabled":!draft,"checked":r["publication"]["published"]==true}));
+                            pos += 1;
+                        }
                     }
                     target["boundary"] = json!(choices);
                 }
@@ -453,7 +468,10 @@ impl Dashboard {
         #[cfg(native_forms)]
         match strval(&e["op"]) {
             op if op.starts_with("boundary:") => {
-                let Ok(i) = op[9..].parse::<usize>() else {
+                let Some((i, channels)) = op[9..]
+                    .split_once(':')
+                    .and_then(|(i, n)| Some((i.parse::<usize>().ok()?, n.parse::<u16>().ok()?)))
+                else {
                     return;
                 };
                 let Some(row) = list(&t["boundary"]).get(i) else {
@@ -461,7 +479,7 @@ impl Dashboard {
                 };
                 if let Err(m) = self.request_publication(
                     row,
-                    &json!({"port":row["port"],"published":row["publication"]["published"]!=true}),
+                    &json!({"port":row["port"],"channels":channels,"published":row["publication"]["published"]!=true}),
                     0,
                 ) {
                     crate::failure::report(None, &m);
@@ -506,16 +524,16 @@ impl Dashboard {
         }
         let action = match strval(&e["op"]) {
             op @ ("fold-open" | "fold-close" | "fold-remove" | "fold-combine" | "fold-clear") => {
-                if op == "fold-remove" && self.internal.is_some() {
-                    if let Some(id) = self
+                if op == "fold-remove"
+                    && self.internal.is_some()
+                    && let Some(id) = self
                         .layout
                         .fold_actions(&key)
                         .0
                         .or(self.layout.fold_actions("").1)
-                    {
-                        let scope = self.node_scope(&format!("fold:{id}"));
-                        self.layout.names.remove(&scope);
-                    }
+                {
+                    let scope = self.node_scope(&format!("fold:{id}"));
+                    self.layout.names.remove(&scope);
                 }
                 self.layout.apply_fold(&key, op);
                 self.save_layout();
@@ -656,7 +674,7 @@ mod tests {
         );
         assert_eq!(items[2]["enabled"], false);
         assert_eq!(items[6]["enabled"], false);
-        assert_eq!(items[2]["title"], "機器を整列");
+        assert_eq!(items[2]["title"], "デバイスを整列");
         assert_eq!(items[3]["checked"], true);
     }
 
@@ -742,7 +760,7 @@ mod tests {
         };
         assert_eq!(
             args(&graph),
-            "A（1 ch） → B（2 ch）\n最後の接続を削除すると、AudioRouter の配線を通る音がすべて止まります。"
+            "A（1 ch） → B（2 ch）\n最後の接続を削除すると、AudioRouter のルーティングを通る音がすべて止まります。"
         );
         graph["routes"].as_array_mut().unwrap().push(r);
         assert_eq!(args(&graph), "A（1 ch） → B（2 ch）");

@@ -12,13 +12,15 @@ are separate operations. A preset references existing devices.
 
 ## Policy
 
-The configuration root contains `main.luau`, presets, scenes, optional
-role defaults and an optional dashboard definition. `config init` creates
-missing starter files. Explicit reload evaluates text sources in a fresh
+The configuration root contains `main.luau`, presets, scenes
+and an optional dashboard definition. `config init` creates only a missing
+`main.luau` with an empty table. Explicit reload evaluates text sources in a fresh
 sandbox, validates the resulting graph and persists accepted sources.
 Hotplug reevaluates the accepted model. Live parameter changes are temporary
-and scoped to the selected preset or scene. Scene save and startup selection
-are separate operations. See [configuration](docs/src/reference/configuration.md).
+and scoped to the selected preset or scene. Automatic selection comes from
+`main.luau` on every launch. Device publication is explicit. Checks, plans, reload and
+rollback reject a mismatched virtual registry. Scenes use version 4 and pin
+their output effects even across device disconnections. See [configuration](docs/src/reference/configuration.md).
 
 ## Control and audio
 
@@ -26,8 +28,8 @@ are separate operations. See [configuration](docs/src/reference/configuration.md
   activates its available routes while the engine is running. Reconnection
   can restore a route automatically. There is no per-route permission state.
   Endpoint identity, channel validation and feedback checks still apply.
-- Engine pause, microphone mute and emergency stop are separate service
-  state. A previous unclean shutdown latches the emergency gate.
+- Off pauses the engine across restarts. An unclean shutdown also leaves
+  routing off until the user resumes it. Quit ends the service.
 - The processor path requires an active lease. A common plan checks Inline
   rendering and Direct driver timing independently. Shared or uncertain
   device use defers new Direct requests. Late readers can inherit an

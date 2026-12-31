@@ -84,7 +84,6 @@ pub fn describe(p: &Policy, m: &Model, op: &str, args: &Value, out: &mut Value) 
         "scene",
         "params",
         "processors",
-        "roles",
         "reason",
         "inactive",
         "virtual_refs",

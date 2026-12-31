@@ -334,7 +334,7 @@ impl Dashboard {
             .retain(|key| positions.contains_key(key));
         if positions.is_empty() {
             layout.clear_canvas();
-            return div().size_full().child("配線できるデバイスがありません");
+            return div().size_full().child("接続できるデバイスがありません");
         }
         layout
             .positions
@@ -786,7 +786,12 @@ impl Dashboard {
                     c.child(
                         row()
                             .gap(px(4. * z))
-                            .child(symbol::device_symbol(&name, class.symbol, class.has("Effect"), z))
+                            .child(symbol::device_symbol(
+                                &name,
+                                class.symbol,
+                                class.has("Effect"),
+                                z,
+                            ))
                             .child(
                                 div()
                                     .flex_1()

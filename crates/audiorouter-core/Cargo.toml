@@ -1,6 +1,6 @@
 [package]
 name = "audiorouter-core"
-version = "0.17.0"
+version = "0.18.0"
 edition = "2024"
 description = "Core config, validation, device resolution, and dashboard API DTOs for audiorouter"
 license = "Apache-2.0"
@@ -14,3 +14,7 @@ notify = ">=8,<9"
 serde = { version = ">=1,<2", features = ["derive"] }
 toml = ">=1.1,<1.2"
 tracing = ">=0.1,<0.2"
+
+[dev-dependencies]
+serde_json = "1"
+tempfile = "3"

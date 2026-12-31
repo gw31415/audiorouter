@@ -13,10 +13,17 @@ fn init() -> (tempfile::TempDir, Policy) {
     let mut p = Policy::new(tmp.path().join("config"), tmp.path().join("state"));
     p.inventory(&json!({"all":[{"name":"Mic","id":"mic","maxInputChannels":1},{"name":"Out","id":"out","maxOutputChannels":2,"safeMonitor":true},{"name":"Koe","uid":"Koe_UID","id":"fx"}]})).unwrap();
     p.call("config.init", &json!({})).unwrap();
+    support::example(&std::path::PathBuf::from(
+        p.call("config.paths", &json!({})).unwrap()["root"]
+            .as_str()
+            .unwrap(),
+    ));
     p.call("config.reload", &json!({})).unwrap();
-    for (k, v) in [("headset_mic", "mic"), ("headset_out", "out")] {
-        p.call("role.bind", &json!({"id":k,"value":v})).unwrap();
-    }
+    p.call(
+        "param.set",
+        &json!({"set":{"input_device":"mic","output_device":"out"}}),
+    )
+    .unwrap();
     (tmp, p)
 }
 #[test]
@@ -140,7 +147,7 @@ fn dry_run_and_restart() {
     let (dir, mut p) = init();
     let rev = p.revision();
     let record = p
-        .call("preset.apply", &json!({"id":"record","dry_run":true}))
+        .call("preset.apply", &json!({"id":"record","dry_run":true,"set":{"input_device":"mic","output_device":"out"}}))
         .unwrap();
     assert_eq!(record["routes"][0]["id"], "record");
     assert_eq!(p.revision(), rev);
@@ -152,8 +159,19 @@ fn dry_run_and_restart() {
         p.call("scene.rename", &json!({"id":"test","value":"desk"}))
             .is_err()
     );
-    p.call("startup.set", &json!({"mode":"scene","id":"test"}))
+    {
+        let root = std::path::PathBuf::from(
+            p.call("config.paths", &json!({})).unwrap()["root"]
+                .as_str()
+                .unwrap(),
+        );
+        std::fs::write(
+            root.join("main.luau"),
+            r#"return {select=function(ctx) return ctx:scene("test") end}"#,
+        )
         .unwrap();
+        p.call("config.reload", &json!({})).unwrap();
+    }
     p.call("param.set", &json!({"set":{"pitch":2}})).unwrap();
     put(&mut p, "main.luau", "error('unaccepted')");
     let mut p = Policy::new(dir.path().join("config"), dir.path().join("state"));
@@ -164,7 +182,11 @@ fn dry_run_and_restart() {
 #[test]
 fn static_graph() {
     let (_dir, mut p) = init();
-    p.call("preset.apply", &json!({"id":"record"})).unwrap();
+    p.call(
+        "preset.apply",
+        &json!({"id":"record","set":{"input_device":"mic","output_device":"out"}}),
+    )
+    .unwrap();
     let graph = p.snapshot()["graph"].clone();
     p.call("preset.create", &json!({"id":"copy","graph":graph}))
         .unwrap();
@@ -177,7 +199,6 @@ fn malformed_sources_are_rejected_without_shutdown() {
     let (_dir, mut p) = init();
     let before = p.snapshot().clone();
     for (name, src) in [
-        ("devices.toml", "roles = 0"),
         ("scenes/desk.toml", "preset='voice'\nparams=4"),
         (
             "presets/voice.luau",
@@ -195,6 +216,11 @@ fn malformed_sources_are_rejected_without_shutdown() {
         p.call("source.delete", &json!({"id":name,"hash":r["hash"]}))
             .unwrap();
         p.call("config.init", &json!({})).unwrap();
+        support::example(&std::path::PathBuf::from(
+            p.call("config.paths", &json!({})).unwrap()["root"]
+                .as_str()
+                .unwrap(),
+        ));
     }
 }
 #[test]
@@ -202,9 +228,11 @@ fn session_generation_and_duplex_aliases() {
     let (dir, mut p) = init();
     let d = json!({"all":[{"id":"mic","name":"Headset","maxInputChannels":1,"maxOutputChannels":2,"safeMonitor":true}]});
     p.inventory(&d).unwrap();
-    p.call("role.bind", &json!({"id":"headset_out","value":"mic"}))
-        .unwrap();
-    p.call("preset.apply", &json!({"id":"record"})).unwrap();
+    p.call(
+        "preset.apply",
+        &json!({"id":"record","set":{"input_device":"mic","output_device":"mic"}}),
+    )
+    .unwrap();
     let g = p.config().unwrap();
     assert_eq!(g.routes[0].to_channels, vec![1, 2]);
     assert_ne!(g.routes[0].from, g.routes[0].to);
@@ -234,9 +262,11 @@ fn duplicate_ids_and_startup_conflicts() {
             .is_err()
     );
     assert!(p.call("preset.apply", &json!({})).is_err());
-    p.call("startup.set", &json!({"mode":"preset","id":"record"}))
-        .unwrap();
-    assert!(p.call("preset.delete", &json!({"id":"record"})).is_err());
+    assert!(
+        p.call("startup.set", &json!({"mode":"preset","id":"record"}))
+            .is_err()
+    );
+    assert!(p.call("preset.delete", &json!({"id":"voice"})).is_err());
     p.call("config.reload", &json!({})).unwrap();
     assert_eq!(p.snapshot()["scene"], "desk");
 }
@@ -250,7 +280,8 @@ fn automatic_monitor_only_on_confirmed_headphones() {
     inv["all"].as_array_mut().unwrap().pop();
     p.inventory(&inv).unwrap();
     assert_eq!(p.config().unwrap().routes.len(), 1);
-    p.call("role.unbind", &json!({"id":"headset_out"})).unwrap();
+    p.call("param.set", &json!({"set":{"output_device":"@auto"}}))
+        .unwrap();
     assert_eq!(p.config().unwrap().routes.len(), 2);
     assert_eq!(p.processors()[0]["monitor"], "auto");
     inv["all"][0]["safeMonitor"] = json!(false);
@@ -264,7 +295,8 @@ fn paired_usb_output_is_ephemeral_and_never_falls_back_to_speakers() {
     let mut inv = json!({"all":[{"id":"mic","monitorOutputId":"usb-out","maxInputChannels":1},{"id":"usb-out","safeMonitor":true,"maxOutputChannels":2},{"id":"out","safeMonitor":false,"maxOutputChannels":2,"isDefaultOutput":true}]});
     p.inventory(&inv).unwrap();
     assert_eq!(p.config().unwrap().routes.len(), 1);
-    p.call("role.unbind", &json!({"id":"headset_out"})).unwrap();
+    p.call("param.set", &json!({"set":{"output_device":"@auto"}}))
+        .unwrap();
     let c = p.config().unwrap();
     assert_eq!(c.routes.len(), 2);
     assert!(
@@ -272,7 +304,7 @@ fn paired_usb_output_is_ephemeral_and_never_falls_back_to_speakers() {
             .iter()
             .any(|d| d.name == c.routes[1].to && d.device == "id:usb-out")
     );
-    assert!(p.snapshot()["roles"].get("headset_out").is_none());
+    assert_eq!(p.snapshot()["params"]["output_device"], "@auto");
     inv["all"][1]["safeMonitor"] = json!(false);
     p.inventory(&inv).unwrap();
     assert_eq!(p.config().unwrap().routes.len(), 1);
@@ -309,7 +341,11 @@ fn independent_voice_gains_and_record_gain_accept_half_db_boost() {
         p.call("param.set", &json!({"set":{"monitor_db":0.25}}))
             .is_err()
     );
-    p.call("preset.apply", &json!({"id":"record"})).unwrap();
+    p.call(
+        "preset.apply",
+        &json!({"id":"record","set":{"input_device":"mic","output_device":"out"}}),
+    )
+    .unwrap();
     p.call("param.set", &json!({"set":{"gain_db":1.5}}))
         .unwrap();
     assert_eq!(p.config().unwrap().routes[0].nodes[0].gain_db.unwrap(), 1.5);
@@ -427,7 +463,11 @@ fn managed_graph_requires_scene() {
             .contains("scene.save")
     );
     p.call("scene.save", &json!({"id":"copy"})).unwrap();
-    p.call("preset.apply", &json!({"id":"record"})).unwrap();
+    p.call(
+        "preset.apply",
+        &json!({"id":"record","set":{"input_device":"mic","output_device":"out"}}),
+    )
+    .unwrap();
     p.call("scene.apply", &json!({"id":"copy"})).unwrap();
     assert_eq!(p.snapshot()["processors"], processors);
     assert_eq!(p.snapshot()["graph"], graph);
@@ -462,6 +502,11 @@ fn devices_follow_scene_and_never_substitute_a_disconnected_selection() {
     let mut p = Policy::new(dir.path().join("config"), dir.path().join("state"));
     p.inventory(&json!({"all":[]})).unwrap();
     p.call("config.init", &json!({})).unwrap();
+    support::example(&std::path::PathBuf::from(
+        p.call("config.paths", &json!({})).unwrap()["root"]
+            .as_str()
+            .unwrap(),
+    ));
     p.call("config.reload", &json!({})).unwrap();
     assert_eq!(p.snapshot()["form"][0]["options"][0]["label"], "未選択");
     assert_eq!(p.snapshot()["form"][1]["options"][0]["label"], "自動");
@@ -583,8 +628,19 @@ fn shared_virtual_references_follow_live_and_saved_parameters() {
     assert_eq!(p.config().unwrap().virtual_devices.len(), 2);
     assert_eq!(p.snapshot()["graph"], preview["graph"]);
     p.call("scene.save", &json!({"id":"sing"})).unwrap();
-    p.call("startup.set", &json!({"mode":"scene","id":"sing"}))
+    {
+        let root = std::path::PathBuf::from(
+            p.call("config.paths", &json!({})).unwrap()["root"]
+                .as_str()
+                .unwrap(),
+        );
+        std::fs::write(
+            root.join("main.luau"),
+            r#"return {select=function(ctx) return ctx:scene("sing") end}"#,
+        )
         .unwrap();
+        p.call("config.reload", &json!({})).unwrap();
+    }
     p.call("param.set", &json!({"set":{"karaoke":false}}))
         .unwrap();
     assert_eq!(p.snapshot()["virtual_refs"], json!([]));
@@ -718,10 +774,9 @@ fn stereo_input_is_routed_by_device_id_independently_of_voice() {
             .iter()
             .any(|v| v["id"] == id)
     );
-    p.call("role.bind", &json!({"id":"music","value":id}))
-        .unwrap();
-    p.accept_virtuals("[[virtual_devices]]\nid='mix'\nname='AU WET'\nchannels=2\nlimiter=true\n")
-        .unwrap();
+    let mix = "[[virtual_devices]]\nid='mix'\nname='AU WET'\nchannels=2\nlimiter=true\n";
+    put(&mut p, "virtual.toml", mix);
+    p.accept_virtuals(mix).unwrap();
     put(
         &mut p,
         "presets/voice.luau",
@@ -733,7 +788,7 @@ fn stereo_input_is_routed_by_device_id_independently_of_voice() {
             local mix=g:virtual("mix")
             g:route("send","mic",fx.playback,{channels={{1,1}}})
             g:route("voice",fx.capture,mix,{channels={{1,1},{1,2}}})
-            g:route("music",ctx:input("music"),mix,{channels={{1,1},{2,2}},gain_db=g:bind("level"),mute=g:bind("silent")})
+            g:route("music",ctx:input("music","coreaudio:dev.amas.appcapture.0123456789abcdef0123456789abcdef"),mix,{channels={{1,1},{2,2}},nodes={g:gain("trim",g:bind("level"))},mute=g:bind("silent")})
             return g
         end}"#,
     );
@@ -759,7 +814,7 @@ fn stereo_input_is_routed_by_device_id_independently_of_voice() {
 }
 
 #[test]
-fn virtual_publication_survives_config_rollback_and_ignores_pending_edits() {
+fn config_diff_shows_unpublished_devices_but_checks_and_reload_refuse_them() {
     let (dir, mut p) = init();
     let entry = "[[virtual_devices]]\nid='mix'\nname='AU WET'\nchannels=2\n";
     put(&mut p, "virtual.toml", entry);
@@ -781,20 +836,30 @@ fn virtual_publication_survives_config_rollback_and_ignores_pending_edits() {
             return g
         end}"#,
     );
-    p.call("config.reload", &json!({})).unwrap();
-    assert_eq!(p.snapshot()["inactive"][0]["reason"], "missing");
+    for op in [
+        "config.check",
+        "config.plan",
+        "config.test",
+        "config.reload",
+    ] {
+        assert!(p.call(op, &json!({})).unwrap_err().contains("virtual.toml"));
+    }
+    assert_eq!(
+        p.call("config.diff", &json!({})).unwrap()["inactive"][0]["reason"],
+        "AU WET"
+    );
     p.accept_virtuals(entry).unwrap();
+    p.call("config.reload", &json!({})).unwrap();
     assert_eq!(p.snapshot()["inactive"][0]["reason"], "AU WET");
     let graph = p.snapshot()["graph"].clone();
     p.call("config.reload", &json!({})).unwrap();
     p.accept_virtuals(&entry.replace("AU WET", "New")).unwrap();
     assert_eq!(p.snapshot()["graph"], graph);
-    p.call("config.rollback", &json!({})).unwrap();
+    assert!(p.call("config.rollback", &json!({})).is_err());
     assert_eq!(p.snapshot()["inactive"][0]["reason"], "New");
     p.accept_virtuals("").unwrap();
-    p.call("config.reload", &json!({})).unwrap();
-    assert_eq!(p.snapshot()["virtual_refs"][0]["missing"], true);
-    p.call("config.rollback", &json!({})).unwrap();
+    assert!(p.call("config.reload", &json!({})).is_err());
+    assert!(p.call("config.rollback", &json!({})).is_err());
     assert_eq!(p.snapshot()["virtual_refs"][0]["missing"], true);
     assert_eq!(
         std::fs::read_to_string(dir.path().join("config/virtual.toml")).unwrap(),
@@ -806,6 +871,7 @@ fn virtual_publication_survives_config_rollback_and_ignores_pending_edits() {
 fn virtual_rename_preserves_managed_scene_wiring() {
     let (_dir, mut p) = init();
     let entry = "[[virtual_devices]]\nid='mix'\nname='Original'\nchannels=2\n";
+    put(&mut p, "virtual.toml", entry);
     p.accept_virtuals(entry).unwrap();
     put(
         &mut p,
@@ -885,28 +951,49 @@ fn clearing_a_scene_value_preserves_other_saved_and_live_values() {
 }
 
 #[test]
-fn role_override_persists_until_unbound_without_rewriting_devices() {
+fn device_selection_has_no_shared_overrides() {
     let (dir, mut p) = init();
-    let source = "[roles]\nstream='disconnected-id'\n";
-    put(&mut p, "devices.toml", source);
+    let obsolete = "devices.toml";
+    std::fs::write(
+        dir.path().join("config").join(obsolete),
+        "[assignments]\nmic='other'",
+    )
+    .unwrap();
+    assert!(
+        p.call("config.reload", &json!({}))
+            .unwrap_err()
+            .contains(obsolete)
+    );
+    assert!(p.call("source.list", &json!({})).is_err());
+    std::fs::remove_file(dir.path().join("config").join(obsolete)).unwrap();
     p.call("config.reload", &json!({})).unwrap();
-    p.call("role.bind", &json!({"id":"stream","value":"out"}))
-        .unwrap();
-    let mut p = Policy::new(dir.path().join("config"), dir.path().join("state"));
-    p.inventory(&json!({"all":[]})).unwrap();
-    assert_eq!(
-        p.snapshot()["configured_roles"]["stream"],
-        "disconnected-id"
+    assert!(p.call("source.read", &json!({"id":obsolete})).is_err());
+    assert!(
+        p.call("source.put", &json!({"id":obsolete,"source":""}))
+            .is_err()
     );
-    assert_eq!(p.snapshot()["role_overrides"]["stream"], "out");
-    assert_eq!(p.snapshot()["roles"]["stream"], "out");
-    p.call("role.unbind", &json!({"id":"stream"})).unwrap();
-    assert_eq!(p.snapshot()["roles"]["stream"], "disconnected-id");
-    assert!(p.snapshot()["role_overrides"].get("stream").is_none());
-    assert_eq!(
-        std::fs::read_to_string(dir.path().join("config/devices.toml")).unwrap(),
-        source
+    for key in [
+        "assignments",
+        "assignment_overrides",
+        "configured_assignments",
+    ] {
+        assert!(p.snapshot().get(key).is_none());
+    }
+    let accepted: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(dir.path().join("state/accepted.json")).unwrap())
+            .unwrap();
+    assert!(accepted.get("assignment_overrides").is_none());
+    assert!(accepted["files"].get(obsolete).is_none());
+    put(
+        &mut p,
+        "main.luau",
+        r#"return {select=function(ctx)
+        assert(ctx.assignments==nil and ctx.roles==nil)
+        return ctx:scene("desk")
+    end}"#,
     );
+    p.call("config.reload", &json!({})).unwrap();
+    assert_eq!(p.snapshot()["params"]["input_device"], "mic");
 }
 
 #[test]
@@ -1024,7 +1111,7 @@ fn preset_delete_protects_pending_edits_and_referenced_presets() {
     let (dir, mut p) = init();
     let path = dir.path().join("config/presets/record.luau");
     std::fs::write(&path, "edited externally").unwrap();
-    assert!(p.call("preset.delete", &json!({"id":"record"})).is_err());
+    assert!(p.call("preset.delete", &json!({"id":"voice"})).is_err());
     assert_eq!(std::fs::read_to_string(path).unwrap(), "edited externally");
     assert!(p.call("preset.delete", &json!({"id":"voice"})).is_err());
     assert!(dir.path().join("config/presets/voice.luau").exists());
@@ -1160,12 +1247,8 @@ end}"#
     let scene = p.call("scene.show", &json!({"id":"wet"})).unwrap();
     assert_eq!(scene["fx"]["outputs"]["stream"]["ref"]["digest"], digest);
     assert!(scene["fx"]["inputs"]["two"].get("definition").is_none());
-    assert_eq!(scene["version"], 2);
-    assert!(
-        p.call("startup.set", &json!({"mode":"preset","id":"dual"}))
-            .unwrap_err()
-            .contains("live FX")
-    );
+    assert_eq!(scene["version"], 4);
+
     p.call("live.reset", &json!({})).unwrap();
     assert!(p.config().unwrap().routes[0].composite.is_some());
     let path = tmp.path().join("config/presets/dual.luau");
@@ -1180,8 +1263,19 @@ end}"#
     p.call("live.reset", &json!({"reset_fx":true})).unwrap();
     assert!(p.config().unwrap().routes[0].composite.is_none());
     p.call("config.reload", &json!({})).unwrap();
-    p.call("startup.set", &json!({"mode":"scene","id":"wet"}))
+    {
+        let root = std::path::PathBuf::from(
+            p.call("config.paths", &json!({})).unwrap()["root"]
+                .as_str()
+                .unwrap(),
+        );
+        std::fs::write(
+            root.join("main.luau"),
+            r#"return {select=function(ctx) return ctx:scene("wet") end}"#,
+        )
         .unwrap();
+        p.call("config.reload", &json!({})).unwrap();
+    }
     drop(p);
     let mut p = Policy::new(tmp.path().join("config"), tmp.path().join("state"));
     p.inventory(&json!({"all":[]})).unwrap();
@@ -1245,7 +1339,7 @@ fn static_output_fx_require_a_new_loader_and_a_pinned_scene_cannot_go_dry() {
     assert_eq!(std::fs::read_to_string(&path).unwrap(), source);
     p.call("scene.save", &json!({"id":"post_scene"})).unwrap();
     let scene = p.call("scene.show", &json!({"id":"post_scene"})).unwrap();
-    assert_eq!(scene["version"], 2);
+    assert_eq!(scene["version"], 4);
     assert_eq!(scene["required_output_fx"]["phones"]["id"], "post");
     p.call("scene.apply", &json!({"id":"post_scene"})).unwrap();
     saved["version"] = json!(1);
@@ -1276,7 +1370,14 @@ fn disconnected_input_keeps_scene_and_restores_saved_device() {
     "#,
     );
     p.call("config.reload", &json!({})).unwrap();
-    p.call("preset.apply", &json!({"id":"single"})).unwrap();
+    assert!(p.call("preset.apply", &json!({"id":"single"})).is_err());
+    put(
+        &mut p,
+        "scenes/base.toml",
+        "preset='single'\nversion=4\n[required_output_fx]\n[params]\nmic='mic'\n",
+    );
+    p.call("config.reload", &json!({})).unwrap();
+    p.call("scene.apply", &json!({"id":"base"})).unwrap();
     let mut graph = p.snapshot()["graph"].clone();
     graph["node_patch"] = json!(true);
     p.call("scene.save", &json!({"id":"saved","overlay":graph}))
@@ -1298,4 +1399,765 @@ fn disconnected_input_keeps_scene_and_restores_saved_device() {
         .unwrap();
     assert_eq!(p.snapshot()["params"]["mic"], "mic");
     assert_eq!(p.snapshot()["routes"].as_array().unwrap().len(), 2);
+}
+
+mod support;
+
+#[test]
+fn removed_route_gain_and_service_controls_are_unavailable() {
+    let (_dir, mut p) = init();
+    for op in [
+        "startup.show",
+        "startup.set",
+        "startup.get",
+        "mic.mute",
+        "mic.unmute",
+        "panic",
+        "panic.clear",
+    ] {
+        assert!(p.call(op, &json!({})).is_err(), "{op}");
+    }
+    put(
+        &mut p,
+        "presets/voice.luau",
+        r#"return {build=function(ctx) local g=ctx:graph()
+    g:route("old","mic","phones",{channels={{1,1}},gain_db=-6}) return g end}"#,
+    );
+    assert!(
+        p.call("config.reload", &json!({}))
+            .unwrap_err()
+            .contains("Gain device")
+    );
+}
+
+#[test]
+fn preset_writes_never_drop_route_gain_or_accept_ambiguous_inputs() {
+    let (dir, mut p) = init();
+    let mut graph = json!({"routes":[{"from":"mic","to":"out","from_channels":[1],"to_channels":[1],"gain_db":-42.0}]});
+    let path = dir.path().join("config/presets/test.toml");
+    assert!(
+        p.call("preset.create", &json!({"id":"test","graph":graph}))
+            .is_err()
+    );
+    assert!(!path.exists());
+    graph["routes"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("gain_db");
+    assert!(
+        p.call(
+            "preset.create",
+            &json!({"id":"test","graph":graph,"source":"return {}"})
+        )
+        .is_err()
+    );
+    p.call("preset.create", &json!({"id":"test","graph":graph}))
+        .unwrap();
+    p.call("config.reload", &json!({})).unwrap();
+    let saved = std::fs::read(&path).unwrap();
+    graph["routes"][0]["gain_db"] = json!(-42.0);
+    assert!(
+        p.call("preset.update", &json!({"id":"test","graph":graph}))
+            .is_err()
+    );
+    assert_eq!(std::fs::read(path).unwrap(), saved);
+}
+
+#[test]
+fn checks_and_reload_reject_obsolete_or_inactive_configuration() {
+    let (dir, mut p) = init();
+    let root = dir.path().join("config");
+    let original = p.snapshot().clone();
+    for (file, contents) in [
+        ("devices.toml", "mic='x'"),
+        ("main.luau", "return {startup={preset='record'}}"),
+        (
+            "scenes/other.toml",
+            "version=4\npreset='voice'\n[required_output_fx]\n[params]\npc_mix_db=-3",
+        ),
+        ("scenes/other.toml", "version=1\npreset='voice'"),
+        (
+            "presets/other.toml",
+            "[[graph.routes]]\nfrom='mic'\nto='out'\nfrom_channels=[1]\nto_channels=[1]\ngain_db=-42",
+        ),
+        (
+            "presets/other.luau",
+            r#"return {build=function(ctx) local g=ctx:graph() g:route("mixed","mic","out",{channels={{1,1}},gain_db=-42}) return g end}"#,
+        ),
+    ] {
+        let path = root.join(file);
+        let saved = std::fs::read(&path).ok();
+        std::fs::write(&path, contents).unwrap();
+        for op in [
+            "config.check",
+            "config.plan",
+            "config.test",
+            "config.reload",
+        ] {
+            assert!(p.call(op, &json!({})).is_err(), "{op} accepted {file}");
+            assert_eq!(*p.snapshot(), original);
+        }
+        if let Some(old) = saved {
+            std::fs::write(path, old).unwrap()
+        } else {
+            std::fs::remove_file(path).unwrap()
+        }
+    }
+}
+
+#[test]
+fn virtual_identity_is_the_same_in_policy_and_core() {
+    let (_dir, mut p) = init();
+    let file = "[[virtual_devices]]\nid='mix'\nname='AU WET'\nchannels=2\n";
+    put(&mut p, "virtual.toml", file);
+    p.accept_virtuals(file).unwrap();
+    put(
+        &mut p,
+        "presets/kind.luau",
+        r#"return {build=function(ctx)
+        local g=ctx:graph()
+        g:inactive("kind",ctx:device("probe").kind)
+        return g end}"#,
+    );
+    put(
+        &mut p,
+        "main.luau",
+        "return {select=function(ctx) return ctx:preset('kind') end}",
+    );
+    for (prefix, kind) in [("audiorouter", "provider"), ("virtualmix", "virtual")] {
+        let uid = format!("dev.amas.{prefix}.0123456789abcdef0123456789abcdef");
+        let inv = json!({"all":[{"id":"probe","uid":uid,"name":"AU WET","physical":false,"maxInputChannels":2}]});
+        let s = p.call("config.test", &json!({"inventory":inv})).unwrap();
+        assert_eq!(s["inactive"][0]["reason"], kind);
+    }
+}
+
+#[test]
+fn output_fx_are_pinned_for_handwritten_and_saved_scenes_even_while_offline() {
+    use sha2::{Digest, Sha256};
+    let (_dir, mut p) = init();
+    let source = include_str!("../design/graph/voice.toml");
+    let digest = format!("sha256:{:x}", Sha256::digest(source.as_bytes()));
+    put(&mut p, "composites/voice-1.toml", source);
+    let wet = r#"return {scene_only=true,build=function(ctx)
+        local g=ctx:graph()
+        if ctx:available("mic","input") then
+            g:route("one","mic","out",{channels={{1,1}}})
+            g:output_fx("out",g:composite("post",{id="voice",revision=1,digest="HASH"},{}))
+        end
+        return g
+    end}"#
+        .replace("HASH", &digest);
+    put(&mut p, "presets/pinned.luau", &wet);
+    let header = "version=4\npreset='pinned'\n[params]\n[required_output_fx]\n";
+    put(&mut p, "scenes/pinned.toml", header);
+    assert!(p.call("config.check", &json!({})).is_err());
+    put(
+        &mut p,
+        "scenes/pinned.toml",
+        &format!(
+            "{header}[required_output_fx.out]\nid='post'\n[required_output_fx.out.ref]\nid='voice'\nrevision=1\ndigest='{digest}'\n"
+        ),
+    );
+    p.call("config.reload", &json!({})).unwrap();
+    p.call("scene.apply", &json!({"id":"pinned"})).unwrap();
+    let expected = p.snapshot()["graph"].clone();
+    assert_eq!(expected["output_fx"]["out"]["id"], "post");
+    p.call("scene.save", &json!({"id":"pinned","overwrite":true}))
+        .unwrap();
+    assert_eq!(p.snapshot()["graph"], expected);
+    p.inventory(&json!({"all":[]})).unwrap();
+    p.call("scene.save", &json!({"id":"pinned","overwrite":true}))
+        .unwrap();
+    p.call("scene.save", &json!({"id":"copy"})).unwrap();
+    let copy = p.call("scene.show", &json!({"id":"copy"})).unwrap();
+    assert_eq!(copy["required_output_fx"]["out"]["ref"]["digest"], digest);
+    p.call("scene.apply", &json!({"id":"copy"})).unwrap();
+    p.inventory(&json!({"all":[{"id":"mic","maxInputChannels":1}]}))
+        .unwrap();
+    assert_eq!(p.snapshot()["graph"], expected);
+    let dry = wet
+        .lines()
+        .filter(|line| !line.contains("g:output_fx"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    put(&mut p, "presets/pinned.luau", &dry);
+    for op in [
+        "config.check",
+        "config.plan",
+        "config.test",
+        "config.reload",
+    ] {
+        assert!(
+            p.call(op, &json!({})).unwrap_err().contains("output FX"),
+            "{op}"
+        );
+        assert_eq!(p.snapshot()["graph"], expected);
+    }
+}
+#[test]
+fn malformed_gain_nodes_do_not_disappear() {
+    let (_dir, mut p) = init();
+    for nodes in [
+        "{trim=g:gain('trim',-42)}",
+        "{[2]=g:gain('trim',-42)}",
+        "{g:gain('a',0),[3]=g:gain('trim',-42)}",
+    ] {
+        put(
+            &mut p,
+            "presets/broken.luau",
+            &format!(
+                "return {{build=function(ctx) local g=ctx:graph() g:route('mix','mic','out',{{channels={{{{1,1}}}},nodes={nodes}}}) return g end}}"
+            ),
+        );
+        assert!(
+            p.call("config.check", &json!({})).is_err(),
+            "accepted {nodes}"
+        );
+    }
+}
+
+#[test]
+fn catalog_checks_static_structure_but_only_builds_available_entries() {
+    let (_dir, mut p) = init();
+    put(
+        &mut p,
+        "main.luau",
+        r#"return {catalog=function(ctx)
+        return {{id="voice"},{id="record"},{id="conditional",available=ctx:available("alternate","input")}}
+    end}"#,
+    );
+    let script = r#"return {build=function(ctx)
+        assert(ctx:available("alternate","input"),"missing hardware")
+        local g=ctx:graph()
+        g:route("mix","mic","out",{channels={{1,1}},nodes={trim=g:gain("trim",-42)}})
+        return g end}"#;
+    put(&mut p, "presets/conditional.luau", script);
+    p.call("config.check", &json!({})).unwrap();
+    let inv = json!({"all":[{"id":"alternate","maxInputChannels":1}]});
+    assert!(
+        p.call("config.test", &json!({"inventory":inv}))
+            .unwrap_err()
+            .contains("nodes")
+    );
+    p.inventory(&inv).unwrap();
+    assert!(
+        p.call("config.reload", &json!({"inventory":{"all":[]}}))
+            .unwrap_err()
+            .contains("mock inventory"),
+        "mock inventory must not hide invalid available presets during reload"
+    );
+    for bad in [
+        "return {version=99}",
+        "return {routes={{gain_db=-42}}}",
+        "return {graph={},routes={}}",
+    ] {
+        put(&mut p, "presets/conditional.luau", bad);
+        assert!(p.call("config.check", &json!({})).is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn offline_scene_rejects_broken_override_references() {
+    let (_dir, mut p) = init();
+    put(
+        &mut p,
+        "scenes/broken.toml",
+        "version=4\npreset='voice'\n[required_output_fx]\n[fx.outputs.offline]\nid='lost'\n[fx.outputs.offline.ref]\nid='removed'\nrevision=1\ndigest='missing'\n",
+    );
+    let old = p.snapshot().clone();
+    for op in ["config.check", "config.reload"] {
+        assert!(
+            p.call(op, &json!({}))
+                .unwrap_err()
+                .contains("missing composite")
+        );
+        assert_eq!(p.snapshot(), &old);
+    }
+}
+
+#[test]
+fn virtual_registry_does_not_discard_unknown_device_settings() {
+    let (_dir, mut p) = init();
+    let file = "[[virtual_devices]]\nid='mix'\nname='AU WET'\nchannels=2\nlimiter=true\n";
+    put(&mut p, "virtual.toml", file);
+    p.accept_virtuals(file).unwrap();
+    put(&mut p, "virtual.toml", &format!("{file}gain_db=-42\n"));
+    assert!(
+        p.call("config.check", &json!({}))
+            .unwrap_err()
+            .contains("gain_db")
+    );
+}
+#[test]
+fn scene_preserves_bindings_when_first_parallel_cable_is_removed() {
+    let (_dir, mut p) = init();
+    put(
+        &mut p,
+        "presets/pair.luau",
+        r#"return {params={
+        left={type="number",default=-6}, right={type="number",default=-18},
+        mute_left={type="boolean",default=false}, mute_right={type="boolean",default=true}},
+        build=function(ctx)
+            local g=ctx:graph()
+            for i,id in ipairs({"left","right"}) do
+                g:route(id,"mic","mix",{channels={{i,i}},nodes={g:gain("trim",g:bind(id))},mute=g:bind("mute_"..id)})
+            end
+            return g
+        end}"#,
+    );
+    p.call("config.reload", &json!({})).unwrap();
+    p.call("preset.apply", &json!({"id":"pair"})).unwrap();
+    let mut edit = p.snapshot()["graph"].clone();
+    edit["routes"].as_array_mut().unwrap().remove(0);
+    edit["node_patch"] = json!(true);
+    p.call("scene.save", &json!({"id":"single","overlay":edit}))
+        .unwrap();
+    p.call("scene.apply", &json!({"id":"single"})).unwrap();
+    assert_eq!(p.snapshot()["routes"][0]["id"], "right");
+    p.call(
+        "scene.save",
+        &json!({"id":"single","overwrite":true,"overlay":edit}),
+    )
+    .unwrap();
+    p.call(
+        "param.set",
+        &json!({"set":{"left":-10,"right":-30,"mute_right":false,"mute_left":true}}),
+    )
+    .unwrap();
+    assert_eq!(
+        p.snapshot()["graph"]["routes"][0]["nodes"][0]["gain_db"],
+        -30.
+    );
+    assert_eq!(p.snapshot()["graph"]["routes"][0]["mute"], false);
+    let mut saved = p.call("scene.show", &json!({"id":"single"})).unwrap();
+    saved["overlay"]["routes"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("route_id");
+    put(
+        &mut p,
+        "scenes/single.toml",
+        &toml::to_string(&saved).unwrap(),
+    );
+    assert!(
+        p.call("config.reload", &json!({}))
+            .unwrap_err()
+            .contains("route_id")
+    );
+    assert_eq!(p.snapshot()["routes"][0]["id"], "right");
+}
+
+#[test]
+fn parallel_cables_require_identity_when_indistinguishable() {
+    let row = json!({"from":"mic","to":"out","from_channels":[1],"to_channels":[1],"mute":true});
+    let snapshot = json!({"routes":[{"id":"a","from":"mic","to":"out"},{"id":"b","from":"mic","to":"out"}],"graph":{"routes":[row,row]}});
+    assert!(policy::match_routes(&snapshot, std::slice::from_ref(&row), false).is_err());
+    let mut named = row.clone();
+    named["id"] = json!("b");
+    let mut new = row.clone();
+    new["id"] = json!("patch_3");
+    assert_eq!(
+        policy::match_routes(&snapshot, &[new, row, named.clone()], false).unwrap(),
+        vec![None, Some(0), Some(1)]
+    );
+    assert!(policy::match_routes(&snapshot, &[named.clone(), named], false).is_err());
+}
+
+#[test]
+fn hidden_static_fx_requires_a_valid_source() {
+    let (_dir, mut p) = init();
+    put(
+        &mut p,
+        "main.luau",
+        "return {catalog=function(ctx) return {} end}",
+    );
+    put(
+        &mut p,
+        "presets/hidden.toml",
+        r#"version=2
+[graph.output_fx.mix]
+id="post"
+[graph.output_fx.mix.ref]
+id="missing"
+revision=1
+digest="bad"
+"#,
+    );
+    assert!(
+        p.call("config.check", &json!({}))
+            .unwrap_err()
+            .contains("missing composite")
+    );
+}
+
+#[test]
+fn failed_inventory_refresh_never_becomes_a_cache_hit() {
+    let dir = tempdir().unwrap();
+    let state = dir.path().join("state");
+    std::fs::create_dir(&state).unwrap();
+    std::fs::write(state.join("accepted.json"), "{").unwrap();
+    let mut p = Policy::new(dir.path().join("config"), state);
+    let empty = json!({"all":[]});
+    for _ in 0..2 {
+        assert!(p.inventory(&empty).unwrap_err().contains("corrupt"));
+    }
+    p.call("config.init", &json!({})).unwrap();
+    p.call("config.reload", &json!({})).unwrap();
+    p.inventory(&empty).unwrap();
+}
+
+#[test]
+fn gain_edits_follow_dynamic_channels_and_preserve_deleted_cables() {
+    for op in ["settings.edit", "param.set", "scene.apply"] {
+        for case in [
+            "stereo",
+            "none",
+            "removed",
+            "changed_channels",
+            "gain_engine",
+            "offline_engine",
+            "remove_app",
+            "remove_return",
+            "missing_app",
+        ] {
+            let (dir, mut p) = init();
+            let inv = json!({"all":[{"id":"stereo","name":"Stereo","maxInputChannels":2},{"id":"mono","name":"Mono","maxInputChannels":1}]});
+            let mut connected = inv.clone();
+            connected["all"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"id":"music","name":"Music","maxInputChannels":1}));
+            p.inventory(&connected).unwrap();
+            put(
+                &mut p,
+                "presets/live.luau",
+                r#"return {scene_only=true,params={
+            mic={type="device",direction="input",default="stereo",choices={{id="@none",label="None"}}},
+            muted={type="boolean",default=true},db={type="number",default=-12}},
+            build=function(ctx,p)
+                local g=ctx:graph()
+                if ctx:available("music","input") then g:route("app","music","mix",{channels={{1,1}}}) end
+                if p.mic~="@none" and ctx:available(p.mic,"input") then
+                    g:route("send",ctx:input("mic",p.mic),"mix",{channels=ctx:channels(p.mic,"input")==2 and {{1,1},{2,1}} or {{1,1}},mute=g:bind("muted"),nodes={g:gain("trim",g:bind("db"))}})
+                end
+                g:route("return","mix","phones",{channels={{1,1}}})
+                return g
+            end}"#,
+            );
+            let initial = if case == "none" { "@none" } else { "stereo" };
+            put(
+                &mut p,
+                "scenes/live.toml",
+                &format!(
+                    "version=4\npreset='live'\n[required_output_fx]\n[params]\nmic='{initial}'\n"
+                ),
+            );
+            p.call("config.reload", &json!({})).unwrap();
+            p.call("scene.apply", &json!({"id":"live"})).unwrap();
+            let mut graph = p.snapshot()["graph"].clone();
+            graph["node_patch"] = json!(true);
+            graph["routes"][0]["nodes"] = json!([{"id":"music","builtin":"gain","gain_db":-18.0}]);
+            match case {
+                "removed" => {
+                    graph["routes"].as_array_mut().unwrap().remove(1);
+                }
+                "remove_app" => {
+                    graph["routes"].as_array_mut().unwrap().remove(0);
+                }
+                "remove_return" => {
+                    graph["routes"].as_array_mut().unwrap().pop();
+                }
+                "gain_engine" | "offline_engine" => graph["engine"]["buffer_size"] = json!(128),
+                _ => {}
+            }
+            if case == "changed_channels" {
+                graph["routes"][1]["from_channels"] = json!([2]);
+                graph["routes"][1]["to_channels"] = json!([1]);
+            }
+            p.call(
+                "scene.save",
+                &json!({"id":"live","overwrite":true,"overlay":graph}),
+            )
+            .unwrap();
+            if case == "missing_app" {
+                p.inventory(&inv).unwrap();
+                assert_eq!(p.snapshot()["patch_suspended"], true);
+            }
+            if case == "offline_engine" {
+                let mut offline = connected.clone();
+                offline["all"].as_array_mut().unwrap().remove(0);
+                p.inventory(&offline).unwrap();
+                assert_eq!(p.snapshot()["patch_suspended"], true);
+            }
+            let before = p.snapshot().clone();
+            let scene = dir.path().join("config/scenes/live.toml");
+            let bytes = std::fs::read(&scene).unwrap();
+            let args = match op {
+                "settings.edit" => json!({"id":"live","mode":"scene","set":{"mic":"mono"}}),
+                "scene.apply" => json!({"id":"live","set":{"mic":"mono"}}),
+                _ => json!({"set":{"mic":"mono"}}),
+            };
+            let change = p.call(op, &args);
+            if matches!(
+                case,
+                "removed"
+                    | "changed_channels"
+                    | "gain_engine"
+                    | "offline_engine"
+                    | "remove_app"
+                    | "remove_return"
+            ) {
+                assert!(change.unwrap_err().contains("conflict"), "{op}/{case}");
+                assert_eq!(p.snapshot(), &before);
+                assert_eq!(std::fs::read(&scene).unwrap(), bytes);
+                assert_eq!(
+                    p.call("live.diff", &json!({})).unwrap(),
+                    serde_json::Value::Null
+                );
+                continue;
+            }
+            change.unwrap();
+            assert_eq!(p.snapshot()["params"]["mic"], "mono");
+            p.call("param.set", &json!({"set":{"db":-20}})).unwrap();
+            if case == "missing_app" {
+                assert_eq!(p.snapshot()["routes"][0]["id"], "send");
+                p.inventory(&connected).unwrap();
+            }
+            assert_ne!(p.snapshot()["patch_suspended"], true);
+            assert_eq!(p.snapshot()["routes"][1]["id"], "send");
+            assert_eq!(
+                p.snapshot()["graph"]["routes"][1]["from_channels"],
+                json!([1])
+            );
+            assert_eq!(p.snapshot()["graph"]["routes"][1]["mute"], true);
+            assert_eq!(
+                p.snapshot()["graph"]["routes"][1]["nodes"][0]["gain_db"],
+                -20.0
+            );
+            assert_eq!(
+                p.snapshot()["graph"]["routes"][0]["nodes"][0]["gain_db"],
+                -18.0
+            );
+        }
+    }
+}
+
+#[test]
+fn missing_endpoint_cannot_hide_a_saved_channel_conflict() {
+    check_missing_endpoint(false, false);
+}
+
+#[test]
+fn missing_aliased_endpoints_cannot_hide_a_saved_channel_conflict() {
+    check_missing_endpoint(true, false);
+}
+
+#[test]
+fn blocked_manual_monitor_does_not_hide_a_saved_channel_conflict() {
+    check_missing_endpoint(true, true);
+}
+
+fn check_missing_endpoint(aliased: bool, manual_monitor: bool) {
+    let (dir, mut p) = init();
+    let offline =
+        json!({"all":[{"id":"stereo","maxInputChannels":2},{"id":"mono","maxInputChannels":1}]});
+    let mut connected = offline.clone();
+    connected["all"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"id":"box","maxOutputChannels":1,"maxInputChannels":1}));
+    // Missing aliases need not match either the parameter IDs or device IDs.
+    // The extra interface is used for both input and output.
+    if aliased {
+        connected["all"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"id":"duplex","maxOutputChannels":1,"maxInputChannels":1}));
+    }
+    if manual_monitor {
+        connected["all"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"id":"phones2","safeMonitor":true,"maxOutputChannels":1}));
+    }
+    p.inventory(&connected).unwrap();
+    let preset = r#"local aliased=ALIASED
+    local fields={
+        force_stereo={type="boolean",default=false},
+        fail_send={type="boolean",default=false},
+        mic={type="device",direction="input",default="mono"},db={type="number",default=-12}}
+    if aliased then
+        fields.dest={type="device",direction="output",default="box"}
+        fields.source={type="device",direction="input",default="duplex"}
+        fields.monitor={type="device",direction="output",default="duplex"}
+    end
+    return {scene_only=true,params=fields,
+        build=function(ctx,p)
+            local g=ctx:graph()
+            g:route("app","music","mix",{channels={{1,1}},nodes={g:gain("trim",g:bind("db"))}})
+            local mic=p.force_stereo and "stereo" or p.mic
+            if ctx:available(p.dest or "box","output") then
+                if p.fail_send then error("send device rejected") end
+                local dest=aliased and ctx:output("call",p.dest) or "id:box"
+                g:route("send",ctx:input("capture",mic),dest,{channels=ctx:channels(mic,"input")==2 and {{1,1},{2,1}} or {{1,1}}})
+            end
+            if not aliased then
+                g:route("return","mix","phones",{channels={{1,1}}})
+            elseif ctx:available(p.source,"input") and ctx:available(p.monitor,"output") then
+                g:route("return",ctx:input("aux",p.source),ctx:output("phones",p.monitor),{channels={{1,1}}})
+            end
+            return g
+        end}"#.replace("ALIASED", if aliased { "true" } else { "false" });
+    put(&mut p, "presets/live.luau", &preset);
+    put(
+        &mut p,
+        "scenes/live.toml",
+        "version=4\npreset='live'\n[required_output_fx]\n[params]\nmic='stereo'\n",
+    );
+    p.call("config.reload", &json!({})).unwrap();
+    p.call("scene.apply", &json!({"id":"live"})).unwrap();
+    let mut graph = p.snapshot()["graph"].clone();
+    graph["node_patch"] = json!(true);
+    graph["routes"].as_array_mut().unwrap().pop();
+    if manual_monitor {
+        graph["routes"].as_array_mut().unwrap().push(
+            json!({"from":"music","to":"id:phones2","from_channels":[1],"to_channels":[1],"nodes":[],"mute":false}),
+        );
+    }
+    let mut send_only = graph.clone();
+    send_only["routes"].as_array_mut().unwrap().remove(0);
+    p.call("scene.save", &json!({"id":"send_only","overlay":send_only}))
+        .unwrap();
+    p.call(
+        "scene.save",
+        &json!({"id":"live","overwrite":true,"overlay":graph}),
+    )
+    .unwrap();
+    // With the box still connected, clearing mic would restore the mono
+    // default. A live override can mask this until the next session.
+    let scene = dir.path().join("config/scenes/live.toml");
+    let bytes = std::fs::read(&scene).unwrap();
+    for force in [false, true] {
+        p.call("param.set", &json!({"set":{"db":-9,"force_stereo":force}}))
+            .unwrap();
+        let before = p.snapshot().clone();
+        let live = p.call("live.diff", &json!({})).unwrap();
+        assert_eq!(before["routes"][1]["id"], "send");
+        assert_eq!(before["routes"][0]["nodes"][0]["gain_db"], -9.0);
+        for preview in [true, false] {
+            let args = json!({"scene":"live","id":"mic","selection_generation":before["selection_generation"],"dry_run":preview});
+            assert!(
+                p.call("scene.param_clear", &args)
+                    .unwrap_err()
+                    .contains("conflict")
+            );
+            assert_eq!(p.snapshot(), &before);
+            assert_eq!(p.call("live.diff", &json!({})).unwrap(), live);
+            assert_eq!(std::fs::read(&scene).unwrap(), bytes);
+        }
+        p.call("param.reset", &json!({"id":"db"})).unwrap();
+        assert_eq!(p.snapshot()["routes"][0]["nodes"][0]["gain_db"], -12.0);
+        p.call("live.reset", &json!({})).unwrap();
+        p.call("scene.apply", &json!({"id":"live"})).unwrap();
+    }
+    let mut p = Policy::new(dir.path().join("config"), dir.path().join("state"));
+    p.inventory(&offline).unwrap();
+    p.call("scene.apply", &json!({"id":"send_only"})).unwrap();
+    assert_eq!(p.snapshot()["reason"], "scene_topology_unavailable");
+    p.call("param.set", &json!({"set":{"db":-6}})).unwrap();
+    p.call("param.reset", &json!({"id":"db"})).unwrap();
+    assert!(
+        p.call("param.set", &json!({"set":{"mic":"mono"}}))
+            .unwrap_err()
+            .contains("conflict")
+    );
+    assert_eq!(p.snapshot()["routes"], json!([]));
+    p.call("scene.apply", &json!({"id":"live"})).unwrap();
+    // A fresh session has no live overrides. Reset must not insert null
+    // as a Luau override table or mutate the saved scene.
+    p.call("param.reset", &json!({"id":"mic"})).unwrap();
+    let scene = dir.path().join("config/scenes/live.toml");
+    let bytes = std::fs::read(&scene).unwrap();
+    let before = p.snapshot().clone();
+    assert_eq!(before["patch_suspended"], true);
+    // A failed build on reconnection must not commit even a temporary change.
+    let live = p.call("live.diff", &json!({})).unwrap();
+    for (op, args) in [
+        ("param.set", json!({"set":{"fail_send":true}})),
+        (
+            "settings.edit",
+            json!({"id":"live","mode":"scene","set":{"fail_send":true}}),
+        ),
+    ] {
+        let err = p.call(op, &args).unwrap_err();
+        assert!(
+            err.contains("conflict") && err.contains("send device rejected"),
+            "{err}"
+        );
+        assert_eq!(p.snapshot(), &before);
+        assert_eq!(*p.inventory_snapshot(), offline);
+        assert_eq!(p.call("live.diff", &json!({})).unwrap(), live);
+        assert_eq!(std::fs::read(&scene).unwrap(), bytes);
+    }
+    for (op, args) in [
+        (
+            "settings.edit",
+            json!({"id":"live","mode":"scene","set":{"mic":"mono"}}),
+        ),
+        ("scene.apply", json!({"id":"live","set":{"mic":"mono"}})),
+        ("param.set", json!({"set":{"mic":"mono"}})),
+        ("param.set", json!({"set":{"mic":"mono"},"dry_run":true})),
+        (
+            "scene.param_clear",
+            json!({"id":"mic","scene":"live","selection_generation":before["selection_generation"]}),
+        ),
+    ] {
+        let err = p.call(op, &args).unwrap_err();
+        assert!(err.contains("conflict"), "{op} {args}: {err}");
+        assert_eq!(p.snapshot(), &before);
+        assert_eq!(std::fs::read(&scene).unwrap(), bytes);
+    }
+    p.call(
+        "settings.edit",
+        &json!({"id":"live","mode":"scene","set":{"mic":"stereo","db":-6}}),
+    )
+    .unwrap();
+    assert_eq!(p.snapshot()["routes"].as_array().unwrap().len(), 1);
+    assert_eq!(*p.inventory_snapshot(), offline);
+    assert!(
+        p.snapshot()["graph"]["devices"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|d| d["device"] != "id:box")
+    );
+    if manual_monitor {
+        let mut unsafe_output = connected.clone();
+        unsafe_output["all"]
+            .as_array_mut()
+            .unwrap()
+            .last_mut()
+            .unwrap()["safeMonitor"] = json!(false);
+        p.inventory(&unsafe_output).unwrap();
+        assert_eq!(p.snapshot()["routes"][1]["id"], "send");
+        assert_eq!(p.snapshot()["graph"]["routes"].as_array().unwrap().len(), 2);
+        assert!(
+            p.snapshot()["inactive"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|r| r["id"] == "edit:2" && r["reason"] == "scene_output_unconfirmed")
+        );
+        p.call("param.set", &json!({"set":{"db":-3}})).unwrap();
+        assert_eq!(p.snapshot()["routes"][0]["nodes"][0]["gain_db"], -3.0);
+        p.call("param.reset", &json!({"id":"db"})).unwrap();
+    }
+    p.inventory(&connected).unwrap();
+    if manual_monitor {
+        assert_eq!(p.snapshot()["graph"]["routes"][2]["to"], "id:phones2");
+    }
+    assert_eq!(p.snapshot()["routes"][0]["nodes"][0]["gain_db"], -6.0);
+    assert_eq!(p.snapshot()["routes"][1]["id"], "send");
+    assert_ne!(p.snapshot()["patch_suspended"], true);
 }

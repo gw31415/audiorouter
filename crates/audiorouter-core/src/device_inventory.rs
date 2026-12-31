@@ -44,8 +44,8 @@ fn logical_output(uid: &str, input: Option<u16>, output: Option<u16>) -> Option<
 #[test]
 fn only_microphone_mixes_mirror_input_width() {
     let token = "1234567890abcdef1234567890abcdef";
-    for prefix in ["dev.amas.virtualmix.", "dev.amas.audiorouter."] {
-        let uid = format!("{prefix}{token}");
+    {
+        let uid = format!("dev.amas.virtualmix.{token}");
         assert_eq!(logical_output(&uid, Some(2), None), Some(2));
         assert_eq!(logical_output(&uid, Some(2), Some(4)), Some(4));
         assert_eq!(logical_output(&uid, None, None), None);

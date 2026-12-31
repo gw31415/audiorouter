@@ -149,13 +149,34 @@ static void managerLayout(ARDeviceForm *manager, NSString *folder) {
         @"title":@"仮想デバイス",@"source":@"AudioRouter",@"inputs":@2,@"outputs":@2,
         @"status":@"接続済み",@"hasSettings":@YES,@"panel":@YES,@"panelSize":@[@364,@238],@"managerSize":@[@320,@160],@"remove":@YES,@"revision":@4};
     NSDictionary *mic=@{@"uid":@"microphone",@"name":@"MacBook Proのマイク",@"key":@[@"",@"connected"],
-        @"source":@"システム",@"title":@"物理機器",@"inputs":@1,@"outputs":@0,@"status":@"接続済み"};
+        @"source":@"システム",@"title":@"物理デバイス",@"inputs":@1,@"outputs":@0,@"status":@"接続済み"};
     NSDictionary *line=@{@"uid":@"line",@"name":@"モニター",@"key":key,@"renameOp":@"provider.rename",@"nameBytes":@127,@"source":@"Example",
         @"title":@"仮想デバイス",@"hasSettings":@YES,@"revision":@3,@"shown":@YES,@"remove":@YES,
-        @"removeBlocked":@"配線で使用中です。先に接続を解除してください。"};
+        @"removeBlocked":@"ルーティングで使用中です。先に接続を解除してください。"};
     NSDictionary *kind=@{@"key":key,@"update":@"set",@"settings":@[@{@"key":@"name",@"type":@"text",@"required":@YES},@{@"key":@"label",@"type":@"text",@"title":@"ラベル"}]};
-    manager.state=@{@"rows":@[panel,mic,line],@"kinds":@[kind],@"connected":@YES,@"serial":@16,@"inventory":@2,@"rev":@4};
+    manager.state=@{@"rows":@[panel,mic,line],@"kinds":@[kind],@"mixRate":@48000,@"connected":@YES,@"serial":@16,@"inventory":@2,@"rev":@4};
     [manager reload]; [manager renderFields];
+    assert(!manager.mixFooter.hidden && manager.mixRate.enabled && manager.mixRate.indexOfSelectedItem==1);
+    sent=nil;
+    [manager fire:manager.mixRate];
+    assert(!sent);
+    [manager.mixRate selectItemAtIndex:0];
+    [manager fire:manager.mixRate];
+    assert([sent[@"op"] isEqual:@"mixRate"] && [sent[@"window"] isEqual:@"devices"]);
+    assert([sent[@"value"] isEqual:@44100] && [sent[@"rev"] isEqual:@4] && [sent[@"inventory"] isEqual:@2]);
+    assert(manager.mixRate.indexOfSelectedItem==1 && !manager.waiting);
+    NSDictionary *initial=manager.state;
+    for (NSDictionary *block in @[@{@"draft":@YES},@{@"blocked":@YES},@{@"connected":@NO},
+                                  @{@"virtualError":@"未復旧"},@{@"mixRate":NSNull.null}]) {
+        NSMutableDictionary *state=initial.mutableCopy;
+        [state addEntriesFromDictionary:block];
+        manager.state=state;
+        [manager validate];
+        assert(!manager.mixRate.enabled);
+    }
+    manager.state=initial;
+    [manager validate];
+    snapshot(manager.window.contentView,folder,@"devices-rate.png");
     assert(manager.split.vertical && manager.itemsTable.style==NSTableViewStyleSourceList);
     assert(manager.itemsTable.numberOfColumns==1 && manager.itemsTable.selectedRow==0);
     assert(manager.remove.enabled && manager.primary.hidden && manager.panelContainer);
@@ -166,6 +187,10 @@ static void managerLayout(ARDeviceForm *manager, NSString *folder) {
     [manager.window setContentSize:NSMakeSize(610,320)];
     [manager layoutFields];
     [manager.window.contentView layoutSubtreeIfNeeded];
+    assert(NSMaxY(manager.itemsTable.enclosingScrollView.frame)<=NSMinY(manager.mixFooter.frame));
+    assert(NSMaxY(manager.mixFooter.frame)<=NSMinY(manager.addDevice.frame));
+    assert(NSContainsRect(manager.mixFooter.bounds,manager.mixRate.frame));
+    snapshot(manager.window.contentView,folder,@"devices-rate-narrow.png");
     assert(manager.scroll.contentSize.width>=320 && manager.scroll.contentSize.height>=198);
     assert(![(ARFormScrollView *)manager.scroll hasOverflow]);
     [manager.window setContentSize:NSMakeSize(728,470)];
@@ -186,6 +211,7 @@ static void managerLayout(ARDeviceForm *manager, NSString *folder) {
     individual[@"serial"]=@42;
     [single show:individual.copy main:nil];
     NSView *holder=single.panelContainer;
+    assert(!single.mixRate);
     assert(holder && holder!=manager.panelContainer && !single.pin && single.titleField.hidden);
     assert([single.window.title isEqual:panel[@"name"]] && !single.renameAccessory.hidden);
     assert(single.renameButton.superview==single.renameAccessory.view && single.renameButton.enabled);
@@ -344,18 +370,16 @@ static void managerLayout(ARDeviceForm *manager, NSString *folder) {
     manager.search.stringValue=@"マイク";
     [manager controlTextDidChange:[NSNotification notificationWithName:NSControlTextDidChangeNotification object:manager.search]];
     assert([manager.uid isEqual:@"microphone"] && !manager.nameField && !manager.remove.enabled);
-    NSDictionary *routing=@{@"editors":@[@{@"alias":@"録音",@"choices":@[@{@"label":@"現在の参照を維持",@"uid":@"microphone"}],@"output":@NO}]};
+    NSDictionary *routing=@{@"limiter":@{@"enabled":@YES,@"checked":@NO}};
     NSMutableDictionary *input=mic.mutableCopy;
     input[@"hasSettings"]=@YES;
     input[@"routing"]=routing;
     manager.state=@{@"rows":@[panel,input,line],@"kinds":@[kind],@"connected":@YES,@"serial":@16,@"inventory":@2,@"rev":@4};
     manager.search.stringValue=@"";
     [manager reload]; [manager renderFields];
-    assert(manager.inputs.count==4 && manager.primary.hidden);
-    snapshot(content,folder,@"devices-routing.png");
-    [manager fire:manager.inputs[@"3"]];
-    assert([sent[@"op"] isEqual:@"routing"] && [sent[@"value"][@"alias"] isEqual:@"録音"]);
-    assert((__bridge CFTypeRef)sent[@"value"][@"limiter"]==kCFBooleanFalse);
+    assert(manager.inputs.count==1 && manager.inputs[@"toggle"] && manager.primary.hidden);
+    [manager fire:manager.inputs[@"toggle"]];
+    assert([sent[@"op"] isEqual:@"routing"] && !sent[@"value"][@"alias"]);
     NSDictionary *inRow=@{@"uid":@"headset-i",@"name":@"ヘッドセット",@"inputs":@1,@"outputs":@0,@"duplicate":@YES};
     NSDictionary *outRow=@{@"uid":@"headset-o",@"name":@"ヘッドセット",@"inputs":@0,@"outputs":@2,@"duplicate":@YES};
     NSDictionary *koe=@{@"uid":@"voice",@"name":@"Koe",@"title":@"Koe"};
@@ -383,7 +407,7 @@ static void koeLayout(ARDeviceForm *manager,NSString *folder,const char *path) {
 #undef LOAD
     NSDictionary *koe=@{@"uid":@"Koe_UID",@"name":@"Koe",@"title":@"Koe",@"key":@[@"voice",@"input"],
         @"hasSettings":@YES,@"shown":@YES,@"panel":@YES,@"panelSize":@[@356,@255],@"managerSize":@[@320,@198]};
-    manager.state=@{@"rows":@[koe,@{@"uid":@"mic",@"name":@"MacBook Airのマイク",@"title":@"物理機器"}],
+    manager.state=@{@"rows":@[koe,@{@"uid":@"mic",@"name":@"MacBook Airのマイク",@"title":@"物理デバイス"}],
         @"serial":@17,@"inventory":@1,@"rev":@1,@"connected":@YES};
     [manager reload]; [manager renderFields];
     NSView *parent=manager.panelContainer;
@@ -417,7 +441,7 @@ static void addLayout(NSString *folder) {
     [f build:f.window.contentView];
     NSDictionary *name=@{@"key":@"name",@"type":@"text",@"required":@YES};
     NSArray *kinds=@[
-        @{@"key":@[@"",@"connected"],@"title":@"接続済みの機器"},
+        @{@"key":@[@"",@"connected"],@"title":@"接続済みのデバイス"},
         @{@"key":@[@"router",@"mix"],@"title":@"仮想ミックス",@"create":@"create",@"id":@"mix",@"createFields":@[name,
             @{@"key":@"id",@"type":@"text",@"title":@"ID（省略時は名前から生成）"},
             @{@"key":@"channels",@"type":@"integer",@"min":@1,@"max":@16,@"title":@"チャンネル数",@"default":@2},
@@ -425,7 +449,7 @@ static void addLayout(NSString *folder) {
             @{@"key":@"limiter",@"type":@"bool",@"title":@"出力リミッター（LIM）",@"default":@NO}]},
         @{@"key":@[@"capture",@"app"],@"title":@"アプリ音声入力",@"create":@"create",@"id":@"app",@"createFields":@[name]},
         @{@"key":@[@"voice",@"fixed"],@"title":@"Koe",@"uid":@"voice"},
-        @{@"key":@[@"",@"offline"],@"title":@"未接続の機器",@"offline":@YES,@"createFields":@[name]}];
+        @{@"key":@[@"",@"offline"],@"title":@"未接続のデバイス",@"offline":@YES,@"createFields":@[name]}];
     NSArray *rows=@[
         @{@"key":kinds[0][@"key"],@"uid":@"mic",@"name":@"MacBook Airのマイク"},
         @{@"key":kinds[0][@"key"],@"uid":@"speakers",@"name":@"MacBook Airのスピーカー"},
@@ -449,7 +473,7 @@ static void addLayout(NSString *folder) {
             [(NSPopUpButton *)f.inputs[@"channels"] selectItemWithTitle:@"6"];
             [(NSSwitch *)f.inputs[@"limiter"] setState:NSControlStateValueOn];
         }
-        if (i==4) assert([f.primary.title isEqual:@"配線図に仮置き"]);
+        if (i==4) assert([f.primary.title isEqual:@"パッチベイに仮置き"]);
         snapshot(f.window.contentView,folder,[NSString stringWithFormat:@"add-%ld.png",(long)i]);
     }
     [f.types selectRowIndexes:[NSIndexSet indexSetWithIndex:1] byExtendingSelection:NO];
@@ -519,24 +543,17 @@ int main(int argc, char **argv) {
         }
         ARTools *form=[ARTools new];
         form.key=@"settings";
-        NSRect frame=NSMakeRect(0,0,450,407);
+        NSRect frame=NSMakeRect(0,0,450,353);
         form.window=[[ARToolWindow alloc]initWithContentRect:frame styleMask:NSWindowStyleMaskTitled backing:NSBackingStoreBuffered defer:NO];
         NSView *content=[[TestContent alloc]initWithFrame:frame];
         form.window.contentView=content;
         [form buildSettings:content];
-        NSMutableDictionary *state=[@{@"serial":@1,@"rev":@4,@"inventory":@9,@"connected":@YES,@"zoom":@100,@"rate":@48000,@"align":@YES,@"center":@YES} mutableCopy];
+        NSMutableDictionary *state=[@{@"serial":@1,@"rev":@4,@"inventory":@9,@"connected":@YES,@"zoom":@100,@"engine":@{@"sample_rate":@96000},@"align":@YES,@"center":@YES} mutableCopy];
         form.state=state;
         [form updateControls:YES];
-        assert(!sent && NSHeight(content.frame)==407);
-        snapshot(content,folder,@"after-06-settings.png");
-        NSRect stable=form.window.frame;
-        form.tabs.selectedSegment=1;
-        [form selectPage:nil];
-        assert(form.general.hidden && NSEqualRects(stable,form.window.frame));
-        snapshot(content,folder,@"after-07-mix.png");
-        form.tabs.selectedSegment=0;
-        [form selectPage:nil];
-        assert(!form.general.hidden && NSEqualRects(stable,form.window.frame));
+        assert(!sent && NSHeight(content.frame)==353 && !form.tabs);
+        assert([form.rate.titleOfSelectedItem isEqual:@"96000 Hz"] && form.buffer && form.scale);
+        snapshot(content,folder,@"settings.png");
         ARDeviceForm *manager=[ARDeviceForm new];
         manager.manager=YES;
         manager.key=@"devices";
@@ -545,10 +562,12 @@ int main(int argc, char **argv) {
         manager.window=[[ARDeviceWindow alloc]initWithContentRect:area styleMask:NSWindowStyleMaskTitled backing:NSBackingStoreBuffered defer:NO];
         manager.window.contentView=[[TestContent alloc]initWithFrame:area];
         [manager build:manager.window.contentView];
-        NSString *reason=@"配線の下書き「入力 → 出力」で使用中です。先に接続を解除してください。";
+        NSString *reason=@"ルーティングの下書き「入力 → 出力」で使用中です。先に接続を解除してください。";
         NSMutableDictionary *device=[@{@"uid":@"test",@"name":@"入力",@"remove":@YES,@"removeBlocked":reason} mutableCopy];
         manager.state=@{@"connected":@YES,@"rows":@[device]};
         [manager validate];
+        assert(manager.mixFooter.hidden && !manager.mixRate.enabled);
+        assert(NSMaxY(manager.itemsTable.enclosingScrollView.frame)==NSMaxY(manager.mixFooter.frame));
         assert(!manager.remove.enabled && [manager.remove.toolTip isEqual:reason] && !manager.hint.stringValue.length);
         device[@"removeBlocked"]=NSNull.null;
         [manager validate];
@@ -566,7 +585,7 @@ int main(int argc, char **argv) {
         ARFormsSync(@{@"devices":inventory.copy},form.window);
         unsigned old=failures;
         inventory[@"reply"]=@{@"done":@YES};
-        inventory[@"failures"]=@[@"機器一覧を取得できません"];
+        inventory[@"failures"]=@[@"デバイス一覧を取得できません"];
         inventory[@"failureKeys"]=@[@[@"provider",@"offline"]];
         ARFormsSync(@{@"devices":inventory.copy},form.window);
         assert(failures==old+1);

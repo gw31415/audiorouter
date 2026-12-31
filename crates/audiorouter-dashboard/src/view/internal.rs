@@ -196,7 +196,7 @@ impl Session {
                 ("Koe を追加", "koe"),
                 ("仮想ミキサーを追加", "mix"),
                 ("複合デバイスを追加…", "picker"),
-                ("機器を整列", "align"),
+                ("デバイスを整列", "align"),
             ] {
                 items.push(item(title, op));
             }
@@ -224,7 +224,10 @@ impl Dashboard {
         let op = strval(&e["op"]);
         let a = match op {
             name if name.starts_with("publish:") && s.inline() => {
-                let Ok(i) = name[8..].parse::<usize>() else {
+                let Some((i, channels)) = name[8..]
+                    .split_once(':')
+                    .and_then(|(i, n)| Some((i.parse::<usize>().ok()?, n.parse::<u16>().ok()?)))
+                else {
                     return;
                 };
                 let catalog = self.device_inventory();
@@ -240,7 +243,7 @@ impl Dashboard {
                 }
                 if let Err(msg) = self.request_publication(
                     row,
-                    &json!({"published":state["published"]!=true,"port":state["ports"][i]}),
+                    &json!({"published":state["published"]!=true,"port":state["ports"][i],"channels":channels}),
                     0,
                 ) {
                     crate::failure::report(None, &msg);
@@ -531,7 +534,7 @@ impl Dashboard {
                 let menu = s.menu(&e);
                 if list(&menu["items"]).is_empty() {
                     s.message = if op == "devices" {
-                        "追加できる機器がありません。"
+                        "追加できるデバイスがありません。"
                     } else {
                         "先に複合デバイスを登録してください。"
                     }

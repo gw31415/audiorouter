@@ -20,7 +20,6 @@ pub(crate) mod native;
 #[path = "native_preset.rs"]
 pub(crate) mod native_preset;
 pub(crate) mod patchbay;
-mod roles;
 mod route_access;
 pub(crate) mod route_fx;
 pub(crate) mod tools;
@@ -110,9 +109,16 @@ pub(crate) fn route_description(
 pub(crate) fn endpoint(d: &Value) -> String {
     format!("id:{}", strval(&d["id"]))
 }
+fn inactive_label(row: &Value) -> String {
+    if let Some(message) = row["message"].as_str().filter(|m| !m.trim().is_empty()) {
+        return message.to_owned();
+    }
+    format!("{}   ·   {}", strval(&row["id"]), strval(&row["reason"]))
+}
+
 fn recovery(s: &Value) -> Option<(&'static str, &str)> {
     let reason = match s["reason"].as_str()? {
-        "scene_topology_unavailable" => "保存時の機器構成で接続できません。",
+        "scene_topology_unavailable" => "デバイス構成が変わり、一部の接続を停止しています。",
         "scene_output_unconfirmed" => "保存時の出力先を確認できません。",
         _ => return None,
     };
@@ -316,18 +322,13 @@ impl Dashboard {
     pub(crate) fn route_label(&self, i: usize) -> String {
         let d = self.data();
         let mut states = vec![];
-        if d["panic"] == true {
-            states.push("緊急停止中");
-        } else if d["paused"] == true {
+        if d["paused"] == true {
             states.push("オフ");
-        }
-        if d["muted"] == true {
-            states.push("全体をミュート");
         }
         match strval(&d["route_reasons"][i]["code"]) {
             "stream_unavailable" => states.push("音声ストリームを利用できません"),
             "digital_feedback" => states.push("ループを検出"),
-            "device_unavailable" => states.push("機器待ち"),
+            "device_unavailable" => states.push("デバイス待ち"),
             "app_unavailable" => states.push("入力を利用できません"),
             _ => states.extend(group::empty_summary(d, &self.state.devices, i)),
         }
@@ -423,10 +424,9 @@ impl Dashboard {
                             f["key"] == drag.field["key"] && f["value"] == drag.field["value"]
                         })
                 })
+                && let Err(msg) = self.update_node(id, &json!({(strval(&drag.field["key"])):val}))
             {
-                if let Err(msg) = self.update_node(id, &json!({(strval(&drag.field["key"])):val})) {
-                    crate::failure::report(None, &msg);
-                }
+                crate::failure::report(None, &msg);
             }
             return;
         }
@@ -865,7 +865,7 @@ impl Dashboard {
         let mut body = col().gap_3();
         let locked = self.layout.locked;
         for (title, action, enabled) in [
-            ("機器を整列", ActionSpec::Align, self.layout.can_align()),
+            ("デバイスを整列", ActionSpec::Align, self.layout.can_align()),
             (
                 "表示を中央に戻す",
                 ActionSpec::Center,
@@ -878,7 +878,7 @@ impl Dashboard {
                 body.child(label(title).opacity(0.5))
             };
         }
-        body = body.child(self.switch("機器の位置を固定", locked, ActionSpec::Lock, cx));
+        body = body.child(self.switch("デバイスの位置を固定", locked, ActionSpec::Lock, cx));
         let scale = widgets::slider((self.zoom - 0.7) / 0.9)
             .flex_1()
             .mx_2()
@@ -963,7 +963,7 @@ impl Dashboard {
             root = root.child(
                 row()
                     .when(glass, |d| d.bg(rgb(PANEL)).px_3())
-                    .child(label("未適用の配線があります"))
+                    .child(label("未適用のルーティングがあります"))
                     .child(self.btn("適用", ACTIVE, call("draft.apply", json!({})), cx))
                     .child(self.btn(
                         "確認",
@@ -1064,15 +1064,15 @@ impl Dashboard {
         }
         if count == 0 {
             root = root.child(label(if source.is_some() {
-                "出力機器が見つかりません。"
+                "出力デバイスが見つかりません。"
             } else {
-                "入力機器が見つかりません。"
+                "入力デバイスが見つかりません。"
             }));
         }
         if !output_only.is_empty() {
             root = root
                 .child(div().h_px().bg(rgb(LINE)))
-                .child(label("出力専用の機器は入力を選んだ後に指定できます。"));
+                .child(label("出力専用のデバイスは入力を選んだ後に指定できます。"));
             for (title, outputs) in output_only {
                 root = root.child(
                     row()
@@ -1093,7 +1093,7 @@ impl Dashboard {
         let graph = self.data()["graph"].clone();
         let r = &graph["routes"][i];
         if !r.is_object() {
-            return label("配線を選択してください");
+            return label("接続を選択してください");
         }
         let access = self.route_access(i);
         let mut root = col().child(format!(
@@ -1329,11 +1329,7 @@ impl Dashboard {
                     root = root.child(label(status));
                 }
                 for r in list(&s["inactive"]) {
-                    root = root.child(label(format!(
-                        "{}   ·   {}",
-                        strval(&r["id"]),
-                        strval(&r["reason"])
-                    )))
+                    root = root.child(label(inactive_label(r)))
                 }
                 for (i, r) in list(&self.data()["graph"]["routes"])
                     .to_vec()
@@ -1368,9 +1364,7 @@ fn edge_refs<'a>(n: &'a Value, out: &mut Vec<&'a str>) {
 }
 impl Dashboard {
     fn router_off(&self) -> bool {
-        self.state.status["ok"] == true
-            && self.data()["paused"] == true
-            && self.data()["panic"] != true
+        self.state.status["ok"] == true && self.data()["paused"] == true
     }
 
     fn off_overlay(&mut self, _cx: &Context<Self>) -> Div {
@@ -1513,7 +1507,8 @@ impl Render for Dashboard {
                 bar = self.compact_bar(&s, cx)
             }
             bar = self.status_bar(bar, cx);
-            let new_setup = self.layout.pins.is_empty()
+            let new_setup = s["configured"] != true
+                && self.layout.pins.is_empty()
                 && list(&s["presets"]).is_empty()
                 && !compact::has_preset_fields(&s)
                 && list(&self.data()["graph"]["routes"]).is_empty();
@@ -1706,6 +1701,15 @@ mod tests {
         }
         for bad in ["0", "8193", "1.5", "NaN"] {
             assert!(number_input(&frames, bad).is_err());
+        }
+    }
+    #[::core::prelude::v1::test]
+    fn inactive_cable_label_uses_one_message_or_the_legacy_id_and_reason() {
+        let mut r = json!({"id":"edit:4","reason":"missing","message":"edit:4   ·   停止中"});
+        assert_eq!(inactive_label(&r), "edit:4   ·   停止中");
+        for missing in [json!(null), json!(" ")] {
+            r["message"] = missing;
+            assert_eq!(inactive_label(&r), "edit:4   ·   missing");
         }
     }
     #[::core::prelude::v1::test]

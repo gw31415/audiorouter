@@ -5,7 +5,6 @@ use super::*;
 fn root(page: &str) -> Option<&'static str> {
     match page {
         "settings" | "sample_rate" | "buffer_size" => Some("settings"),
-        "roles" => Some("roles"),
         "virtuals" => Some("virtuals"),
         "bottom" => Some("bottom"),
         _ => None,
@@ -13,10 +12,9 @@ fn root(page: &str) -> Option<&'static str> {
 }
 fn title(page: &str) -> &'static str {
     match page {
-        "roles" => "機器の役割",
         "virtuals" => "デバイスを追加",
         "sample_rate" => "サンプルレート",
-        "buffer_size" => "バッファサイズ",
+        "buffer_size" => "I/Oバッファサイズ",
         "bottom" => "診断とログ",
         _ => "設定",
     }
@@ -78,17 +76,10 @@ impl Render for Utility {
                         .child(Dashboard::pointer_capture(cx))
                         .child(label("オーディオ"))
                         .child(model.engine_settings(page, cx))
-                        .child(model.entry(
-                            "機器の役割",
-                            "割り当て",
-                            ActionSpec::Panel("roles"),
-                            cx,
-                        ))
                         .child(div().h_px().bg(rgb(LINE)))
-                        .child(label("配線図"))
+                        .child(label("パッチベイ"))
                         .child(model.layout_tools(cx)),
                     "sample_rate" | "buffer_size" => body.child(model.engine_settings(page, cx)),
-                    "roles" => body.child(model.role_settings(cx)),
                     "virtuals" => body.child(model.virtual_list(cx)),
                     _ => body.child(model.tool_component(page, cx)),
                 };
@@ -178,7 +169,6 @@ impl Dashboard {
                 }
             }
             let dimensions = match home {
-                "roles" => size(px(530.), px(550.)),
                 "virtuals" => size(px(500.), px(560.)),
                 "bottom" => size(px(680.), px(470.)),
                 _ => size(px(420.), px(430.)),
@@ -261,18 +251,6 @@ impl Dashboard {
             ]})
         };
         self.component(compact::slot(&s["view"], page).unwrap_or(&fallback), &s, cx)
-    }
-}
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[::core::prelude::v1::test]
-    fn auxiliary_pages_reuse_their_own_window() {
-        assert_eq!(root("settings"), root("sample_rate"));
-        assert_ne!(root("bottom"), root("virtuals"));
-        for key in ["processor", "selected", "channels", "pick", "more"] {
-            assert!(root(key).is_none());
-        }
     }
 }
 
@@ -438,5 +416,18 @@ impl Dashboard {
                 });
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[::core::prelude::v1::test]
+    fn auxiliary_pages_reuse_their_own_window() {
+        assert_eq!(root("settings"), root("sample_rate"));
+        assert_ne!(root("bottom"), root("virtuals"));
+        for key in ["processor", "selected", "channels", "pick", "more"] {
+            assert!(root(key).is_none());
+        }
     }
 }

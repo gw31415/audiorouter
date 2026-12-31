@@ -623,7 +623,7 @@ impl Layout {
                 base_extent.x = base_extent.x.max(p.x);
                 base_extent.y = base_extent.y.max(p.y);
             }
-            self.pan = self.pan + (base_extent - (hi - lo)) * (0.5 * *zoom);
+            self.pan += (base_extent - (hi - lo)) * (0.5 * *zoom);
         }
     }
 
@@ -821,11 +821,7 @@ fn relocated(old: &Value, index: usize, new: &Value) -> Option<usize> {
 }
 
 pub(crate) fn active(d: &Value) -> bool {
-    d["runtime"]["state"] == "running"
-        && d["paused"] != true
-        && d["panic"] != true
-        && d["muted"] != true
-        && d["error"].is_null()
+    d["runtime"]["state"] == "running" && d["paused"] != true && d["error"].is_null()
 }
 impl Dashboard {
     fn set_wire_hover(&mut self, next: Option<usize>, cx: &mut Context<Self>) {
@@ -911,12 +907,12 @@ impl Dashboard {
         let (mut cards, links) = group::displayed_cards(self.data(), &self.state.devices);
         group::include_pins(&mut cards, &self.state.devices, &self.layout.pins);
         let Some(card) = cards.get(&self.item) else {
-            return label("機器が見つかりません。");
+            return label("デバイスが見つかりません。");
         };
         let mut body = col().child(self.card_name(&self.item, &card.title));
         if !links.iter().flatten().any(|key| key == &self.item) {
             return body.child(label("接続はありません。")).child(self.btn(
-                "配線図から取り除く",
+                "パッチベイから取り除く",
                 PANEL,
                 ActionSpec::Unpin(self.item.clone()),
                 cx,
@@ -1052,7 +1048,7 @@ impl Dashboard {
         let mut pan = self.layout.pan + origin_offset;
         // Account for automatic centering changing with the new scale.
         if let Some(target) = self.layout.wheel_origin.take() {
-            self.layout.pan = self.layout.pan + (target - pan);
+            self.layout.pan += target - pan;
             self.layout.changed();
             pan = target;
         }
@@ -1069,9 +1065,9 @@ impl Dashboard {
                 x.clamp(16., (width - w - 16.).max(16.)) - x,
                 y.clamp(16., (height - h - 16.).max(16.)) - y,
             );
-            self.layout.pan = self.layout.pan + delta;
+            self.layout.pan += delta;
             self.layout.changed();
-            pan = pan + delta;
+            pan += delta;
             self.save_layout();
         }
         for (k, p) in &mut positions {

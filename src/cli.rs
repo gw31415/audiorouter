@@ -21,7 +21,7 @@ fn input(path: &str) -> Result<String> {
     ensure!(s.len() < audiorouter::LIMIT as usize, "input too large");
     Ok(s)
 }
-fn assignment(args: &mut Value, s: &str) -> Result<()> {
+fn parse_key_value(args: &mut Value, s: &str) -> Result<()> {
     ensure!(
         args.get("set").is_none_or(Value::is_object),
         "set must be an object"
@@ -55,7 +55,7 @@ fn parse(tokens: Vec<String>) -> Result<Value> {
                 }
             }
             "--stdin" => args["source"] = json!(input("-")?),
-            "--set" => assignment(&mut args, &next()?)?,
+            "--set" => parse_key_value(&mut args, &next()?)?,
             "--if-revision" => req["if_revision"] = json!(next()?.parse::<u64>()?),
             "--wait" => req["wait"] = json!(next()?),
             "--timeout-ms" => req["timeout_ms"] = json!(next()?.parse::<u64>()?),
@@ -92,11 +92,6 @@ fn parse(tokens: Vec<String>) -> Result<Value> {
         "rpc" => it.next().context("rpc METHOD --input -")?,
         "status" | "events" | "logs" | "metrics" | "doctor" | "dashboard" | "tui" | "schema"
         | "capabilities" | "batch" | "completions" => first,
-        "panic" => match it.next() {
-            Some(v) if v == "clear" => "panic.clear".into(),
-            Some(_) => bail!("expected panic clear"),
-            None => first,
-        },
         _ => format!(
             "{}.{}",
             first,
@@ -110,18 +105,37 @@ fn parse(tokens: Vec<String>) -> Result<Value> {
     let mut pos = it.collect::<Vec<_>>();
     if op == "param.set" && pos.iter().any(|s| s.contains('=')) {
         for s in pos.drain(..) {
-            assignment(&mut args, &s)?;
+            parse_key_value(&mut args, &s)?;
         }
     }
-    if op == "startup.set" && pos.len() == 2 {
-        args["mode"] = json!(pos.remove(0));
-    }
     if let Some(id) = pos.first() {
+        ensure!(args.get("id").is_none(), "duplicate argument id");
         args["id"] = json!(id);
     }
     if let Some(s) = pos.get(1) {
-        args["value"] = parse_value(s);
-        args["name"] = json!(s);
+        match op.as_str() {
+            "scene.rename" | "scene.duplicate" | "preset.duplicate" | "virtual.create"
+            | "virtual.update" => {
+                ensure!(
+                    args.get("name").is_none() && args.get("value").is_none(),
+                    "duplicate name"
+                );
+                args["name"] = json!(s);
+            }
+            "param.set" => {
+                ensure!(
+                    args.get("value").is_none() && args["set"].get(&pos[0]).is_none(),
+                    "duplicate parameter"
+                );
+                args.as_object_mut().unwrap().remove("id");
+                parse_key_value(&mut args, &format!("{}={s}", pos[0]))?;
+            }
+            "source.put" | "preset.create" | "preset.update" => {
+                ensure!(args.get("source").is_none(), "duplicate source");
+                args["source"] = json!(s);
+            }
+            _ => bail!("unexpected positional argument {s}"),
+        }
     }
     ensure!(pos.len() <= 2, "unexpected positional arguments");
     ensure!(args.is_object(), "method arguments must be a JSON object");
@@ -132,7 +146,7 @@ fn parse(tokens: Vec<String>) -> Result<Value> {
 pub fn run(tokens: Vec<String>) -> Result<Value> {
     if tokens.iter().any(|s| s == "--help" || s == "-h") {
         println!(
-            "AudioRouter {}\n\naudiorouter [COMMAND [ACTION] [ID]] [--set KEY=VALUE] [--json]\naudiorouter rpc METHOD --input - [--if-revision N] [--request-id ID]\naudiorouter events [--since CURSOR] --ndjson\n\nSetup\n  audiorouter composite plan|verify FILE --json\n  audiorouter service enable --now\n  audiorouter config init\n  audiorouter device list --json\n  audiorouter virtual list --json\n  audiorouter config plan --json\n  audiorouter config reload\n  audiorouter preset form record --json\n  audiorouter preset apply record --set input_device=ENDPOINT_ID --set output_device=@auto\n  audiorouter route list\n  audiorouter scene save quiet\n\nOptions\n  --input FILE|-     read a JSON argument object\n  --stdin            read source from stdin\n  --set KEY=VALUE    typed assignment, repeatable\n  --dry-run          preview a supported operation without applying\n  --hash TOKEN       source.read hash for replacing or deleting a file\n  --if-revision N    reject stale edits\n  --request-id ID    deduplicate single requests (excludes events and watch)\n  --wait STAGE       accepted, applied, flowing [--timeout-ms N]\n  --json             one structured response, including errors\n  --ndjson           line-delimited watch output\n  --source           print raw source for view get or source read\n  --inventory FILE   simulated inventory for config test\n\nLocal: service status/start/stop/restart/enable/disable [--now], dashboard, tui\nUse schema --json for method arguments. Daemon methods:\n{}",
+            "AudioRouter {}\n\naudiorouter [COMMAND [ACTION] [ID]] [--set KEY=VALUE] [--json]\naudiorouter rpc METHOD --input - [--if-revision N] [--request-id ID]\naudiorouter events [--since CURSOR] --ndjson\n\nSetup\n  audiorouter composite plan|verify FILE --json\n  audiorouter service enable --now\n  audiorouter config init\n  audiorouter device list --json\n  audiorouter virtual list --json\n  audiorouter config plan --json\n  audiorouter config reload\n  audiorouter preset form record --json\n  audiorouter preset apply record --set input_device=ENDPOINT_ID --set output_device=@auto\n  audiorouter route list\n  audiorouter scene save quiet\n\nOptions\n  --input FILE|-     read a JSON argument object\n  --stdin            read source from stdin\n  --set KEY=VALUE    set a parameter, repeatable\n  --dry-run          preview a supported operation without applying\n  --hash TOKEN       source.read hash for replacing or deleting a file\n  --if-revision N    reject stale edits\n  --request-id ID    deduplicate single requests (excludes events and watch)\n  --wait STAGE       accepted, applied, flowing [--timeout-ms N]\n  --json             one structured response, including errors\n  --ndjson           line-delimited watch output\n  --source           print raw source for view get or source read\n  --inventory FILE   simulated inventory for config test\n\nLocal: service status/start/stop/restart/enable/disable [--now], dashboard, tui\nUse schema --json for method arguments. Daemon methods:\n{}",
             env!("APP_VERSION"),
             crate::daemon::operations().join("  ")
         );
@@ -311,61 +325,6 @@ pub fn run(tokens: Vec<String>) -> Result<Value> {
         other => Ok(other?),
     }
 }
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn streams_reject_cached_request_ids() {
-        for cmd in [
-            "events --since 1",
-            "meter watch",
-            "device watch",
-            "preset watch",
-            "view watch",
-            "rpc meter.watch",
-        ] {
-            let parse_cmd = |line: &str| parse(line.split_whitespace().map(String::from).collect());
-            assert!(parse_cmd(cmd).is_ok());
-            assert!(
-                parse_cmd(&format!("{cmd} --request-id fixed"))
-                    .unwrap_err()
-                    .to_string()
-                    .contains("--request-id")
-            );
-        }
-        assert_eq!(
-            parse(vec!["status".into(), "--request-id".into(), "once".into()]).unwrap()["request_id"],
-            "once"
-        );
-    }
-    #[test]
-    fn virtual_update_keeps_id_and_display_name_as_strings() {
-        let req = parse(
-            "virtual update 123 --name true --channels 4 --low-latency false --limiter true"
-                .split_whitespace()
-                .map(String::from)
-                .collect(),
-        )
-        .unwrap();
-        assert_eq!(req["op"], "virtual.update");
-        assert_eq!(
-            req["args"],
-            json!({"id":"123","name":"true","channels":4,"low_latency":false,"limiter":true})
-        );
-    }
-    #[test]
-    fn structured() {
-        let req = parse(
-            "preset apply voice --set pitch=-2 --set monitor=false --json --if-revision 9"
-                .split_whitespace()
-                .map(String::from)
-                .collect(),
-        )
-        .unwrap();
-        assert_eq!(req["args"]["set"], json!({"pitch":-2,"monitor":false}));
-        assert_eq!(req["if_revision"], 9);
-    }
-}
 
 // Exercise the actual signed loader on the CLI main thread. No streams,
 // device writes, daemon edits or configuration changes.
@@ -395,4 +354,90 @@ fn verify_composite(instance: audiorouter_core::composite::Instance) -> Result<V
     Ok(success(
         json!({"peak":peak,"first_nonzero":first,"latency_frames":delay,"frames":15360,"id":instance.id}),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn streams_reject_cached_request_ids() {
+        for cmd in [
+            "events --since 1",
+            "meter watch",
+            "device watch",
+            "preset watch",
+            "view watch",
+            "rpc meter.watch",
+        ] {
+            let parse_cmd = |line: &str| parse(line.split_whitespace().map(String::from).collect());
+            assert!(parse_cmd(cmd).is_ok());
+            assert!(
+                parse_cmd(&format!("{cmd} --request-id fixed"))
+                    .unwrap_err()
+                    .to_string()
+                    .contains("--request-id")
+            );
+        }
+        assert_eq!(
+            parse(vec!["status".into(), "--request-id".into(), "once".into()]).unwrap()["request_id"],
+            "once"
+        );
+    }
+    #[test]
+    fn virtual_publish_preserves_review() {
+        let request =
+            |cmd: &str| parse(cmd.split_whitespace().map(String::from).collect()).unwrap();
+        assert_eq!(request("virtual plan --json")["op"], "virtual.plan");
+        let publish = request("virtual publish --hash sha256:abc --if-revision 42");
+        assert_eq!(publish["op"], "virtual.publish");
+        assert_eq!(publish["args"]["hash"], "sha256:abc");
+        assert_eq!(publish["if_revision"], 42);
+    }
+    #[test]
+    fn virtual_update_keeps_id_and_display_name_as_strings() {
+        let req = parse(
+            "virtual update 123 --name true --channels 4 --low-latency false --limiter true"
+                .split_whitespace()
+                .map(String::from)
+                .collect(),
+        )
+        .unwrap();
+        assert_eq!(req["op"], "virtual.update");
+        assert_eq!(
+            req["args"],
+            json!({"id":"123","name":"true","channels":4,"low_latency":false,"limiter":true})
+        );
+    }
+    #[test]
+    fn positional_values_do_not_override_the_target_or_add_unrelated_fields() {
+        let request = |cmd: &str| parse(cmd.split_whitespace().map(String::from).collect());
+        assert_eq!(
+            request("scene rename a 123").unwrap()["args"],
+            json!({"id":"a","name":"123"})
+        );
+        assert_eq!(
+            request("param set muted true").unwrap()["args"],
+            json!({"set":{"muted":true}})
+        );
+        for cmd in [
+            "scene delete a b",
+            "route remove a b",
+            "scene rename a b --name c",
+            "param set muted true --set muted=false",
+        ] {
+            assert!(request(cmd).is_err(), "{cmd}");
+        }
+    }
+    #[test]
+    fn structured() {
+        let req = parse(
+            "preset apply voice --set pitch=-2 --set monitor=false --json --if-revision 9"
+                .split_whitespace()
+                .map(String::from)
+                .collect(),
+        )
+        .unwrap();
+        assert_eq!(req["args"]["set"], json!({"pitch":-2,"monitor":false}));
+        assert_eq!(req["if_revision"], 9);
+    }
 }

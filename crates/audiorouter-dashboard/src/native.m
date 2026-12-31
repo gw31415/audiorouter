@@ -249,7 +249,7 @@ static void ARUpdateResume(NSView *metal, id revision) {
         button.title = @"オンにする";
         button.keyEquivalent = @"\r";
         button.accessibilityLabel = button.title;
-        button.accessibilityHelp = @"AudioRouterはオフです。音声の配線を再開します。";
+        button.accessibilityHelp = @"AudioRouterはオフです。音声のルーティングを再開します。";
         button.target = button;
         button.action = @selector(resume:);
         button.wantsLayer = YES;

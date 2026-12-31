@@ -219,9 +219,8 @@ pub(crate) fn has_settings(
             .find(|p| p["id"] == *id)
             .is_some_and(|p| has_device_settings(devices, strval(&p["uid"]))),
         ActionSpec::Card(key) => {
-            !device_edit::editors(data, devices, key, links).is_empty()
-                || context_menu::limiter_item(data, devices, key, links, action, &mut json!({}))
-                    .is_some_and(|row| row["enabled"] == true)
+            context_menu::limiter_item(data, devices, key, links, action, &mut json!({}))
+                .is_some_and(|row| row["enabled"] == true)
         }
         _ => false,
     }

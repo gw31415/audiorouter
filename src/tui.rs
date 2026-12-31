@@ -9,6 +9,7 @@ use crossterm::{
 };
 use serde_json::{Value, json};
 use std::{
+    collections::HashMap,
     io::{self, Write},
     time::{Duration, Instant},
 };
@@ -61,6 +62,7 @@ struct View {
     selected: Option<usize>,
     confirm_reload: Option<Value>,
     offset: usize,
+    viewport: usize,
     message: String,
 }
 impl View {
@@ -93,6 +95,49 @@ impl View {
             }
         }
         self.routes = routes;
+    }
+    fn selected_row(&self) -> Option<usize> {
+        let selected = self.selected?;
+        let preceding = list(&self.routes).get(..selected)?;
+        Some(
+            preceding
+                .iter()
+                .enumerate()
+                .map(|(i, r)| {
+                    let reason = text(&self.status["data"]["route_reasons"][i]["code"]);
+                    1 + usize::from(!reason.is_empty())
+                        + list(&r["from_channels"])
+                            .len()
+                            .min(list(&r["to_channels"]).len())
+                })
+                .sum(),
+        )
+    }
+    fn mute_args(&mut self, kind: event::KeyEventKind) -> Option<Value> {
+        if kind != event::KeyEventKind::Press {
+            return None;
+        }
+        if !(self.offset..self.offset + self.viewport).contains(&self.selected_row()?) {
+            self.message = "Selected route off screen. Use arrow keys to select a route.".into();
+            return None;
+        }
+        let route = &self.routes[self.selected?];
+        if let Some(binding) = route["bindings"]["mute"].as_str()
+            && list(&self.routes)
+                .iter()
+                .any(|other| other["id"] != route["id"] && other["bindings"]["mute"] == binding)
+        {
+            self.message =
+                "Mute is shared across routes. Edit the preset parameter instead.".into();
+            return None;
+        }
+        let data = &self.status["data"];
+        let mut args = json!({"id":route["id"], "set":{"mute":route["mute"] != true},
+            "inventory_generation":data["inventory_generation"].as_u64()?});
+        if let Some(generation) = data["snapshot"]["selection_generation"].as_u64() {
+            args["selection_generation"] = json!(generation);
+        }
+        Some(args)
     }
     fn reload_ready(&mut self) -> bool {
         let revision = &self.status["revision"];
@@ -131,11 +176,25 @@ impl View {
         let mut rows = vec![];
         let s = &self.status["data"];
         let col = (width.saturating_sub(17) / 2).max(8);
+        let entries = list(&levels["meters"]);
+        // For four stereo routes or fewer, scanning avoids an allocation
+        // and is at least as fast as indexing every meter.
+        let meters = (entries.len() > 16 && list(&self.routes).len() > 4).then(|| {
+            let mut index = HashMap::with_capacity(entries.len());
+            for m in entries {
+                let key = (text(&m["alias"]), text(&m["side"]), m["channel"].as_u64());
+                index.entry(key).or_insert(m);
+            }
+            index
+        });
         let meter = |alias: &str, side: &str, channel: &Value| {
-            let m = list(&levels["meters"])
-                .iter()
-                .find(|m| m["alias"] == alias && m["side"] == side && &m["channel"] == channel)
-                .unwrap_or(&Value::Null);
+            let m = match &meters {
+                Some(index) => index.get(&(alias, side, channel.as_u64())).copied(),
+                None => entries
+                    .iter()
+                    .find(|m| m["alias"] == alias && m["side"] == side && &m["channel"] == channel),
+            }
+            .unwrap_or(&Value::Null);
             format!(" {channel:>2} {}", bar(m, col.saturating_sub(10).min(42)))
         };
         for (i, r) in list(&self.routes).iter().enumerate() {
@@ -207,12 +266,8 @@ impl View {
         };
         let s = &self.status["data"];
         let e = &s["graph"]["engine"];
-        let state = if s["panic"] == true {
-            "PANIC"
-        } else if s["paused"] == true {
+        let state = if s["paused"] == true {
             "OFF"
-        } else if s["muted"] == true {
-            "MUTED"
         } else {
             text(&s["runtime"]["state"])
         };
@@ -230,6 +285,7 @@ impl View {
         )?;
         let rows = self.rows(levels, width);
         let size = h.saturating_sub(6) as usize;
+        self.viewport = size;
         self.offset = self.offset.min(rows.len().saturating_sub(size));
         for y in 0..size {
             let row = rows.get(self.offset + y);
@@ -303,17 +359,24 @@ pub fn run() -> Result<Value> {
     let mut next = Instant::now();
     loop {
         let meters = read("meter.get")?;
-        if meters["revision"] != v.status["revision"] || Instant::now() >= next {
-            let status = read("status")?;
+        if meters["revision"] != v.status["revision"]
+            || meters["inventory_generation"] != v.status["inventory_generation"]
+            || Instant::now() >= next
+        {
+            let mut status = read("status")?;
             if status["inventory_generation"] != v.status["inventory_generation"] {
-                v.devices = read("device.list")?["data"].take();
-            }
-            if status["revision"] != v.status["revision"] {
-                let routes = read("route.list")?;
-                if routes["revision"] != status["revision"] {
+                let mut devices = read("device.list")?;
+                if devices["inventory_generation"] != status["inventory_generation"] {
                     continue;
                 }
-                v.update_routes(routes["data"].clone(), &status);
+                v.devices = devices["data"].take();
+            }
+            if status["revision"] != v.status["revision"]
+                || status["inventory_generation"] != v.status["inventory_generation"]
+            {
+                // The effective snapshot contains the routes for this exact revision.
+                let routes = status["data"]["snapshot"]["routes"].take();
+                v.update_routes(routes, &status);
             }
             v.status = status;
             v.metrics = read("metrics")?["data"].take();
@@ -358,18 +421,16 @@ pub fn run() -> Result<Value> {
                 });
                 v.message.clear();
                 v.offset = v
-                    .rows(&meters["data"], 40)
-                    .iter()
-                    .position(|(_, s)| s.starts_with('▶'))
+                    .selected_row()
                     .unwrap_or(0)
-                    .saturating_sub(1);
+                    .saturating_sub(usize::from(v.viewport > 1));
                 continue;
             }
             KeyCode::Char('m') => {
-                let Some(i) = v.selected else { continue };
-                let r = &v.routes[i];
-                let set = json!({"mute":r["mute"]!=true});
-                args = json!({"id":r["id"],"set":set});
+                let Some(mute) = v.mute_args(key.kind) else {
+                    continue;
+                };
+                args = mute;
                 "route.set"
             }
             KeyCode::Char('r') if key.kind == event::KeyEventKind::Press && v.reload_ready() => {
@@ -409,6 +470,33 @@ mod tests {
         assert!(v.reload_ready());
     }
     #[test]
+    fn mute_guards_the_displayed_inventory_and_selection_and_ignores_repeat() {
+        let mut view = View {
+            routes: json!([{"id":"bus","mute":false}]),
+            selected: Some(0),
+            viewport: 5,
+            status: json!({"data":{"inventory_generation":7,"snapshot":{"selection_generation":4}}}),
+            ..Default::default()
+        };
+        assert_eq!(
+            view.mute_args(event::KeyEventKind::Press),
+            Some(json!({
+                "id":"bus","set":{"mute":true},"inventory_generation":7,"selection_generation":4
+            }))
+        );
+        assert!(view.mute_args(event::KeyEventKind::Repeat).is_none());
+        view.offset = 5;
+        assert!(view.mute_args(event::KeyEventKind::Press).is_none());
+        assert!(view.message.contains("off screen"));
+        view.offset = 0;
+        view.routes =
+            json!([{"id":"a","bindings":{"mute":"both"}},{"id":"b","bindings":{"mute":"both"}}]);
+        assert!(view.mute_args(event::KeyEventKind::Press).is_none());
+        assert!(view.message.contains("shared"));
+        view.selected = None;
+        assert!(view.mute_args(event::KeyEventKind::Press).is_none());
+    }
+    #[test]
     fn physical_labels_keep_directional_meters_and_escape_control_chars() {
         let v = View {
             devices: json!({"all":[{"id":"mic","name":"Kraken","groupId":"mic"},{"id":"speaker","name":"USB output","groupId":"mic"}]}),
@@ -419,6 +507,18 @@ mod tests {
         let rows = v.rows(&levels, 80);
         assert_eq!(rows[0].1.matches("Kraken").count(), 2);
         assert!(rows[1].1.contains("█") && rows[1].1.contains("░"));
+        let mut many = v;
+        many.routes = json!(vec![many.routes[0].clone(); 6]);
+        let mut indexed = levels.clone();
+        indexed["meters"]
+            .as_array_mut()
+            .unwrap()
+            .extend((0..20).map(|i| json!({"alias":"mic","side":"output","channel":i,"peak":0.0})));
+        many.status = json!({"data":{"route_reasons":[{"code":"unavailable"}]}});
+        many.selected = Some(4);
+        assert_eq!(many.selected_row(), Some(9));
+        assert!(many.rows(&levels, 80)[9].1.starts_with('▶'));
+        assert_eq!(many.rows(&levels, 80), many.rows(&indexed, 80));
         assert_eq!(fit("声\x1b\n音", 3), "声 ");
     }
 }

@@ -5,12 +5,12 @@ pub(crate) fn summary(raw: &str) -> String {
     let raw = raw.trim();
     let line = raw.lines().next().unwrap_or("");
     if line.contains("inventory_unavailable") {
-        "オーディオ機器を確認できません。接続と設定を確認してください。".into()
+        "オーディオデバイスを確認できません。接続と設定を確認してください。".into()
     } else if line.contains("policy:")
         || line.contains("[string \"policy\"]")
         || raw.contains("stack traceback:")
     {
-        "プリセットを適用できません。設定と機器の割り当てを確認してください。".into()
+        "プリセットを適用できません。設定とデバイスの割り当てを確認してください。".into()
     } else if line.contains("restart AudioRouter") || line.starts_with("unverified") {
         view::group::provider_error(raw)
     } else if line.starts_with("conflict:") || line.contains("stale_") {

@@ -546,8 +546,14 @@ mod tests {
             bank.render(src);
             assert_eq!(bank.output(1, src), src);
             assert!(std::ptr::eq(bank.output(0, src), bank.output(2, src)));
-            for (wet, dry) in bank.output(0, src).chunks_exact(2).zip(src.chunks_exact(2)) {
-                assert_eq!(wet, [dry[0] * gain, 0.]);
+            for (wet, dry) in bank
+                .output(0, src)
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .zip(src.as_chunks::<2>().0)
+            {
+                assert_eq!(*wet, [dry[0] * gain, 0.]);
             }
         }
         let src = [1., f32::NAN];

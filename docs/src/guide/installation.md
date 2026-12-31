@@ -44,7 +44,7 @@ An existing AppCapture owner keeps serving readers. AudioRouter connects
 to it and can take over once idle. Both processes may remain while devices
 are busy or usage is uncertain. A restored input needs a selected source,
 a direct reader or an enabled unmuted route, and macOS access to pass sound.
-Headless, isolated and emergency startup skip automatic ownership.
+Headless and isolated startup skip automatic ownership.
 Listing devices and previewing a preset do not initiate management.
 
 ## Build from source

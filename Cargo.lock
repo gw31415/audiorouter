@@ -497,7 +497,7 @@ checksum = "1505bd5d3d116872e7271a6d4e16d81d0c8570876c8de68093a09ac269d8aac0"
 
 [[package]]
 name = "audiorouter"
-version = "0.17.0"
+version = "0.18.0"
 dependencies = [
  "anyhow",
  "audiorouter-core",
@@ -533,20 +533,22 @@ dependencies = [
 
 [[package]]
 name = "audiorouter-core"
-version = "0.17.0"
+version = "0.18.0"
 dependencies = [
  "anyhow",
  "cpal",
  "dirs 6.0.0",
  "notify",
  "serde",
+ "serde_json",
+ "tempfile",
  "toml 1.1.2+spec-1.1.0",
  "tracing",
 ]
 
 [[package]]
 name = "audiorouter-dashboard"
-version = "0.17.0"
+version = "0.18.0"
 dependencies = [
  "async-channel 2.5.0",
  "audiorouter",

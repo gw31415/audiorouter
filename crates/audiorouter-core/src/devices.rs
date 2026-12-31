@@ -667,16 +667,15 @@ pub fn find_stream_config(
     find_config_for(device, is_input, sample_rate, 1, desired_buffer_size)
 }
 
-/// Public mix UIDs. The original namespace survives a HAL provider move.
+/// Public VirtualMix endpoint identifiers.
 /// This classifies endpoints only. Loading code still requires a signed driver.
 pub fn mix_token(uid: &str) -> Option<&str> {
     uid.strip_prefix("dev.amas.virtualmix.")
-        .or_else(|| uid.strip_prefix("dev.amas.audiorouter."))
         .filter(|t| t.len() == 32 && t.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
 pub fn mix_namespace(uid: &str) -> bool {
-    uid.starts_with("dev.amas.virtualmix.") || mix_token(uid).is_some()
+    uid.starts_with("dev.amas.virtualmix.")
 }
 
 /// A microphone-only mix still has a logical sink inside AudioRouter.
@@ -845,6 +844,36 @@ pub fn verify_device_openable(
     }
 
     Ok(())
+}
+
+// Hidden Core Audio endpoints are deliberately absent from the system list.
+// Only the daemon supplies known, accepted virtual UIDs. Resolve afresh on
+// each inventory refresh so a Core Audio restart cannot recycle an object.
+#[cfg(target_os = "macos")]
+type PrivateBuses = (Vec<String>, fn(&str) -> Option<u32>);
+#[cfg(target_os = "macos")]
+static PRIVATE: std::sync::RwLock<PrivateBuses> = std::sync::RwLock::new((vec![], |_| None));
+#[cfg(target_os = "macos")]
+pub fn private_buses(uids: Vec<String>, resolve: fn(&str) -> Option<u32>) {
+    *PRIVATE.write().unwrap_or_else(|e| e.into_inner()) = (uids, resolve);
+}
+#[cfg(target_os = "macos")]
+pub(crate) fn append_private(devices: &mut Vec<Device>, direction: Option<bool>) {
+    let (uids, resolve) = PRIVATE.read().unwrap_or_else(|e| e.into_inner()).clone();
+    for uid in uids {
+        let Some(id) = resolve(&uid) else { continue };
+        let d = cpal::platform::coreaudio_device(id);
+        if devices.contains(&d) || d.id().ok().is_none_or(|actual| actual.id() != uid) {
+            continue;
+        }
+        if match direction {
+            None => true,
+            Some(true) => d.supports_input(),
+            Some(false) => d.supports_output() || is_virtual_mic(&d),
+        } {
+            devices.push(d);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1045,35 +1074,5 @@ mod tests {
         assert_eq!(graph.buffer_label(), "128/512");
         assert_eq!(preferred_frames(&SupportedBufferSize::Unknown, 15), 64);
         assert_eq!(preferred_frames(&SupportedBufferSize::Unknown, 256), 256);
-    }
-}
-
-// Hidden Core Audio endpoints are deliberately absent from the system list.
-// Only the daemon supplies known, accepted virtual UIDs. Resolve afresh on
-// each inventory refresh so a Core Audio restart cannot recycle an object.
-#[cfg(target_os = "macos")]
-type PrivateBuses = (Vec<String>, fn(&str) -> Option<u32>);
-#[cfg(target_os = "macos")]
-static PRIVATE: std::sync::RwLock<PrivateBuses> = std::sync::RwLock::new((vec![], |_| None));
-#[cfg(target_os = "macos")]
-pub fn private_buses(uids: Vec<String>, resolve: fn(&str) -> Option<u32>) {
-    *PRIVATE.write().unwrap_or_else(|e| e.into_inner()) = (uids, resolve);
-}
-#[cfg(target_os = "macos")]
-pub(crate) fn append_private(devices: &mut Vec<Device>, direction: Option<bool>) {
-    let (uids, resolve) = PRIVATE.read().unwrap_or_else(|e| e.into_inner()).clone();
-    for uid in uids {
-        let Some(id) = resolve(&uid) else { continue };
-        let d = cpal::platform::coreaudio_device(id);
-        if devices.contains(&d) || d.id().ok().is_none_or(|actual| actual.id() != uid) {
-            continue;
-        }
-        if match direction {
-            None => true,
-            Some(true) => d.supports_input(),
-            Some(false) => d.supports_output() || is_virtual_mic(&d),
-        } {
-            devices.push(d);
-        }
     }
 }

@@ -51,7 +51,7 @@ return function(definition, standard)
         assert(d<32 and count<=512,"view too large")
         assert(type(n.id)=="string" and #n.id>0 and (components[n.kind] or containers[n.kind]),"invalid component")
         if n.kind=="action" then
-            assert(table.find({"draft.apply","draft.discard","scene.save","selection.auto","live.reset","engine.pause","engine.resume","panic","config.reload"},n.action),"invalid action")
+            assert(table.find({"draft.apply","draft.discard","scene.save","selection.auto","live.reset","engine.pause","engine.resume","config.reload"},n.action),"invalid action")
         elseif components[n.kind] then
             assert(table.find({"selection","selection.form","focus.form","focus.channels","graph","engine","devices","diagnostics","draft.diff","logs","edge.mute","meters"},n.ref) or string.match(n.ref,"^params%.[%w_-]+$"),"invalid reference")
         end

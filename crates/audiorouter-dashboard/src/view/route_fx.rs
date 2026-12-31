@@ -93,6 +93,33 @@ fn same_instance(a: &Value, b: &Value) -> bool {
     instance(a).zip(instance(b)).is_some_and(|(a, b)| a == b)
 }
 
+// A channel map alone cannot identify a parallel cable. Confirm that
+// validation and preview retained both the ID and the edited wiring.
+pub(crate) fn check_routes(request: &Value, validated: &Value) -> Result<(), String> {
+    let before = list(&request["routes"]);
+    let after = list(&validated["routes"]);
+    if before.len() != after.len()
+        || before.iter().zip(after).any(|(a, b)| {
+            ["from", "to", "from_channels", "to_channels"]
+                .iter()
+                .any(|k| a[*k] != b[*k])
+                || (a["mute"] == true) != (b["mute"] == true)
+                || list(&a["nodes"]) != list(&b["nodes"]) && !same_nodes(a, b)
+                || (a["id"].is_string() && a["id"] != b["id"])
+        })
+    {
+        return Err("検証中に接続内容が変わりました。もう一度選択してください。".into());
+    }
+    Ok(())
+}
+
+fn same_nodes(a: &Value, b: &Value) -> bool {
+    let nodes = |r: &Value| {
+        serde_json::from_value::<Vec<audiorouter::composite::Node>>(r["nodes"].clone()).ok()
+    };
+    nodes(a).zip(nodes(b)).is_some_and(|(a, b)| a == b)
+}
+
 // Local device, limiter and channel edits never add/remove/reorder routes.
 // Refuse an old daemon's lossy normalization before offering its plan.
 pub(crate) fn preserve(base: &Value, next: &Value) -> Result<(), String> {
@@ -102,7 +129,9 @@ pub(crate) fn preserve(base: &Value, next: &Value) -> Result<(), String> {
                 .iter()
                 .any(|(to, fx)| !same_instance(fx, &b["output_fx"][to]))
         }) {
-            return Err("出力 FX が変わるため適用できません。配線を再確認してください。".into());
+            return Err(
+                "出力 FX が変わるため適用できません。ルーティングを再確認してください。".into(),
+            );
         }
     }
     let a = list(&base["routes"]);
@@ -115,7 +144,9 @@ pub(crate) fn preserve(base: &Value, next: &Value) -> Result<(), String> {
                         && (old["from"] != new["from"] || old["to"] != new["to"]))
             }))
     {
-        return Err("接続の FX が変わるため適用できません。配線を再確認してください。".into());
+        return Err(
+            "接続の FX が変わるため適用できません。ルーティングを再確認してください。".into(),
+        );
     }
     Ok(())
 }
@@ -124,6 +155,24 @@ pub(crate) fn preserve(base: &Value, next: &Value) -> Result<(), String> {
 mod tests {
     use super::*;
     use ::core::prelude::v1::test;
+    #[test]
+    fn validation_retains_identity_for_parallel_channel_edits() {
+        let row = json!({"from":"a","to":"b","from_channels":[1],"to_channels":[1]});
+        let mut edited = json!({"routes":[row,row]});
+        edited["routes"][0]["id"] = json!("first");
+        edited["routes"][1]["id"] = json!("second");
+        edited["routes"][1]["to_channels"] = json!([2]);
+        let mut validated = edited.clone();
+        check_routes(&edited, &validated).unwrap();
+        validated["routes"][1]["id"] = Value::Null;
+        assert!(check_routes(&edited, &validated).is_err());
+        validated = edited.clone();
+        validated["routes"].as_array_mut().unwrap().reverse();
+        assert!(check_routes(&edited, &validated).is_err());
+        validated["routes"].as_array_mut().unwrap().pop();
+        assert!(check_routes(&edited, &validated).is_err());
+    }
+
     fn route_with_fx() -> Value {
         let mut r = route("mic", "call")["route"].take();
         r["composite"] = json!({"id":"voiceA","definition":{

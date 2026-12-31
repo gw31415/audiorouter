@@ -1,4 +1,4 @@
-use super::cache::program;
+use super::cache::{Builtin, program};
 use super::*;
 use mlua::{Function, Lua, LuaSerdeExt, Table, VmState};
 use std::time::{Duration, Instant};
@@ -40,12 +40,19 @@ fn load(lua: &Lua, name: &str, src: &str) -> Result<mlua::Value> {
     mt.set("__index", lua.globals())?;
     mt.set("__metatable", false)?;
     env.set_metatable(Some(mt))?;
-    Ok(program(lua, name, src, Some(env))?.call(())?)
+    static DASHBOARD: Builtin = Builtin::new(STANDARD);
+    let function = if src == STANDARD {
+        DASHBOARD.program(lua, name, Some(env))?
+    } else {
+        program(lua, name, src, Some(env))?
+    };
+    Ok(function.call(())?)
 }
 // Count expanded references, not only unique tables. Reject cycles, sparse
 // indices and large shared strings before crossing the serde boundary.
 fn export(lua: &Lua, table: Table) -> Result<Value> {
-    let check:Function=program(lua,"budget",r#"
+    static CHECK: Builtin = Builtin::new(
+        r#"
         return function(t)
             local bytes,count=0,0
             local function visit(v,d)
@@ -60,13 +67,16 @@ fn export(lua: &Lua, table: Table) -> Result<Value> {
                 elseif type(v)=="number" then assert(math.abs(v)<math.huge,"invalid number") end
             end
             visit(t,0)
-        end"#,None)?.call(())?;
+        end"#,
+    );
+    let check: Function = CHECK.program(lua, "budget", None)?.call(())?;
     check.call::<()>(table.clone())?;
     Ok(lua.from_value(mlua::Value::Table(table))?)
 }
 pub fn view(src: &str) -> Result<Value> {
     let lua = sandbox()?;
-    let compiler: Function = program(&lua, "view", include_str!("view.luau"), None)?.call(())?;
+    static VIEW: Builtin = Builtin::new(include_str!("view.luau"));
+    let compiler: Function = VIEW.program(&lua, "view", None)?.call(())?;
     let tree = compiler.call::<Table>((
         load(&lua, "dashboard.luau", src)?,
         load(&lua, "standard", STANDARD)?,
@@ -76,12 +86,76 @@ pub fn view(src: &str) -> Result<Value> {
 fn parse(s: &str) -> Result<Value> {
     Ok(toml::from_str(s)?)
 }
+// Check automatic selection and every selectable entry with its stored
+// parameters, independently of the live overrides in the current session.
+pub(super) fn validate_catalog(model: &Model, inventory: &Value) -> Result<()> {
+    let mut candidate = Model {
+        files: model.files.clone(),
+        ..Default::default()
+    };
+    let automatic = evaluate(&candidate, inventory, &json!({}), false)?;
+    for (kind, rows) in [("preset", "presets"), ("scene", "scenes")] {
+        for item in automatic[rows].as_array().unwrap() {
+            if item["available"] == false || item["enabled"] == false {
+                continue;
+            }
+            let id = text(item, "id")?;
+            candidate.selection = json!({(kind):id});
+            let preset = if kind == "scene" {
+                text(item, "preset")?
+            } else {
+                id
+            };
+            evaluate_inner(&candidate, inventory, &json!({}), false, Some(preset))
+                .with_context(|| format!("invalid {kind} {id}"))?;
+        }
+    }
+    Ok(())
+}
 pub fn evaluate(model: &Model, inventory: &Value, patch: &Value, preview: bool) -> Result<Value> {
+    Ok(evaluate_inner(model, inventory, patch, preview, None)?.0)
+}
+
+pub(super) fn evaluate_reconnection(model: &Model, inventory: &Value) -> Result<(Value, bool)> {
+    evaluate_inner(model, inventory, &json!({}), false, None)
+}
+
+// The automatic pass already checked all source files and built the catalog.
+// Rebuild each selected entry in a fresh VM with only its own preset and scene.
+// Keep the complete immutable model for pinned definitions and overlay lookups.
+fn evaluate_inner(
+    model: &Model,
+    inventory: &Value,
+    patch: &Value,
+    preview: bool,
+    checking: Option<&str>,
+) -> Result<(Value, bool)> {
     let lua = sandbox()?;
     let inventory = &with_system_devices(inventory);
+    let mix_uid = lua.create_function(|_, uid: String| {
+        Ok(audiorouter_core::devices::mix_token(&uid).is_some())
+    })?;
     let presets = lua.create_table()?;
     let scenes = lua.create_table()?;
-    for (path, src) in &model.files {
+    let mut digests = BTreeMap::new();
+    let selected_files;
+    let sources: &mut dyn Iterator<Item = (&String, &String)> = if let Some(id) = checking {
+        selected_files = [
+            Some(format!("presets/{id}.luau")),
+            Some(format!("presets/{id}.toml")),
+            model.selection["scene"]
+                .as_str()
+                .map(scene_path)
+                .transpose()?,
+        ];
+        &mut selected_files
+            .iter()
+            .flatten()
+            .filter_map(|path| model.files.get_key_value(path))
+    } else {
+        &mut model.files.iter()
+    };
+    for (path, src) in sources {
         let Some((folder, name)) = path.split_once('/') else {
             continue;
         };
@@ -113,14 +187,55 @@ pub fn evaluate(model: &Model, inventory: &Value, patch: &Value, preview: bool) 
         let val = if name.ends_with(".luau") {
             load(&lua, path, src)?
         } else {
-            {
-                let data = parse(src)?;
+            let data = parse(src)?;
+            if checking.is_none() {
+                if folder == "presets" {
+                    let graph = data.get("graph").unwrap_or(&data);
+                    check_route_fields(graph).with_context(|| path.clone())?;
+                    // Static references are unconditional, even in hidden catalog entries.
+                    if let Some(outputs) = graph.get("output_fx") {
+                        for fx in outputs
+                            .as_object()
+                            .context("expected output FX table")?
+                            .values()
+                        {
+                            reference_source(model, fx, Some(&mut digests))
+                                .with_context(|| format!("invalid output FX in {path}"))?;
+                        }
+                    }
+                    for fx in graph["routes"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|r| r.get("composite"))
+                    {
+                        reference_source(model, fx, Some(&mut digests))
+                            .with_context(|| format!("invalid input FX in {path}"))?;
+                    }
+                } else {
+                    let pins = data["required_output_fx"]
+                        .as_object()
+                        .with_context(|| format!("missing required_output_fx table in {path}"))?;
+                    for (alias, pin) in pins {
+                        ensure!(!alias.is_empty(), "empty output alias");
+                        reference_source(model, pin, Some(&mut digests)).with_context(|| {
+                            format!("invalid output FX reference in {path}: {alias}")
+                        })?;
+                    }
+                    if let Some(fx) = data.get("fx") {
+                        validate_saved_fx(model, fx, &mut digests)
+                            .with_context(|| format!("invalid FX in {path}"))?;
+                    }
+                    if let Some(edit) = data.get("overlay") {
+                        check_route_fields(edit)?;
+                    }
+                }
                 ensure!(
                     data.get("params").is_none_or(Value::is_object),
                     "expected params table in {path}"
                 );
-                lua.to_value(&data)?
             }
+            lua.to_value(&data)?
         };
         ensure!(val.is_table(), "expected table in {path}");
         target.set(id, val)?;
@@ -133,26 +248,8 @@ pub fn evaluate(model: &Model, inventory: &Value, patch: &Value, preview: bool) 
             .get("main.luau")
             .map_or("return {}", String::as_str),
     )?;
-    let mut roles = model
-        .files
-        .get("devices.toml")
-        .map(|s| parse(s))
-        .transpose()?
-        .unwrap_or(json!({}));
-    if roles.get("roles").is_some() {
-        roles = roles["roles"].take()
-    }
-    ensure!(
-        roles
-            .as_object()
-            .is_some_and(|r| r.values().all(Value::is_string)),
-        "expected roles table of device IDs"
-    );
-    let configured_roles = roles.clone();
-    for (k, v) in &model.roles {
-        roles[k] = json!(v)
-    }
-    let eval: Function = program(&lua, "policy", include_str!("evaluate.luau"), None)?.call(())?;
+    static POLICY: Builtin = Builtin::new(include_str!("evaluate.luau"));
+    let eval: Function = POLICY.program(&lua, "policy", None)?.call(())?;
     let published = model
         .files
         .get("virtual.toml")
@@ -177,7 +274,6 @@ pub fn evaluate(model: &Model, inventory: &Value, patch: &Value, preview: bool) 
         main,
         presets,
         scenes,
-        lua.to_value(&roles)?,
         lua.to_value(inventory)?,
         lua.to_value(&model.selection)?,
         lua.to_value(&model.live)?,
@@ -186,8 +282,11 @@ pub fn evaluate(model: &Model, inventory: &Value, patch: &Value, preview: bool) 
         names,
         lua.to_value(&virtual_devices)?,
         lua.to_value(&crate::device::Device::classes())?,
+        mix_uid,
+        checking.is_some(),
     ))?;
     let mut out = export(&lua, result)?;
+    out["configured"] = json!(model.files.contains_key("main.luau"));
     ensure!(out.is_object(), "invalid result");
     for key in [
         "presets",
@@ -321,11 +420,7 @@ pub fn evaluate(model: &Model, inventory: &Value, patch: &Value, preview: bool) 
             out["routes"][i]["nodes"] = json!(r.nodes);
         }
     }
-    out["configured_roles"] = configured_roles;
-    out["role_overrides"] = json!(model.roles);
-    out["roles"] = roles;
     out["selection"] = model.selection.clone();
-    out["startup"] = model.startup.clone();
     if let Some(scene) = out["scene"].as_str() {
         let data = parse(
             model
@@ -333,34 +428,95 @@ pub fn evaluate(model: &Model, inventory: &Value, patch: &Value, preview: bool) 
                 .get(&scene_path(scene)?)
                 .context("missing scene")?,
         )?;
-        if let Some(required) = data.get("required_output_fx") {
-            ensure!(
-                output_pins(&out)?.as_ref() == Some(required),
-                "conflict: scene output FX changed"
-            );
-        }
+        let required = &data["required_output_fx"];
+        ensure!(
+            out["output_fx"]
+                .as_object()
+                .is_none_or(|outputs| outputs.keys().all(|alias| required.get(alias).is_some())),
+            "scene has an unpinned output FX"
+        );
+        ensure!(
+            required
+                .as_object()
+                .is_some_and(|pins| pins.iter().all(|(alias, pin)| {
+                    // A disconnected output has no audio to process. Verify its pin when it returns.
+                    !out["routes"]
+                        .as_array()
+                        .is_some_and(|rows| rows.iter().any(|r| r["to"] == *alias))
+                        || (out["output_fx"][alias]["id"] == pin["id"]
+                            && out["output_fx"][alias]["ref"] == pin["ref"])
+                })),
+            "conflict: scene output FX changed"
+        );
     }
-    overlay::restore(model, inventory, &mut out)?;
+    let base_matches = overlay::restore(model, inventory, &mut out)?;
     overlay::restore_fx(model, &mut out, &mut expanded)?;
     overlay::restore_nodes(model, &mut out, &mut expanded)?;
-    Ok(out)
+    Ok((out, base_matches))
 }
 
-pub(super) fn expand(model: &Model, fx: &mut Value, expanded: &mut usize) -> Result<()> {
+// A suspended route cannot be expanded against the current inventory, but
+// its saved sources must still be intact before we replace accepted.json.
+fn validate_saved_fx(
+    model: &Model,
+    fx: &Value,
+    digests: &mut BTreeMap<String, String>,
+) -> Result<()> {
+    let groups = fx.as_object().context("expected FX table")?;
+    ensure!(!groups.is_empty(), "empty scene FX");
+    for (group, entries) in groups {
+        ensure!(
+            matches!(group.as_str(), "inputs" | "outputs"),
+            "invalid FX group"
+        );
+        for (id, edit) in entries.as_object().context("expected FX entries")? {
+            ensure!(!id.is_empty(), "empty FX key");
+            if group == "inputs" {
+                text(edit, "from")?;
+                text(edit, "to")?;
+            }
+            if edit["remove"] == true {
+                ensure!(
+                    edit.get("ref").is_none() && edit.get("id").is_none(),
+                    "ambiguous FX removal"
+                );
+            } else {
+                reference_source(model, edit, Some(digests))?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn reference_source<'a>(
+    model: &'a Model,
+    fx: &Value,
+    digests: Option<&mut BTreeMap<String, String>>,
+) -> Result<&'a str> {
+    ensure!(!text(fx, "id")?.is_empty(), "empty FX instance");
     let reference = &fx["ref"];
     let key = format!(
         "composites/{}-{}.toml",
-        text(reference, "id")?,
+        valid(text(reference, "id")?)?,
         reference["revision"].as_u64().context("invalid revision")?
     );
     let src = model
         .files
         .get(&key)
         .context("missing composite revision")?;
-    ensure!(
-        files::hash(src) == text(reference, "digest")?,
-        "composite digest mismatch"
-    );
+    // Many scenes can pin the same revision. Hash each source only once
+    // during the catalog scan, but compare every individual digest.
+    let expected = text(reference, "digest")?;
+    let matches = match digests {
+        Some(cache) => cache.entry(key).or_insert_with(|| files::hash(src)) == expected,
+        None => files::hash(src) == expected,
+    };
+    ensure!(matches, "composite digest mismatch");
+    Ok(src)
+}
+
+pub(super) fn expand(model: &Model, fx: &mut Value, expanded: &mut usize) -> Result<()> {
+    let src = reference_source(model, fx, None)?;
     *expanded += src.len();
     ensure!(*expanded <= 1024 * 1024, "composite expansion too large");
     let def: audiorouter_core::composite::Definition = toml::from_str(src)?;
@@ -375,15 +531,23 @@ pub(super) fn expand(model: &Model, fx: &mut Value, expanded: &mut usize) -> Res
 
 // Scene parameters can still drive controls. Pin only the instance and source,
 // so changing a preset cannot silently turn a saved output into a dry one.
-pub(super) fn output_pins(snapshot: &Value) -> Result<Option<Value>> {
-    let Some(outputs) = snapshot["output_fx"].as_object() else {
-        return Ok(None);
+pub(super) fn output_pins(model: &Model, snapshot: &Value) -> Result<Value> {
+    // Preserve references for currently disconnected outputs when saving a scene.
+    let mut pins = if let Some(scene) = snapshot["scene"].as_str() {
+        parse(
+            model
+                .files
+                .get(&scene_path(scene)?)
+                .context("missing scene")?,
+        )?["required_output_fx"]
+            .clone()
+    } else {
+        json!({})
     };
-    let mut pins = json!({});
-    for (alias, instance) in outputs {
+    for (alias, instance) in snapshot["output_fx"].as_object().into_iter().flatten() {
         pins[alias] = json!({"id":text(instance,"id")?,"ref":instance["ref"]});
     }
-    Ok((!outputs.is_empty()).then_some(pins))
+    Ok(pins)
 }
 
 // Clients send expanded configs. Persist only references to accepted sources,
@@ -499,7 +663,7 @@ mod device_tests {
                 local fx=g:composite("bus",{id="a",revision=1,digest="test"},{})
                 assert(fx:has("Composite") and fx:has("Internal") and rawget(fx,"traits")==nil)
                 return g
-            end}}, {}, {}, {all={{id="mic",physical=true}}}, {}, {}, {},false,{},{{id="bus",published=false}},classes)
+            end}}, {}, {all={{id="mic",physical=true}}}, {}, {}, {},false,{},{{id="bus",published=false}},classes)
         "#).exec().unwrap();
     }
 }

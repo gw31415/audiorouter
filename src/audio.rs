@@ -525,6 +525,7 @@ impl AudioEngine {
         let mut input_indices: HashMap<String, Vec<usize>> = HashMap::new();
         let mut bindings = HashMap::new();
         let mut previous = HashMap::new();
+        let mut claimed = vec![false; self.plan.routes.len()];
         let mut producers = HashMap::new();
         let mut consumers = HashMap::new();
 
@@ -583,10 +584,8 @@ impl AudioEngine {
                 && !failed_input
                 && let (Some(src), Some(dst)) =
                     (keep_inputs.get(&route.from), keep_outputs.get(&route.to))
-                && let Some((a, &old)) = src.iter().enumerate().find(|(_, j)| {
-                    self.plan.routes[**j] == *route && !previous.values().any(|n| n == *j)
-                })
-                && let Some(b) = dst.iter().position(|&j| j == old)
+                && let Some((old, a, b)) =
+                    claim_route(&self.plan.routes, route, src, dst, &mut claimed)
             {
                 previous.insert(i, old);
                 producers.insert(i, Err(a));
@@ -1280,13 +1279,13 @@ impl RouteProducer {
         // Distinguish ordinary jitter from a sink missing an entire ring
         // while already full. Only the consumer may release occupied slots.
         let capacity = self.producer.capacity().get();
-        if written != 0 {
-            return;
-        }
-        if self.lost < capacity && self.lost.saturating_add(missing) >= capacity {
+        // A partial write resets the gap at its last accepted sample,
+        // then starts a new gap with the unwritten tail.
+        let lost = self.lost.saturating_add(missing);
+        if self.lost < capacity && lost >= capacity {
             self.expire();
         }
-        self.lost = self.lost.saturating_add(missing);
+        self.lost = lost;
     }
 
     fn period(&self, frames: usize) {
@@ -1296,6 +1295,24 @@ impl RouteProducer {
             self.input_frames.store(frames, Ordering::Relaxed);
         }
     }
+}
+
+// Route indices are dense. Track each old occurrence directly instead of
+// scanning all previous matches for every candidate in a parallel bundle.
+fn claim_route(
+    old_routes: &[crate::validate::ValidatedRoute],
+    route: &crate::validate::ValidatedRoute,
+    src: &[usize],
+    dst: &[usize],
+    claimed: &mut [bool],
+) -> Option<(usize, usize, usize)> {
+    let (a, &old) = src
+        .iter()
+        .enumerate()
+        .find(|&(_, &j)| !claimed[j] && old_routes[j] == *route)?;
+    let b = dst.iter().position(|&j| j == old)?;
+    claimed[old] = true;
+    Some((old, a, b))
 }
 
 fn same_stream_slots(old: &[usize], new: &[usize], previous: &HashMap<usize, usize>) -> bool {
@@ -2405,6 +2422,67 @@ mod callback_tests {
     }
 
     #[test]
+    fn wrapped_fanout_keeps_stereo_mono_and_duplicated_left_bit_exact() {
+        let (mut input, mut outputs) = streams(3);
+        outputs[1].channels = 1;
+        outputs[1].routes[0].from_channels = vec![1];
+        outputs[1].routes[0].to_channels = vec![1];
+        outputs[2].routes[0].from_channels = vec![1, 1];
+        for block in 0..32 {
+            let pcm = std::array::from_fn::<_, 6, _>(|i| (block * 6 + i) as f32 / 193. - 0.5);
+            input.process(&pcm);
+            let mut stereo = [0.; 6];
+            let mut mono = [0.; 3];
+            let mut duplicate = [0.; 6];
+            outputs[0].process(&mut stereo);
+            outputs[1].process(&mut mono);
+            outputs[2].process(&mut duplicate);
+            assert_eq!(stereo.map(f32::to_bits), pcm.map(f32::to_bits));
+            for i in 0..3 {
+                let left = pcm[2 * i].to_bits();
+                assert_eq!(mono[i].to_bits(), left);
+                assert_eq!(duplicate[2 * i].to_bits(), left);
+                assert_eq!(duplicate[2 * i + 1].to_bits(), left);
+            }
+        }
+    }
+
+    #[test]
+    fn partial_write_counts_toward_stalled_sink_expiry() {
+        for missing in [15, 16] {
+            let (mut input, mut outputs) = streams(1);
+            // Fill 14 of 16 frames, then lose the tail of the next write.
+            input.process(&[0.5; 28]);
+            input.process(&[0.5; 8]);
+            input.process(&[0.5; 28][..2 * (missing - 2)]);
+            let mut out = [1.; 8];
+            outputs[0].process(&mut out);
+            assert_eq!(out, [if missing == 16 { 0. } else { 0.5 }; 8]);
+            if missing == 16 {
+                input.process(&[-1.; 8]);
+                outputs[0].process(&mut out);
+                assert_eq!(out, [-0.25, -0.25, -0.5, -0.5, -0.75, -0.75, -1., -1.]);
+            }
+        }
+    }
+
+    #[test]
+    fn accepted_pcm_breaks_a_stalled_sink_gap() {
+        let (mut input, mut outputs) = streams(1);
+        input.process(&[0.25; 32]);
+        input.process(&[0.5; 30]); // 15 lost
+        let mut out = [0.; 8];
+        outputs[0].process(&mut out);
+        assert_eq!(out, [0.25; 8]);
+        input.process(&[0.75; 10]); // 4 accepted, 1 lost
+        input.process(&[0.5; 28]); // new gap is still only 15
+        let mut queued = [0.; 32];
+        outputs[0].process(&mut queued);
+        assert_eq!(queued[..24], [0.25; 24]);
+        assert_eq!(queued[24..], [0.75; 8]);
+    }
+
+    #[test]
     fn overrun_recovery_is_local_to_slow_output() {
         let (mut input, mut outputs) = streams(2);
         let mut out = [0.; 8];
@@ -2656,9 +2734,22 @@ from = "Koe"
 from_channels = [1, 1]
 to = "Razer Kraken X USB"
 to_channels = [1, 2]
-gain_db = -12.0
+nodes = [{id="trim",builtin="gain",gain_db=-12.0}]
 "#).unwrap())
             .unwrap()
+    }
+
+    #[test]
+    fn parallel_routes_claim_distinct_slots_in_source_order() {
+        let plan = headset_plan();
+        let route = &plan.routes[0];
+        let old = [route.clone(), plan.routes[1].clone(), route.clone()];
+        let mut claimed = [false; 3];
+        let mut next = |dst: &[usize]| claim_route(&old, route, &[1, 2, 0], dst, &mut claimed);
+        assert_eq!(next(&[]), None);
+        assert_eq!(next(&[0, 2]), Some((2, 1, 1)));
+        assert_eq!(next(&[0, 2]), Some((0, 2, 0)));
+        assert_eq!(next(&[0, 2]), None);
     }
 
     #[test]

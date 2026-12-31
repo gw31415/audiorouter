@@ -109,8 +109,7 @@ fn parse_menu(value: Value) -> io::Result<Value> {
             | "save"
             | "reset"
             | "reload"
-            | "clear"
-            | "unmute"
+            | "save-static"
             | "off"
             | "resume-wiring"
             | "quit-ui"
@@ -307,83 +306,6 @@ pub(super) fn valid_target(catalog: &Value, provider: &str, uid: &str) -> bool {
     false
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[::core::prelude::v1::test]
-    fn device_navigation_requires_unique_provider_and_uid() {
-        let req = json!({"action":"device_options","provider":"p","uid":"u"});
-        assert!(parse_menu(req.clone()).is_ok());
-        for bad in [json!(""), json!("u\n"), Value::Null] {
-            for field in ["provider", "uid"] {
-                let mut invalid = req.clone();
-                invalid[field] = bad.clone();
-                assert!(parse_menu(invalid).is_err());
-            }
-        }
-        let mut catalog = json!({"providers":[{"id":"p","devices":[{"uid":"u","name":"v"}]}]});
-        assert!(owner(&catalog, "p", "u").is_some());
-        assert!(owner(&catalog, "q", "u").is_none());
-        assert!(owner(&catalog, "p", "v").is_none());
-        catalog["providers"]
-            .as_array_mut()
-            .unwrap()
-            .push(json!({"id":"q","devices":[{"uid":"u"}]}));
-        assert!(owner(&catalog, "p", "u").is_none());
-    }
-
-    #[::core::prelude::v1::test]
-    fn accepts_only_processor_or_focus() {
-        assert_eq!(args(&[]).unwrap(), None);
-        assert_eq!(
-            args(&["--processor".into(), "voice".into()])
-                .unwrap()
-                .as_ref()
-                .and_then(Value::as_str),
-            Some("voice")
-        );
-        for id in ["", "a\nb", "\0"] {
-            assert!(args(&["--processor".into(), id.into()]).is_err());
-        }
-        assert!(args(&["--processor".into()]).is_err());
-    }
-    #[cfg(target_os = "macos")]
-    #[::core::prelude::v1::test]
-    fn recovers_stale_socket_and_delivers_activations() {
-        let dir = tempfile::tempdir().unwrap();
-        drop(UnixListener::bind(dir.path().join("ui.sock")).unwrap());
-        let (tx, rx) = async_channel::bounded(2);
-        assert!(!forward(dir.path(), &None, tx.clone()).unwrap());
-        for request in [
-            Some(json!("voice")),
-            Some(json!({"action":"settings","revision":1})),
-            Some(json!({"action":"off","revision":1})),
-            Some(json!({"action":"resume-wiring","revision":1})),
-            Some(json!({"action":"bottom"})),
-            Some(json!({"action":"quit-ui"})),
-            None,
-        ] {
-            assert!(forward(dir.path(), &request, tx.clone()).unwrap());
-            assert_eq!(rx.try_recv().unwrap(), request);
-        }
-        // Reject a full queue without spawning a second server.
-        tx.try_send(None).unwrap();
-        tx.try_send(None).unwrap();
-        assert!(forward(dir.path(), &None, tx.clone()).is_err());
-        rx.close();
-        // Wake accept if the worker has already begun waiting again.
-        if let Ok(mut stream) = UnixStream::connect(dir.path().join("ui.sock")) {
-            let _ = audiorouter::write_frame(&mut stream, &json!({"processor":null}));
-        }
-        let closed = tempfile::tempdir().unwrap();
-        assert_eq!(
-            forward(closed.path(), &None, tx).unwrap_err().kind(),
-            io::ErrorKind::BrokenPipe
-        );
-        assert!(!closed.path().join("ui.sock").exists());
-    }
-}
-
 #[cfg(target_os = "macos")]
 pub(super) fn install_menu(handle: WindowHandle<Dashboard>, cx: &mut App) {
     let _ = handle.update(cx, |ui, _, _| {
@@ -515,22 +437,17 @@ pub(super) fn dispatch(parent: AnyWindowHandle, value: Value, cx: &mut Context<D
                     "",
                     "",
                 ),
-                "save"
-                    if s["preset"].is_string()
-                        && (s["override"] != true || !list(&s["processors"]).is_empty()) =>
-                {
-                    ask("scene.save", json!({}), "id", "")
+                "save" if s["preset"].is_string() => ask("scene.save", json!({}), "id", ""),
+                "save-static" if !s["preset"].is_string() && list(&s["processors"]).is_empty() => {
+                    ask(
+                        "preset.create",
+                        json!({"graph":ui.data()["graph"]}),
+                        "id",
+                        "",
+                    )
                 }
-                "save" if list(&s["processors"]).is_empty() => ask(
-                    "preset.create",
-                    json!({"graph":ui.data()["graph"]}),
-                    "id",
-                    "",
-                ),
                 "reset" => ask("live.reset", json!({}), "", ""),
                 "reload" => call("config.reload", json!({})),
-                "clear" => ask("panic.clear", json!({}), "", ""),
-                "unmute" => ask("mic.unmute", json!({}), "", ""),
                 "resume-wiring"
                     if ui.data()["paused"] == true
                         && (s["override"] == true || ui.data()["has_draft"] == true) =>
@@ -546,4 +463,81 @@ pub(super) fn dispatch(parent: AnyWindowHandle, value: Value, cx: &mut Context<D
             ui.act(action, w, cx);
         });
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[::core::prelude::v1::test]
+    fn device_navigation_requires_unique_provider_and_uid() {
+        let req = json!({"action":"device_options","provider":"p","uid":"u"});
+        assert!(parse_menu(req.clone()).is_ok());
+        for bad in [json!(""), json!("u\n"), Value::Null] {
+            for field in ["provider", "uid"] {
+                let mut invalid = req.clone();
+                invalid[field] = bad.clone();
+                assert!(parse_menu(invalid).is_err());
+            }
+        }
+        let mut catalog = json!({"providers":[{"id":"p","devices":[{"uid":"u","name":"v"}]}]});
+        assert!(owner(&catalog, "p", "u").is_some());
+        assert!(owner(&catalog, "q", "u").is_none());
+        assert!(owner(&catalog, "p", "v").is_none());
+        catalog["providers"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"id":"q","devices":[{"uid":"u"}]}));
+        assert!(owner(&catalog, "p", "u").is_none());
+    }
+
+    #[::core::prelude::v1::test]
+    fn accepts_only_processor_or_focus() {
+        assert_eq!(args(&[]).unwrap(), None);
+        assert_eq!(
+            args(&["--processor".into(), "voice".into()])
+                .unwrap()
+                .as_ref()
+                .and_then(Value::as_str),
+            Some("voice")
+        );
+        for id in ["", "a\nb", "\0"] {
+            assert!(args(&["--processor".into(), id.into()]).is_err());
+        }
+        assert!(args(&["--processor".into()]).is_err());
+    }
+    #[cfg(target_os = "macos")]
+    #[::core::prelude::v1::test]
+    fn recovers_stale_socket_and_delivers_activations() {
+        let dir = tempfile::tempdir().unwrap();
+        drop(UnixListener::bind(dir.path().join("ui.sock")).unwrap());
+        let (tx, rx) = async_channel::bounded(2);
+        assert!(!forward(dir.path(), &None, tx.clone()).unwrap());
+        for request in [
+            Some(json!("voice")),
+            Some(json!({"action":"settings","revision":1})),
+            Some(json!({"action":"off","revision":1})),
+            Some(json!({"action":"resume-wiring","revision":1})),
+            Some(json!({"action":"bottom"})),
+            Some(json!({"action":"quit-ui"})),
+            None,
+        ] {
+            assert!(forward(dir.path(), &request, tx.clone()).unwrap());
+            assert_eq!(rx.try_recv().unwrap(), request);
+        }
+        // Reject a full queue without spawning a second server.
+        tx.try_send(None).unwrap();
+        tx.try_send(None).unwrap();
+        assert!(forward(dir.path(), &None, tx.clone()).is_err());
+        rx.close();
+        // Wake accept if the worker has already begun waiting again.
+        if let Ok(mut stream) = UnixStream::connect(dir.path().join("ui.sock")) {
+            let _ = audiorouter::write_frame(&mut stream, &json!({"processor":null}));
+        }
+        let closed = tempfile::tempdir().unwrap();
+        assert_eq!(
+            forward(closed.path(), &None, tx).unwrap_err().kind(),
+            io::ErrorKind::BrokenPipe
+        );
+        assert!(!closed.path().join("ui.sock").exists());
+    }
 }

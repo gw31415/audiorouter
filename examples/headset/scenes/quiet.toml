@@ -1,6 +1,9 @@
 preset = "record"
-version = 1
+version = 4
+[required_output_fx]
 
 [params]
+input_device = "demo-headset"
+output_device = "demo-headset"
 gain_db = -24
 muted = false

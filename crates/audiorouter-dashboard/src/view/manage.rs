@@ -17,24 +17,12 @@ fn preset_name<'a>(s: &'a Value, id: &'a Value) -> &'a str {
         .map(name)
         .unwrap_or(strval(id))
 }
-// A saved version represents its base in both pickers, unless the base
-// itself is selected, scheduled, or currently running via automatic selection.
 pub(super) fn choices(s: &Value) -> Vec<(&'static str, &Value)> {
     let scenes = list(&s["scenes"]);
-    let bases: std::collections::HashSet<_> =
-        scenes.iter().filter_map(|v| v["preset"].as_str()).collect();
-    let direct = [target(&s["selection"]), target(&s["startup"]), target(s)];
     scenes
         .iter()
         .map(|v| ("scene", v))
-        .chain(
-            list(&s["presets"])
-                .iter()
-                .filter(|v| {
-                    !bases.contains(strval(&v["id"])) || direct.contains(&("preset", &v["id"]))
-                })
-                .map(|v| ("preset", v)),
-        )
+        .chain(list(&s["presets"]).iter().map(|v| ("preset", v)))
         .collect()
 }
 pub(super) fn display_name(
@@ -45,7 +33,7 @@ pub(super) fn display_name(
 ) -> String {
     let title = name(item);
     let conflict = visible.iter().filter(|(_, d)| name(d) == title).count() > 1
-        || matches!(title, "自動" | "オフ" | "現在の配線");
+        || matches!(title, "自動" | "オフ" | "現在のルーティング");
     if !conflict {
         return title.into();
     }
@@ -64,21 +52,8 @@ pub(super) fn target(selection: &Value) -> (&'static str, &Value) {
         ("auto", &Value::Null)
     }
 }
-fn startup(s: &Value) -> String {
-    let (key, id) = target(&s["startup"]);
-    if key == "auto" {
-        return "自動".into();
-    }
-    list(&s[if key == "scene" { "scenes" } else { "presets" }])
-        .iter()
-        .find(|i| i["id"] == *id)
-        .map(|i| display_name(s, key, i, &choices(s)))
-        .unwrap_or_else(|| strval(id).to_owned())
-}
-// A manual overlay on a processor preset still belongs to that preset.
-// Never flatten its managed endpoints into a standalone static graph.
 fn save_as_scene(s: &Value) -> bool {
-    s["preset"].is_string() && (s["override"] != true || !list(&s["processors"]).is_empty())
+    s["preset"].is_string()
 }
 pub(super) fn allowed(item: &Value) -> bool {
     item["enabled"] != false && item["available"] != false
@@ -86,7 +61,6 @@ pub(super) fn allowed(item: &Value) -> bool {
 pub(super) fn protected(s: &Value, key: &str, id: &Value) -> bool {
     s[key] == *id
         || s["selection"][key] == *id
-        || s["startup"][key] == *id
         || (key == "preset"
             && list(&s["scenes"])
                 .iter()
@@ -97,15 +71,12 @@ impl Dashboard {
         let mut body = col().gap_2();
         let visible = choices(s);
         match self.popup {
-            "pick" | "manage" | "startup" => {
-                let expanded = !cfg!(target_os = "macos") && self.popup == "startup";
-                let (mode, current) = target(&s[if expanded { "startup" } else { "selection" }]);
-                let manual = !expanded && s["override"] == true;
-                let off = !expanded && self.data()["paused"] == true;
+            "pick" | "manage" => {
+                let (mode, current) = target(&s["selection"]);
+                let manual = s["override"] == true;
+                let off = self.data()["paused"] == true;
                 let auto = if !off && mode == "auto" && !manual {
-                    ActionSpec::Panel(if expanded { "pick" } else { "dismiss" })
-                } else if expanded {
-                    call("startup.set", json!({"id":"auto"}))
+                    ActionSpec::Panel("dismiss")
                 } else if off && mode == "auto" && !manual {
                     call("engine.resume", json!({}))
                 } else if manual
@@ -121,7 +92,7 @@ impl Dashboard {
                     .overflow_hidden()
                     .border_1()
                     .border_color(rgb(LINE));
-                if !expanded {
+                {
                     let pause = if off {
                         ActionSpec::Panel("dismiss")
                     } else {
@@ -130,7 +101,7 @@ impl Dashboard {
                     group = group.child(self.choice("ルーティングをオフ", off, pause, cx));
                     if off && (manual || self.data()["has_draft"] == true) {
                         group = group.child(self.choice(
-                            "現在の配線を再開",
+                            "現在のルーティングを再開",
                             false,
                             call("engine.resume", json!({})),
                             cx,
@@ -150,9 +121,7 @@ impl Dashboard {
                         let action = if off && selected {
                             call("engine.resume", json!({}))
                         } else if checked {
-                            ActionSpec::Panel(if expanded { "pick" } else { "dismiss" })
-                        } else if expanded {
-                            call("startup.set", json!({"mode":key,"id":id}))
+                            ActionSpec::Panel("dismiss")
                         } else {
                             call(&format!("{key}.apply"), json!({"id":id}))
                         };
@@ -171,7 +140,7 @@ impl Dashboard {
                                 .p_2(),
                         );
                     }
-                    if !expanded && (!protected(s, key, id) || !allowed(item)) {
+                    if !protected(s, key, id) || !allowed(item) {
                         line = line.child(
                             self.btn("•••", PANEL, details, cx)
                                 .text_color(rgb(MUTED))
@@ -180,28 +149,6 @@ impl Dashboard {
                         );
                     }
                     group = group.child(line);
-                }
-                let disclosure = row()
-                    .id("startup-disclosure")
-                    .px_3()
-                    .py_2()
-                    .rounded_md()
-                    .bg(rgb(BG))
-                    .cursor_pointer()
-                    .hover(|r| r.bg(rgb(LINE)))
-                    .child("起動時")
-                    .child(div().flex_1())
-                    .child(label(startup(s)).truncate().max_w(px(210.)))
-                    .child(label(if expanded { "▴" } else { "▾" }))
-                    .on_click(cx.listener(move |this, _, w, cx| {
-                        this.act(
-                            ActionSpec::Panel(if expanded { "pick" } else { "startup" }),
-                            w,
-                            cx,
-                        )
-                    }));
-                if expanded {
-                    return body.child(disclosure).child(group);
                 }
                 body = body.child(group);
                 if super::compact::has_preset_fields(s) {
@@ -238,7 +185,7 @@ impl Dashboard {
                     && !list(&self.data()["graph"]["routes"]).is_empty()
                 {
                     edits = edits.child(self.entry(
-                        "別名で保存…",
+                        "固定プリセットとして保存…",
                         "",
                         ask(
                             "preset.create",
@@ -258,9 +205,6 @@ impl Dashboard {
                     ));
                 }
                 body = body.child(edits);
-                if !cfg!(target_os = "macos") {
-                    body = body.child(disclosure);
-                }
             }
             _ => {
                 let scene = self.popup == "scene";
@@ -323,7 +267,7 @@ impl Dashboard {
             ),
             (
                 "buffer_size",
-                "バッファサイズ",
+                "I/Oバッファサイズ",
                 "フレーム",
                 &[15, 32, 64, 128, 256, 512, 1024, 2048][..],
             ),
@@ -410,31 +354,28 @@ mod tests {
         let mut s = json!({"preset":"voice","override":true,"processors":[{"id":"voice_fx"}]});
         assert!(save_as_scene(&s));
         s["processors"] = json!([]);
-        assert!(!save_as_scene(&s));
+        assert!(save_as_scene(&s));
         s["override"] = json!(false);
         assert!(save_as_scene(&s));
         s["preset"] = Value::Null;
         assert!(!save_as_scene(&s));
     }
     #[::core::prelude::v1::test]
-    fn guard_active_startup_and_referenced_entries() {
-        let s = json!({"scene":"a","startup":{"scene":"b"},"scenes":[{"preset":"x"}]});
-        for id in ["a", "b"] {
-            assert!(protected(&s, "scene", &json!(id)))
-        }
+    fn guard_active_and_referenced_entries() {
+        let s = json!({"scene":"a","scenes":[{"preset":"x"}]});
+        assert!(protected(&s, "scene", &json!("a")));
         assert!(!protected(&s, "scene", &json!("c")));
         assert!(protected(&s, "preset", &json!("x")));
-        assert_eq!(startup(&s), "b");
         assert_eq!(target(&json!({})).0, "auto");
         assert_eq!(target(&json!({"scene":"a","preset":"voice"})).0, "scene");
     }
 
     #[::core::prelude::v1::test]
-    fn saved_versions_replace_only_unused_bases() {
+    fn saved_scenes_do_not_hide_their_presets() {
         let mut s = json!({
             "presets":[{"id":"voice","label":"通話"},{"id":"other"}],
             "scenes":[{"id":"通話","preset":"voice"},{"id":"desk","preset":"voice"}],
-            "preset":"voice","scene":"desk","selection":{"scene":"desk"},"startup":{"scene":"通話"}
+            "preset":"voice","scene":"desk","selection":{"scene":"desk"}
         });
         let labels = |s: &Value| {
             let visible = choices(s);
@@ -443,18 +384,21 @@ mod tests {
                 .map(|(k, v)| display_name(s, k, v, &visible))
                 .collect::<Vec<_>>()
         };
-        assert_eq!(labels(&s), ["通話", "desk", "other"]);
-        assert_eq!(startup(&s), "通話");
+        assert_eq!(
+            labels(&s),
+            ["通話 · 通話 の保存版", "desk", "通話 · voice", "other"]
+        );
         s["selection"] = json!({});
-        assert_eq!(labels(&s), ["通話", "desk", "other"]);
-        for key in ["selection", "startup"] {
-            s[key] = json!({"preset":"voice"});
-            assert_eq!(
-                labels(&s),
-                ["通話 · 通話 の保存版", "desk", "通話 · voice", "other"]
-            );
-            s[key] = json!({});
-        }
+        assert_eq!(
+            labels(&s),
+            ["通話 · 通話 の保存版", "desk", "通話 · voice", "other"]
+        );
+        s["selection"] = json!({"preset":"voice"});
+        assert_eq!(
+            labels(&s),
+            ["通話 · 通話 の保存版", "desk", "通話 · voice", "other"]
+        );
+        s["selection"] = json!({});
         s["scene"] = Value::Null;
         assert_eq!(choices(&s).len(), 4);
         s["scenes"] = json!([]);

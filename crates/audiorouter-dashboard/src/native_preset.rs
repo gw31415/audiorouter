@@ -370,7 +370,7 @@ mod tests {
     use super::*;
     #[::core::prelude::v1::test]
     fn presets_protect_bases_and_distinguish_saved_versions() {
-        let s = json!({"scenes":[{"id":"one","preset":"one"}],"presets":[{"id":"one"}],"startup":{"preset":"one"}});
+        let s = json!({"scenes":[{"id":"one","preset":"one"}],"presets":[{"id":"one"}],"selection":{"preset":"one"}});
         let rows = entries(&s);
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0]["remove"], true);

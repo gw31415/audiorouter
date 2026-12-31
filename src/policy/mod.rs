@@ -9,6 +9,7 @@ mod system;
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use audiorouter_core::Config;
 use files::{Files, valid};
+pub use overlay::match_routes;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -17,16 +18,26 @@ use std::{
     path::{Path, PathBuf},
 };
 pub use system::with_system_devices;
-pub fn valid_role(id: &str) -> bool {
-    valid(id).is_ok()
-}
 
 pub use crate::operations::OPS;
+
+// Route metadata is preserved in the editable graph but omitted by Config.
+// Reject removed audio controls before deserialization could discard them.
+pub fn check_route_fields(graph: &Value) -> Result<()> {
+    ensure!(
+        !graph["routes"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|r| r.get("gain_db").is_some()),
+        "invalid_request: use a Gain device in nodes"
+    );
+    Ok(())
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 struct Model {
     files: Files,
-    roles: BTreeMap<String, String>,
-    startup: Value,
     #[serde(skip)]
     selection: Value,
     #[serde(skip)]
@@ -38,12 +49,21 @@ impl Default for Model {
     fn default() -> Self {
         Self {
             files: Files::new(),
-            roles: BTreeMap::new(),
-            startup: json!({}),
             selection: json!({}),
             live: json!({}),
             fx: BTreeMap::new(),
         }
+    }
+}
+/// Candidate settings before any file write. Re-evaluating a selected key
+/// never publishes the resulting graph or changes the accepted inventory.
+pub struct AdjustmentPreview(Model);
+impl AdjustmentPreview {
+    pub fn selected_at(&mut self, key: &str, inventory: &Value) -> Result<Value> {
+        let (mode, id) = key.split_once(':').context("invalid selection key")?;
+        ensure!(matches!(mode, "scene" | "preset"), "invalid selection");
+        self.0.selection = json!({(mode):id});
+        runtime::evaluate(&self.0, inventory, &json!({}), false)
     }
 }
 #[derive(Clone)]
@@ -51,7 +71,7 @@ pub struct Policy {
     root: PathBuf,
     state: PathBuf,
     model: Model,
-    inventory: Value,
+    inventory: std::sync::Arc<Value>,
     snapshot: Value,
     revision: u64,
     load_error: Option<String>,
@@ -66,6 +86,54 @@ fn form(s: &Value) -> Value {
 }
 fn selected(s: &Value) -> Result<&str> {
     text(s, "key").context("no preset selected")
+}
+// Hotplug may already have suspended an unrelated part of a scene. Never
+// report a successful adjustment that newly suspends wiring or loses a cable.
+fn check_adjustment(before: &Value, after: &Value) -> Result<()> {
+    if after["patch_suspended"] != true {
+        return Ok(());
+    }
+    let prior = before["routes"]
+        .as_array()
+        .context("missing previous routes")?;
+    let routes = after["routes"].as_array().context("missing routes")?;
+    let retained = prior.iter().all(|old| {
+        routes
+            .iter()
+            .any(|row| ["id", "from", "to"].iter().all(|&k| row[k] == old[k]))
+    });
+    let new_conflict = after["inactive"]
+        .as_array()
+        .context("inactive")?
+        .iter()
+        .any(|entry| {
+            entry["reason"] == "scene_route_unavailable"
+                && !before["inactive"]
+                    .as_array()
+                    .is_some_and(|entries| entries.contains(entry))
+        });
+    ensure!(
+        before["patch_suspended"] == true
+            && (after["reason"] == before["reason"]
+                || (after["reason"] != "scene_topology_unavailable"
+                    && after["reason"] != "scene_output_unconfirmed"))
+            && retained
+            && !new_conflict,
+        "conflict: scene topology unavailable, saved wiring cannot follow this setting"
+    );
+    Ok(())
+}
+// Every parameter mutation must preserve both active and disconnected
+// wiring. Selecting a scene without changing its parameters is independent.
+fn check_change(
+    original: &Model,
+    candidate: &Model,
+    inventory: &Value,
+    before: &Value,
+    after: &Value,
+) -> Result<()> {
+    check_adjustment(before, after)?;
+    overlay::check_reconnection(original, candidate, inventory, before, after)
 }
 fn scene_path(id: &str) -> Result<String> {
     Ok(format!("scenes/{}.toml", valid(id)?))
@@ -171,7 +239,7 @@ impl Policy {
             root,
             state,
             model: Model::default(),
-            inventory: json!({"all":[]}),
+            inventory: std::sync::Arc::new(json!({"all":[]})),
             snapshot: json!({}),
             revision: 0,
             load_error: None,
@@ -184,7 +252,7 @@ impl Policy {
                 .and_then(|b| Ok(serde_json::from_slice::<Model>(&b)?))
             {
                 Ok(mut m) => {
-                    m.selection = m.startup.clone();
+                    m.selection = json!({});
                     m.live = json!({});
                     p.model = m
                 }
@@ -223,6 +291,21 @@ impl Policy {
             None
         };
         Ok((candidate, bytes))
+    }
+    // The HAL registry is committed by virtual.publish. Never report success
+    // for a partial reload or restore an unpublished UID mapping on rollback.
+    fn check_virtuals(&self, files: &Files) -> Result<()> {
+        let parsed = |files: &Files| -> Result<Value> {
+            let text = files.get("virtual.toml").map_or("", String::as_str);
+            Ok(serde_json::to_value(toml::from_str::<
+                crate::virtual_config::File,
+            >(text)?)?)
+        };
+        ensure!(
+            parsed(files)? == parsed(&self.model.files)?,
+            "virtual.toml differs from published devices. Review virtual plan and use virtual publish before applying this configuration"
+        );
+        Ok(())
     }
     fn apply_virtuals(&mut self, text: &str, persist: bool) -> Result<(), String> {
         if let Some(previous) = self.model.files.get("virtual.toml")
@@ -340,11 +423,18 @@ impl Policy {
     pub fn processors(&self) -> Value {
         self.snapshot["processors"].clone()
     }
+    pub fn inventory_snapshot(&self) -> std::sync::Arc<Value> {
+        self.inventory.clone()
+    }
     pub fn inventory(&mut self, devices: &Value) -> Result<(), String> {
-        if &self.inventory == devices && self.snapshot.get("graph").is_some() {
+        if self.inventory.as_ref() == devices && self.snapshot.get("graph").is_some() {
+            // A fallback snapshot after a failed startup is not an accepted policy.
+            if let Some(e) = &self.load_error {
+                return Err(format!("accepted configuration corrupt: {e}"));
+            }
             return Ok(());
         }
-        let previous = std::mem::replace(&mut self.inventory, devices.clone());
+        let previous = std::mem::replace(&mut self.inventory, std::sync::Arc::new(devices.clone()));
         if let Err(e) = self.refresh() {
             self.inventory = previous;
             return Err(e.to_string());
@@ -387,7 +477,6 @@ impl Policy {
             });
         let changed = s["key"] != self.snapshot["key"]
             || self.model.files != m.files
-            || self.snapshot["roles"] != s["roles"]
             || shape(&s) != shape(&self.snapshot);
         s["selection_generation"] = json!(generation + u64::from(changed || generation == 0));
         if persist {
@@ -404,13 +493,46 @@ impl Policy {
         Ok(())
     }
     pub fn call(&mut self, op: &str, args: &Value) -> Result<Value, String> {
-        self.dispatch(op, args, None).map_err(|e| format!("{e:#}"))
-    }
-    pub fn reload_checked(&mut self, args: &Value, preview: &Value) -> Result<Value, String> {
-        self.dispatch("config.reload", args, Some(preview))
+        self.dispatch(op, args, None, None)
             .map_err(|e| format!("{e:#}"))
     }
-    fn dispatch(&mut self, op: &str, a: &Value, expected: Option<&Value>) -> Result<Value> {
+    pub fn reload_checked(&mut self, args: &Value, preview: &Value) -> Result<Value, String> {
+        self.dispatch("config.reload", args, Some(preview), None)
+            .map_err(|e| format!("{e:#}"))
+    }
+    pub fn preview_adjustment(
+        &mut self,
+        op: &str,
+        args: &Value,
+    ) -> Result<(Value, AdjustmentPreview)> {
+        ensure!(
+            args["dry_run"] == true
+                && matches!(
+                    op,
+                    "settings.edit"
+                        | "param.set"
+                        | "param.reset"
+                        | "live.reset"
+                        | "processor.set"
+                        | "processor.reset"
+                        | "scene.param_clear"
+                ),
+            "invalid adjustment preview"
+        );
+        let mut candidate = None;
+        let next = self.dispatch(op, args, None, Some(&mut candidate))?;
+        Ok((
+            next,
+            AdjustmentPreview(candidate.context("missing adjustment")?),
+        ))
+    }
+    fn dispatch(
+        &mut self,
+        op: &str,
+        a: &Value,
+        expected: Option<&Value>,
+        candidate: Option<&mut Option<Model>>,
+    ) -> Result<Value> {
         if a["dry_run"] == true
             && matches!(
                 op,
@@ -456,21 +578,27 @@ impl Policy {
             }
             "config.rollback" => {
                 m = serde_json::from_slice(&fs::read(self.state.join("previous.json"))?)?;
-                m.files.remove("virtual.toml");
-                if let Some(src) = self.model.files.get("virtual.toml") {
-                    m.files.insert("virtual.toml".into(), src.clone());
-                }
-                m.selection = m.startup.clone();
+                self.check_virtuals(&m.files)?;
+                runtime::validate_catalog(&m, &self.inventory)?;
+                runtime::view(view_source(&m))?;
+                m.selection = json!({});
                 m.live = json!({});
                 persist = true
             }
             "config.diff" | "config.check" | "config.test" | "config.plan" | "config.reload" => {
-                let mut candidate = files::collect(root)?;
-                candidate.remove("virtual.toml");
-                if let Some(src) = m.files.get("virtual.toml") {
-                    candidate.insert("virtual.toml".into(), src.clone());
+                ensure!(
+                    op != "config.reload" || a.get("inventory").is_none(),
+                    "mock inventory is not supported for config.reload"
+                );
+                let candidate = files::collect(root)?;
+                if op != "config.diff" {
+                    self.check_virtuals(&candidate)?;
                 }
                 m.adopt_files(candidate, &self.retired)?;
+                if op != "config.diff" {
+                    runtime::validate_catalog(&m, a.get("inventory").unwrap_or(&self.inventory))?;
+                }
+                let view = runtime::view(view_source(&m))?;
                 if op != "config.reload" {
                     let mut result = runtime::evaluate(
                         &m,
@@ -478,20 +606,8 @@ impl Policy {
                         &patch,
                         true,
                     )?;
-                    if m.startup != json!({}) && m.startup != m.selection {
-                        let mut startup = m.clone();
-                        startup.selection = m.startup.clone();
-                        startup.live = json!({});
-                        startup.fx.clear();
-                        runtime::evaluate(
-                            &startup,
-                            a.get("inventory").unwrap_or(&self.inventory),
-                            &json!({}),
-                            false,
-                        )?;
-                    }
                     changes::describe(self, &m, op, a, &mut result)?;
-                    result["view"] = runtime::view(view_source(&m))?;
+                    result["view"] = view;
                     return Ok(result);
                 }
                 persist = true;
@@ -522,24 +638,11 @@ impl Policy {
                 self.retired.insert(id.to_owned());
                 return Ok(json!({"pending":true}));
             }
-            "role.list" => return Ok(json!(m.roles)),
-            "role.explain" => return Ok(json!({"role":id,"device":s["roles"][id]})),
-            "role.bind" => {
-                let device = a["device"].as_str().unwrap_or(val);
-                ensure!(!device.is_empty(), "expected device id");
-                m.roles.insert(valid(id)?.to_string(), device.to_string());
-                persist = true
-            }
-            "role.unbind" => {
-                m.roles.remove(valid(id)?);
-                persist = true
-            }
             "settings.delete" | "preset.delete" => {
                 valid(id)?;
                 ensure!(
                     s["preset"] != id
                         && m.selection["preset"] != id
-                        && m.startup["preset"] != id
                         && !s["scenes"]
                             .as_array()
                             .into_iter()
@@ -592,10 +695,7 @@ impl Policy {
                     );
                 }
                 let edited = runtime::evaluate(&target, &self.inventory, &patch, false)?;
-                ensure!(
-                    edited["reason"] != "scene_topology_unavailable",
-                    "scene topology unavailable"
-                );
+                check_adjustment(&current, &edited)?;
                 if mode == "scene" {
                     let path = scene_path(id)?;
                     let mut data: Value =
@@ -604,18 +704,24 @@ impl Policy {
                         data["params"][key] = edited["params"][key].clone();
                     }
                     let src = toml::to_string_pretty(&data)?;
-                    target.files.insert(path.clone(), src.clone());
+                    let mut saved = target.clone();
+                    saved.files.insert(path.clone(), src.clone());
                     // Validate the saved result both with and without overrides.
-                    for (live, fx) in [(json!({}), BTreeMap::new()), (m.live.clone(), m.fx.clone())]
-                    {
-                        target.live = live;
-                        target.fx = fx;
+                    let restored = runtime::evaluate(&saved, &self.inventory, &json!({}), false)?;
+                    check_change(&target, &saved, &self.inventory, &current, &restored)?;
+                    let key = selected(&current)?;
+                    if m.live.get(key).is_some() || m.fx.contains_key(key) {
+                        target.live = m.live.clone();
+                        target.fx = m.fx.clone();
+                        saved.live = m.live.clone();
+                        saved.fx = m.fx.clone();
                         let restored =
-                            runtime::evaluate(&target, &self.inventory, &json!({}), false)?;
-                        ensure!(
-                            restored["reason"] != "scene_topology_unavailable",
-                            "scene topology unavailable"
-                        );
+                            runtime::evaluate(&saved, &self.inventory, &json!({}), false)?;
+                        if restored["patch_suspended"] == true {
+                            let prior =
+                                runtime::evaluate(&target, &self.inventory, &json!({}), false)?;
+                            check_change(&target, &saved, &self.inventory, &prior, &restored)?;
+                        }
                     }
                     staged = Some((path, src, true));
                     persist = true;
@@ -662,7 +768,26 @@ impl Policy {
                             .context("conflict: reload before editing preset")?,
                     )))
                 };
+                if matches!(op, "preset.create" | "preset.update") {
+                    ensure!(
+                        a.get("source").is_some() != a.get("graph").is_some(),
+                        "specify exactly one of source or graph"
+                    );
+                    ensure!(
+                        a.get("format").is_none()
+                            || (a.get("source").is_some()
+                                && matches!(a["format"].as_str(), Some("luau" | "toml"))),
+                        "format requires source and must be luau or toml"
+                    );
+                }
+                let validate_preset = |path: &str, src: &str| -> Result<()> {
+                    let mut next = m.clone();
+                    next.files.insert(path.to_owned(), src.to_owned());
+                    runtime::validate_catalog(&next, &self.inventory)
+                };
                 if let Some(graph) = a.get("graph") {
+                    ensure!(graph.is_object(), "expected graph object");
+                    check_route_fields(graph)?;
                     ensure!(
                         !root.join(format!("presets/{id}.luau")).exists(),
                         "cannot overwrite a dynamic preset with a static graph"
@@ -705,6 +830,7 @@ impl Policy {
                     {
                         runtime::retain_static_fx(old, &src)?;
                     }
+                    validate_preset(&path, &src)?;
                     files::put(root, &path, &src, expected(&path)?.as_deref())?;
                     return Ok(json!({"pending":true}));
                 }
@@ -725,7 +851,16 @@ impl Policy {
                         &files::read(root, &path)?,
                         false,
                     )?,
-                    _ => files::put(root, &path, source()?, expected(&path)?.as_deref())?,
+                    _ => {
+                        ensure!(
+                            a.get("format")
+                                .is_none_or(|f| f.as_str() == path.rsplit('.').next()),
+                            "format differs from existing preset"
+                        );
+                        let src = source()?;
+                        validate_preset(&path, src)?;
+                        files::put(root, &path, src, expected(&path)?.as_deref())?;
+                    }
                 }
                 return Ok(json!({"pending":true}));
             }
@@ -735,31 +870,6 @@ impl Policy {
                 );
             }
             "selection.auto" => m.selection = json!({}),
-            "startup.show" => return Ok(m.startup),
-            "startup.set" => {
-                let (id, val) = if let Some(mode) = a["mode"].as_str() {
-                    (mode, id)
-                } else {
-                    (id, val)
-                };
-                m.startup = match id {
-                    "auto" => json!({}),
-                    "preset" | "scene" => json!({(id):valid(val)?}),
-                    _ => bail!("expected auto, preset or scene"),
-                };
-                let mut test = m.clone();
-                test.selection = m.startup.clone();
-                test.live = json!({});
-                test.fx.clear();
-                let boot = runtime::evaluate(&test, &self.inventory, &json!({}), true)?;
-                ensure!(
-                    !boot["key"]
-                        .as_str()
-                        .is_some_and(|key| m.fx.contains_key(key)),
-                    "conflict: startup cannot retain live FX. Save a scene and select it for startup"
-                );
-                persist = true
-            }
             "scene.list" => return Ok(s["scenes"].clone()),
             "scene.show" => {
                 return Ok(toml::from_str(
@@ -790,7 +900,7 @@ impl Policy {
                         .is_some(),
                     "no saved parameter"
                 );
-                if let Some(obj) = m.live[selected(s)?].as_object_mut() {
+                if let Some(obj) = m.live.get_mut(selected(s)?).and_then(Value::as_object_mut) {
                     obj.remove(id);
                 }
                 staged = Some((path, toml::to_string_pretty(&data)?, true));
@@ -815,7 +925,7 @@ impl Policy {
             }
             "scene.save" => {
                 selected(s)?;
-                let mut data = json!({"preset":s["preset"],"version":1,"params":s["params"]});
+                let mut data = json!({"preset":s["preset"],"version":4,"params":s["params"]});
                 for field in s["form"].as_array().into_iter().flatten() {
                     if field["disconnected"] == "@none"
                         && field["value"] == "@none"
@@ -830,14 +940,9 @@ impl Policy {
                 );
                 let fx = overlay::current_fx(&m, s)?;
                 if fx.is_object() {
-                    data["version"] = json!(2);
                     data["fx"] = fx;
                 }
-                if let Some(outputs) = runtime::output_pins(s)? {
-                    // 0.11 rejects v2 at catalog evaluation, including on startup.
-                    data["version"] = json!(2);
-                    data["required_output_fx"] = outputs;
-                }
+                data["required_output_fx"] = runtime::output_pins(&m, s)?;
                 overlay::save(&m, s, a.get("overlay"), &mut data)?;
                 m.retire_scene(id);
                 staged = Some((
@@ -856,7 +961,7 @@ impl Policy {
                 }
                 if op != "scene.duplicate" {
                     ensure!(
-                        m.startup["scene"] != id && m.selection["scene"] != id && s["scene"] != id,
+                        m.selection["scene"] != id && s["scene"] != id,
                         "scene is in use"
                     );
                     m.retire_scene(id);
@@ -880,7 +985,7 @@ impl Policy {
                         m.fx.remove(key);
                     }
                     m.live[key] = json!({})
-                } else if let Some(obj) = m.live[key].as_object_mut() {
+                } else if let Some(obj) = m.live.get_mut(key).and_then(Value::as_object_mut) {
                     obj.remove(id);
                 }
             }
@@ -892,7 +997,7 @@ impl Policy {
                     .as_object()
                     .context("unbound processor")?;
                 if op == "processor.reset" {
-                    if let Some(obj) = m.live[selected(s)?].as_object_mut() {
+                    if let Some(obj) = m.live.get_mut(selected(s)?).and_then(Value::as_object_mut) {
                         for b in bindings.values() {
                             obj.remove(b.as_str().context("invalid binding")?);
                         }
@@ -927,24 +1032,6 @@ impl Policy {
                 persist = true
             }
             _ => bail!("unknown policy operation {op}"),
-        }
-        if persist
-            && m.startup != json!({})
-            && m.startup != m.selection
-            && matches!(
-                op,
-                "config.reload"
-                    | "scene.delete"
-                    | "scene.rename"
-                    | "settings.delete"
-                    | "preset.delete"
-            )
-        {
-            let mut startup = m.clone();
-            startup.selection = m.startup.clone();
-            startup.live = json!({});
-            startup.fx.clear();
-            runtime::evaluate(&startup, &self.inventory, &json!({}), false)?;
         }
         if let Some((path, src, replace)) = &staged {
             ensure!(
@@ -984,6 +1071,13 @@ impl Policy {
                 restored["reason"]
             );
         }
+        if persist && m.selection != json!({}) {
+            let automatic = Model {
+                files: m.files.clone(),
+                ..Default::default()
+            };
+            runtime::evaluate(&automatic, &self.inventory, &json!({}), false)?;
+        }
         let next = runtime::evaluate(&m, &self.inventory, &patch, false)?;
         if patch != json!({}) {
             ensure!(
@@ -993,9 +1087,44 @@ impl Policy {
                 ),
                 "unexpected parameters"
             );
+            let prior = if next["patch_suspended"] == true && s["key"] != next["key"] {
+                Some(runtime::evaluate(&m, &self.inventory, &json!({}), false)?)
+            } else {
+                None
+            };
+            let before = prior.as_ref().unwrap_or(s);
             let key = selected(&next)?;
             for (k, v) in patch.as_object().unwrap() {
                 m.live[key][k] = v.clone()
+            }
+            if op == "scene.apply" && before["patch_suspended"] == true {
+                let mut original = self.model.clone();
+                original.selection = m.selection.clone();
+                check_change(&original, &m, &self.inventory, before, &next)?;
+            } else {
+                check_change(&self.model, &m, &self.inventory, before, &next)?;
+            }
+        } else if matches!(
+            op,
+            "param.reset" | "live.reset" | "scene.param_clear" | "processor.reset"
+        ) {
+            check_change(&self.model, &m, &self.inventory, s, &next)?;
+            // Clearing a saved value also changes the next session, where
+            // another live parameter may no longer mask the changed route.
+            if op == "scene.param_clear" {
+                let key = selected(s)?;
+                if self.model.live.get(key).is_some() || self.model.fx.contains_key(key) {
+                    let without_overrides = |model: &Model| Model {
+                        selection: json!({"scene":s["scene"]}),
+                        files: model.files.clone(),
+                        ..Default::default()
+                    };
+                    let original = without_overrides(&self.model);
+                    let saved = without_overrides(&m);
+                    let before = runtime::evaluate(&original, &self.inventory, &json!({}), false)?;
+                    let after = runtime::evaluate(&saved, &self.inventory, &json!({}), false)?;
+                    check_change(&original, &saved, &self.inventory, &before, &after)?;
+                }
             }
         }
         if let Some(expected) = expected {
@@ -1009,6 +1138,9 @@ impl Policy {
                 let mut preview = next;
                 changes::describe(self, &m, "config.plan", a, &mut preview)?;
                 return Ok(preview);
+            }
+            if let Some(candidate) = candidate {
+                *candidate = Some(m);
             }
             return Ok(next);
         }
@@ -1060,6 +1192,11 @@ mod identity_tests {
         let mut p = Policy::new(root.clone(), dir.path().join("state"));
         p.inventory(&json!({"all":[]})).unwrap();
         p.call("config.init", &json!({})).unwrap();
+        support::example(&std::path::PathBuf::from(
+            p.call("config.paths", &json!({})).unwrap()["root"]
+                .as_str()
+                .unwrap(),
+        ));
         let preview = p.call("config.reload", &json!({"dry_run":true})).unwrap();
         fs::write(
             root.join("main.luau"),
@@ -1088,6 +1225,20 @@ mod identity_tests {
         }
         write(json!("unique"));
         let preview = p.call("config.reload", &json!({"dry_run":true})).unwrap();
+        let mock = json!({"inventory":{"all":[]}});
+        assert!(
+            p.call(
+                "config.reload",
+                &json!({"inventory":{"all":[]},"dry_run":true})
+            )
+            .unwrap_err()
+            .contains("mock inventory")
+        );
+        assert!(
+            p.reload_checked(&mock, &preview)
+                .unwrap_err()
+                .contains("mock inventory")
+        );
         p.reload_checked(&json!({}), &preview).unwrap();
         assert_eq!(p.snapshot()["routes"][0]["id"], "0");
     }
@@ -1111,18 +1262,24 @@ mod identity_tests {
     }
 
     #[test]
-    fn settings_delete_checks_defaults_and_references_before_removing_a_definition() {
+    fn settings_delete_checks_selection_and_references_before_removing_a_definition() {
         let dir = tempfile::tempdir().unwrap();
         let mut p = Policy::new(dir.path().join("config"), dir.path().join("state"));
         p.inventory(&json!({"all":[]})).unwrap();
         p.call("config.init", &json!({})).unwrap();
+        support::example(&std::path::PathBuf::from(
+            p.call("config.paths", &json!({})).unwrap()["root"]
+                .as_str()
+                .unwrap(),
+        ));
+        std::fs::write(
+            dir.path().join("config/scenes/desk.toml"),
+            "preset='voice'\nversion=4\n[required_output_fx]\n[params]\nformant=1.5\n",
+        )
+        .unwrap();
         p.call("config.reload", &json!({})).unwrap();
         let current = p.snapshot()["key"].clone();
         let record = json!({"id":"record"});
-        p.call("startup.set", &json!({"mode":"preset","id":"record"}))
-            .unwrap();
-        assert!(p.call("settings.delete", &record).is_err());
-        p.call("startup.set", &json!({"mode":"auto"})).unwrap();
         assert!(p.call("settings.delete", &json!({"id":"voice"})).is_err());
         assert!(
             p.call(
@@ -1147,6 +1304,11 @@ mod identity_tests {
         let mut p = Policy::new(dir.path().join("config"), dir.path().join("state"));
         p.inventory(&json!({"all":[]})).unwrap();
         p.call("config.init", &json!({})).unwrap();
+        support::example(&std::path::PathBuf::from(
+            p.call("config.paths", &json!({})).unwrap()["root"]
+                .as_str()
+                .unwrap(),
+        ));
         p.call("config.reload", &json!({})).unwrap();
         p.call(
             "preset.apply",
@@ -1183,6 +1345,11 @@ mod identity_tests {
             let mut p = Policy::new(dir.path().join("config"), dir.path().join("state"));
             p.inventory(&json!({"all":[]})).unwrap();
             p.call("config.init", &json!({})).unwrap();
+            support::example(&std::path::PathBuf::from(
+                p.call("config.paths", &json!({})).unwrap()["root"]
+                    .as_str()
+                    .unwrap(),
+            ));
             p.call("config.reload", &json!({})).unwrap();
             p.call(
                 "preset.apply",
@@ -1222,3 +1389,7 @@ mod identity_tests {
         assert_eq!(m.live, json!({"preset:z":{"gain":1}}));
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/support/mod.rs"]
+mod support;

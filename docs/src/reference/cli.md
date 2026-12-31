@@ -14,7 +14,6 @@ filters are no longer supported.
 ```sh
 audiorouter status --json
 audiorouter device list --json
-audiorouter role list --json
 audiorouter route list --json
 audiorouter route explain send --json
 audiorouter preset form voice --set pitch=2 --json
@@ -38,7 +37,7 @@ intent even when the microphone is absent. Read `processor.get` for
 return. Independent inputs to the same mix can continue. AudioRouter
 never substitutes the unprocessed microphone on a failed return.
 
-For the starter voice preset, `audiorouter processor set voice_fx --set pitch=2`
+For the example voice preset, `audiorouter processor set voice_fx --set pitch=2`
 changes the live sound. Use `audiorouter processor reset voice_fx` to discard
 only this processor’s temporary changes. To save the current voice, device
 choices and applied wiring together, run `audiorouter scene save my-call`.
@@ -68,9 +67,7 @@ changing the format. Check `status.data.virtual_sample_rate` and use the
 same engine rate when routing to these devices. An engine-only change can
 be saved with `scene save` while keeping the preset controls available.
 For example, use `audiorouter engine set --set sample_rate=48000`.
-Use `role bind NAME ENDPOINT` or `role unbind NAME` for an override.
-Changes that would invalidate an active scene or pending wiring are refused.
-Apply or discard the draft, save the wiring and select a different preset first.
+
 To return a single saved field to its preset default, call
 `scene.param_clear` with the field `id`, current `scene` and
 `selection_generation` from the active snapshot.
@@ -164,6 +161,19 @@ request records are bounded and local to one service session. Refresh and
 review after a conflict. A missing operation record does not establish
 whether the change took effect. Fetch current state before retrying.
 
+Use `graph get`, `graph show` or `graph export` to obtain the editable
+graph in `data`. Keep each route’s `id` when changing its channels or
+reordering parallel cables. A replacement with a different source or
+destination needs a new ID. You can omit the ID for a new connection.
+The service rejects duplicate IDs and ambiguous matches. It derives mute
+and Gain bindings from the selected preset.
+
+Pass the graph as `{"graph": ...}` to `graph.validate` and use the
+returned `data` as the graph for `graph.apply`. To review the change
+first, add `"dry_run": true` to the outer arguments object. A node edit
+also needs `node_patch: true`, the current `inventory_generation` and,
+when a preset is active, its `selection_generation` for both operations.
+
 Use `rpc METHOD --input -` with an arguments object for structured requests.
 
 ```sh
@@ -183,7 +193,13 @@ Use `source put NAME --hash TOKEN --stdin` to replace it or
 `source delete NAME --hash TOKEN` to remove it. A conflict means the file
 was changed or removed. Read it again and merge your draft before retrying.
 
-`config check` validates the current selection and startup selection.
+`preset.create` and `preset.update` take an ID and exactly one of `graph`
+or `source`. The `format` option (`luau` or `toml`) applies only to source.
+Use `source put` to stage source edits that still depend on other files.
+
+`config check` evaluates the candidate configuration, including inactive
+selectable presets and scenes. Publish pending virtual changes before checking
+or planning a reload.
 `config diff` also lists changed files with paths and content hashes, route
 edits by ID, and setting changes. `config plan` adds the intended reload
 operation, state writes and graph, processor and view impact. None applies

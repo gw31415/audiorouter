@@ -1,5 +1,5 @@
-return function(main,presets,scenes,roles,inventory,selection,live,patch,preview,virtualNames,virtualDevices,classes)
-    local ctx={devices=inventory.all or inventory, roles=roles}
+return function(main,presets,scenes,inventory,selection,live,patch,preview,virtualNames,virtualDevices,classes,isMixUID,checkingEntry)
+    local ctx={devices=inventory.all or inventory}
     -- The runtime supplies the same trait and editor declarations as the native inventory.
     local Device = {}
     function Device:has(trait) return self.traits[trait] == true end
@@ -48,7 +48,6 @@ return function(main,presets,scenes,roles,inventory,selection,live,patch,preview
     ctx.virtualDevices=table.freeze(published)
     function ctx:virtualName(id) return virtualNames[id] end
     ctx.system=table.freeze({input="system:input", output="system:output"})
-    local function device(role) return roles[role] or role end
     local byId={}
     for _,d in ipairs(ctx.devices) do
         if type(d)=="table" and d.id then
@@ -58,7 +57,7 @@ return function(main,presets,scenes,roles,inventory,selection,live,patch,preview
             if kind=="koe" and visible==nil then visible=true end
             for _,v in ipairs(published) do
                 if v.name==d.name and type(d.uid)=="string" and
-                    (string.match(d.uid,"^dev%.amas%.virtualmix%.") or string.match(d.uid,"^dev%.amas%.audiorouter%.")) then
+                    isMixUID(d.uid) then
                     kind,visible="virtual",v.published
                     break
                 end
@@ -72,11 +71,10 @@ return function(main,presets,scenes,roles,inventory,selection,live,patch,preview
             if type(d)=="table" and d.id==id then return d end
         end
     end
-    function ctx:available(role,direction)
-        local id=device(role)
+    function ctx:available(id,direction)
         for _,d in ipairs(self.devices) do
             if d==id then return true end
-            if type(d)=="table" and (d.id==id or (not roles[role] and not d.id and d.name==id)) then
+            if type(d)=="table" and (d.id==id or (not d.id and d.name==id)) then
                 if d.unavailable then return false end
                 if direction=="input" then return (d.maxInputChannels or 0)>0 end
                 if direction=="output" then return (d.maxOutputChannels or 0)>0 end
@@ -86,21 +84,19 @@ return function(main,presets,scenes,roles,inventory,selection,live,patch,preview
         return false
     end
     local endpoints={}
-    local function endpoint(role,dir,id)
-        id=id or roles[role]
-        if not id then return role end
+    local function endpoint(name,dir,id)
         assert(type(id)=="string" and id~="","invalid device id")
         if id==ctx.system[dir] then return id end
-        local alias=dir..":"..role
+        local alias=dir..":"..name
         assert(not endpoints[alias] or endpoints[alias]=="id:"..id,"conflicting endpoint alias")
         endpoints[alias]="id:"..id
         return alias
     end
-    function ctx:input(role,id) return endpoint(role,"input",id) end
-    function ctx:output(role,id) return endpoint(role,"output",id) end
-    function ctx:channels(role,dir)
+    function ctx:input(name,id) return endpoint(name,"input",id) end
+    function ctx:output(name,id) return endpoint(name,"output",id) end
+    function ctx:channels(id,dir)
         for _,d in ipairs(self.devices) do
-            if type(d)=="table" and d.id==device(role) then
+            if type(d)=="table" and d.id==id then
                 return (dir=="input" and d.maxInputChannels or d.maxOutputChannels) or 0
             end
         end
@@ -110,47 +106,81 @@ return function(main,presets,scenes,roles,inventory,selection,live,patch,preview
     function ctx:preset(id) return {preset=id} end
     function ctx:idle(reason) return {reason=reason} end
     assert(type(main)=="table" and (main.api==nil or main.api==1),"unsupported main API")
+    local function checkKeys(t, allowed, label)
+        for key in pairs(t) do
+            assert(allowed[key], "unknown "..label.." field "..tostring(key))
+        end
+    end
+    -- ipairs stops at the first hole and silently drops named entries.
+    local function checkList(t,label)
+        assert(type(t)=="table","expected list "..label)
+        local count=0
+        for k in next,t do
+            assert(type(k)=="number" and k>0 and k%1==0,"invalid list "..label)
+            count+=1
+        end
+        for i=1,count do assert(rawget(t,i)~=nil,"sparse list "..label) end
+    end
+    checkKeys(main,{api=true,catalog=true,select=true},"main")
+    for id,p in pairs(presets) do
+        checkKeys(p,{version=true,label=true,title=true,scene_only=true,params=true,form=true,build=true,
+            graph=true,engine=true,devices=true,routes=true,virtual_devices=true,output_fx=true},"preset "..id)
+        assert(p.version==nil or p.version==1 or p.version==2,"unsupported preset version: "..id)
+        if p.build~=nil then assert(type(p.build)=="function","invalid build: "..id) end
+        if p.graph~=nil or p.build~=nil then
+            assert(p.graph==nil or p.build==nil,"ambiguous graph: "..id)
+            for _,name in ipairs({"routes","devices","virtual_devices","output_fx","engine"}) do
+                assert(p[name]==nil,"ambiguous "..name..": "..id)
+            end
+        end
+        if p.graph~=nil then assert(type(p.graph)=="table","invalid graph: "..id) end
+        local graph=p.graph or p
+        if rawget(graph,"output_fx")~=nil then assert(p.version==2,"static output FX require preset version 2") end
+        if graph.routes~=nil then
+            checkList(graph.routes,"routes")
+            for _,route in ipairs(graph.routes) do
+                assert(route.gain_db==nil,"use a Gain device")
+                if route.nodes~=nil then checkList(route.nodes,"nodes") end
+            end
+        end
+        if p.scene_only~=nil then assert(type(p.scene_only)=="boolean","expected boolean scene_only") end
+    end
     local list,sceneList={},{}
     if main.catalog then list=main.catalog(ctx) else
         for id,p in pairs(presets) do table.insert(list,{id=id,label=p.label or p.title or id}) end
         table.sort(list,function(a,b) return a.id<b.id end)
     end
+    checkList(list,"catalog")
     local offered={}
     for _,entry in ipairs(list) do
+        if checkingEntry and not presets[entry.id] then continue end
         assert(presets[entry.id] and not offered[entry.id],"invalid catalog id")
+        for _,flag in ipairs({"enabled","available"}) do
+            assert(entry[flag]==nil or type(entry[flag])=="boolean","invalid catalog "..flag)
+        end
         offered[entry.id]=entry
     end
     for id,s in pairs(scenes) do
-        local needsFX=s.fx~=nil or s.required_output_fx~=nil
-        if type(s.overlay)=="table" and s.overlay.node_patch~=nil then
-            assert(s.version==3 and type(s.overlay.node_patch)=="table","unsupported node patch version")
-        else
-            assert((needsFX and s.version==2) or (not needsFX and (not s.version or s.version==1)),"unsupported scene version")
-        end
+        checkKeys(s,{version=true,preset=true,params=true,required_output_fx=true,fx=true,overlay=true},"scene "..id)
+        assert(s.version==4 and type(s.required_output_fx)=="table","expected scene version 4 with required_output_fx: "..id)
         assert(presets[s.preset],"missing preset for "..id)
-        table.insert(sceneList,{id=id,preset=s.preset})
+        local base=offered[s.preset]
+        if base then
+            table.insert(sceneList,{id=id,preset=s.preset,enabled=base.enabled,available=base.available,reason=base.reason})
+        end
     end
     table.sort(sceneList,function(a,b) return a.id<b.id end)
-    -- A template with one saved scene can also be the target of an old selection.
-    local templates={}
-    for _,entry in ipairs(sceneList) do
-        if presets[entry.preset].scene_only then
-            templates[entry.preset]=templates[entry.preset] and true or entry.id
-        end
+    -- Templates are available through named scenes only, regardless of their count.
+    local visible={}
+    for _,entry in ipairs(list) do
+        if presets[entry.id] and not presets[entry.id].scene_only then table.insert(visible,entry) end
     end
-    if next(templates) then
-        local visible={}
-        for _,entry in ipairs(list) do
-            if not templates[entry.id] then table.insert(visible,entry) end
-        end
-        list=visible
-    end
+    list=visible
     local chosen=selection
     if not chosen.preset and not chosen.scene and main.select then chosen=main.select(ctx) end
     if type(chosen)=="string" then chosen=ctx:preset(chosen) end
-    if not chosen.scene and type(templates[chosen.preset])=="string" then
-        chosen=ctx:scene(templates[chosen.preset])
-    end
+    assert(not chosen.preset or not presets[chosen.preset] or not presets[chosen.preset].scene_only, "select a named scene")
+    assert(not (chosen.scene and chosen.preset),"ambiguous selection")
     local scene=chosen.scene and assert(scenes[chosen.scene],"unknown scene")
     local id=scene and scene.preset or chosen.preset
     local result={presets=list,scenes=sceneList,preset=id,scene=chosen.scene,reason=chosen.reason}
@@ -158,11 +188,13 @@ return function(main,presets,scenes,roles,inventory,selection,live,patch,preview
     local choice=assert(offered[id],"preset not in catalog")
     assert(choice.enabled~=false and choice.available~=false,choice.reason or "unavailable preset")
     local p=presets[id]
-    assert(not p.version or p.version==1 or p.version==2,"unsupported preset version")
     local key=chosen.scene and "scene:"..chosen.scene or "preset:"..id
     local fields=type(p.params)=="function" and p.params(ctx) or p.params or {}
     local values,form={},{}
     local overrides=live[key] or {}
+    for k in pairs(scene and scene.params or {}) do
+        assert(fields[k],"unknown saved parameter "..k.." in scene "..chosen.scene)
+    end
     for k in pairs(patch) do assert(fields[k],"unknown parameter "..k) end
     local function channel(n,limit)
         return type(n)=="number" and n>=1 and n<=limit and n%1==0
@@ -326,13 +358,12 @@ return function(main,presets,scenes,roles,inventory,selection,live,patch,preview
             return id
         end
         function methods:processor(name,spec)
-            local target=roles[name] or spec.device or name
+            local target=spec.device or name
             local uid=spec.uid or target
-            local requested=target
-            if roles[name] then target="id:"..requested end
             for _,d in ipairs(ctx.devices) do
-                if type(d)=="table" and ((not roles[name] and d.uid==uid) or (roles[name] and d.id==requested and (not spec.uid or d.uid==spec.uid))) then
-                    target=roles[name] and target or d.id or d.name;uid=d.uid or uid;break
+                if type(d)=="table" and d.uid==uid then
+                    target=d.id or d.name
+                    break
                 end
             end
             local params,bindings={},{}
@@ -363,19 +394,27 @@ return function(main,presets,scenes,roles,inventory,selection,live,patch,preview
             return {id=id,builtin="gain",gain_db=db}
         end
         function methods:route(name,from,to,spec)
+            assert(not spec or spec.gain_db==nil,"use a Gain device")
+            checkKeys(spec,{channels=true,composite=true,nodes=true,mute=true},"route")
+            checkList(spec.channels,"channels")
             assert(not seen[name],"duplicate route");seen[name]=true
             local a,b,bindings={},{},{}
             for i,pair in ipairs(spec.channels) do a[i]=pair[1];b[i]=pair[2] end
             table.insert(routes,{id=name,from=from,to=to,composite=spec.composite,from_channels=a,to_channels=b,bindings=bindings,
-                nodes=spec.nodes,gain_db=spec.gain_db,mute=unpackValue(spec.mute,bindings,"mute") or false})
+                nodes=spec.nodes,mute=unpackValue(spec.mute,bindings,"mute") or false})
         end
         function methods:inactive(name,reason) table.insert(inactive,{id=name,reason=reason}) end
         return setmetatable(g,{__index=methods})
     end
-    result.graph=p.build and p.build(ctx,values) or p.graph or {routes=p.routes,engine=p.engine,devices=p.devices,virtual_devices=p.virtual_devices,output_fx=p.output_fx}
-    -- Old daemons fail on g:output_fx, but ignore an unknown static graph key.
+    if p.build then
+        result.graph=p.build(ctx,values)
+        assert(type(result.graph)=="table","build must return a graph")
+    else
+        result.graph=p.graph or {routes=p.routes,engine=p.engine,devices=p.devices,virtual_devices=p.virtual_devices,output_fx=p.output_fx}
+    end
     if rawget(result.graph,"output_fx")~=nil then assert(p.version==2,"static output FX require preset version 2") end
     if outputEffects[result.graph] then result.graph.output_fx=outputEffects[result.graph] end
+    if result.graph.routes~=nil then checkList(result.graph.routes,"routes") end
     if next(endpoints) then
         local graph=result.graph
         graph.devices=graph.devices or {}
@@ -390,22 +429,11 @@ return function(main,presets,scenes,roles,inventory,selection,live,patch,preview
         end
         if #graph.devices==0 then graph.devices=nil end
     end
-    -- Import old presets once at the source boundary. No edge level is
-    -- exposed to the editor, snapshots or audio engine.
     for i,r in ipairs(result.graph.routes or {}) do
         local binding=r.bindings or {}
-        if r.gain_db~=nil then
-            assert(not r.nodes,"duplicate route devices")
-            local v=r.gain_db
-            local key=type(v)=="table" and v.binding or nil
-            if key or v~=0 then
-                local id="gain_"..(r.id or i)
-                if #id>64 or id:find("[^%w_%-]") then id="trim_"..(i-1) end
-                r.nodes={{id=id,builtin="gain",gain_db=v}}
-            end
-            r.gain_db=nil
-        end
-        if r.nodes then
+        assert(r.gain_db==nil,"use a Gain device")
+        if r.nodes~=nil then
+            checkList(r.nodes,"nodes")
             local devices={}
             for j,node in ipairs(r.nodes) do
                 local n=table.clone(node)

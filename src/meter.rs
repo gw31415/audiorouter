@@ -524,12 +524,12 @@ impl MeterBank {
         for route in &plan.routes {
             // Source device channels — only the channels actually routed.
             for &ch in &route.from_channels {
-                keys.insert(MeterKey::new(&route.from, ch as usize, true), ());
+                keys.insert(MeterKey::new(&route.from, ch, true), ());
             }
 
             // Destination device channels — only the channels actually routed.
             for &ch in &route.to_channels {
-                keys.insert(MeterKey::new(&route.to, ch as usize, false), ());
+                keys.insert(MeterKey::new(&route.to, ch, false), ());
             }
         }
 

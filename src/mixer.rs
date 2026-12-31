@@ -151,7 +151,7 @@ pub fn render_route<const ADD: bool>(
     ) {
         let frames = input.len().min(output.len() / 2);
         let (stereo, tail) = output.split_at_mut(2 * frames);
-        for (&src, frame) in input.iter().zip(stereo.chunks_exact_mut(2)) {
+        for (&src, frame) in input.iter().zip(stereo.as_chunks_mut::<2>().0) {
             let sample = scale(src);
             store(&mut frame[0], sample);
             store(&mut frame[1], sample);
@@ -338,7 +338,7 @@ mod tests {
         block.extend([0.8, 1.5, 2., -0.5]);
         limiter.process(&mut block, 2);
         assert_eq!(&block[..160], &[0.8, -0.4].repeat(80));
-        for pair in block[..256].chunks_exact(2) {
+        for pair in block[..256].as_chunks::<2>().0 {
             assert_eq!(pair[0], -2. * pair[1]);
         }
         for i in 81..=128 {
@@ -385,7 +385,7 @@ mod tests {
             }
             assert!(samples[..hold * 2].iter().all(|&v| v == 0.5));
             assert!(samples[hold * 2] > 0.5);
-            assert!(samples.chunks_exact(2).all(|c| c[0] == c[1]));
+            assert!(samples.as_chunks::<2>().0.iter().all(|c| c[0] == c[1]));
             assert!(
                 samples
                     .windows(2)

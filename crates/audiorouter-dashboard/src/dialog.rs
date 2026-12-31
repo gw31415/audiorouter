@@ -43,26 +43,14 @@ impl Edit {
     fn labels(&self) -> (String, &'static str, u32) {
         let e = self;
         let name = match e.op.as_str() {
-            "selection.auto" => "手動配線や未適用の変更を破棄して自動選択に戻しますか？".into(),
+            "selection.auto" => {
+                "手動ルーティングや未適用の変更を破棄して自動選択に戻しますか？".into()
+            }
             "plan.apply" => "変更を適用しますか？".into(),
-            "local.role" => "役割を追加".into(),
-            "role.bind" => format!(
-                "「{}」を「{}」に割り当てますか？\n現在の送出先や自動選択が変わる場合があります。",
-                strval(&e.args["id"]),
-                strval(&e.args["display"])
-            ),
-            "role.unbind" => format!(
-                "「{}」の上書きを解除して{}に戻しますか？\n現在の送出先や自動選択が変わる場合があります。",
-                strval(&e.args["id"]),
-                strval(&e.args["display"])
-            ),
             "virtual.rate" => format!(
-                "すべての仮想ミックスを {} Hz に変更しますか？音声が一時的に途切れる場合があります。",
+                "AudioRouter で管理するすべての仮想ミックスを {} Hz に変更しますか？",
                 e.args["sample_rate"]
             ),
-            "virtual.publish" => {
-                "確認した virtual.toml の変更をすべてのプリセットに反映しますか？".into()
-            }
             "virtual.create" => "デバイスを追加".into(),
 
             "scene.save" if e.args["overwrite"] == true => format!(
@@ -72,24 +60,22 @@ impl Edit {
             "scene.save" => "プリセットを保存".to_owned(),
             "live.reset" => "一時的な変更を取り消しますか？".to_owned(),
             "engine.set" if e.key == "set.sample_rate" => "サンプルレートを変更".into(),
-            "engine.set" if e.key == "set.buffer_size" => "バッファサイズを変更".into(),
+            "engine.set" if e.key == "set.buffer_size" => "I/Oバッファサイズを変更".into(),
             "engine.set" => {
                 if let Some(rate) = e.args["set"]["sample_rate"].as_u64() {
                     format!("サンプルレートを {rate} Hz に変更しますか？")
                 } else if e.args["set"]["buffer_size"] == 15 {
-                    "バッファサイズを自動に戻しますか？".to_owned()
+                    "I/Oバッファサイズを自動に戻しますか？".to_owned()
                 } else {
                     format!(
-                        "バッファサイズを {} フレームに変更しますか？",
+                        "I/Oバッファサイズを {} フレームに変更しますか？",
                         e.args["set"]["buffer_size"]
                     )
                 }
             }
             "view.reset" => "カスタム画面定義を削除して標準画面に切り替えますか？".to_owned(),
-            "mic.unmute" => "ミュートを解除しますか？".to_owned(),
-            "panic.clear" => "緊急停止を解除して接続を復帰しますか？".to_owned(),
-            "route.draft_add" => "接続する機器とチャンネルを確認してください".to_string(),
-            "graph.apply" => "静的配線として適用する内容を確認してください".to_string(),
+            "route.draft_add" => "接続するデバイスとチャンネルを確認してください".to_string(),
+            "graph.apply" => "固定ルーティングとして適用する内容を確認してください".to_string(),
             "param.set" => {
                 if let Some(m) = &e.matrix {
                     format!("{} — チャンネル割り当て", m.label)
@@ -104,7 +90,7 @@ impl Edit {
             "scene.delete" => {
                 format!("プリセット「{}」を削除しますか？", strval(&e.args["id"]))
             }
-            "preset.create" if e.key == "id" => "プリセットを保存".to_owned(),
+            "preset.create" if e.key == "id" => "固定プリセットとして保存".to_owned(),
             "preset.duplicate" | "scene.duplicate" => {
                 format!("「{}」の複製先の名前", strval(&e.args["id"]))
             }
@@ -112,9 +98,6 @@ impl Edit {
             _ => format!("{}    {}", e.op, e.key),
         };
         let (verb, color) = match e.op.as_str() {
-            "local.role" => ("機器を選ぶ", ACTIVE),
-            "role.unbind" => ("上書きを解除", ACTIVE),
-            "role.bind" => ("割り当てる", ACTIVE),
             "virtual.create" => ("作成", ACTIVE),
             "scene.delete" | "preset.delete" | "route.remove" => ("削除", RED),
             "scene.rename" | "preset.create" => ("保存", ACTIVE),
@@ -122,7 +105,6 @@ impl Edit {
             "scene.save" => ("保存", ACTIVE),
             "preset.duplicate" | "scene.duplicate" => ("複製", ACTIVE),
             "selection.auto" => ("自動選択に戻す", ACTIVE),
-            "panic.clear" | "mic.unmute" => ("解除", ACTIVE),
             _ => ("適用", ACTIVE),
         };
 
@@ -160,9 +142,7 @@ impl Dashboard {
                 .child(self.parameter_grid(&matrix, cx));
         } else if !key.is_empty() {
             let mut field = col().gap_1();
-            if key == "role.key" {
-                field = field.child(label("役割名"));
-            } else if key == "virtual.name" {
+            if key == "virtual.name" {
                 field = field.child(label("表示名"));
             } else if matches!(key.as_str(), "id" | "name") {
                 field = field.child(label("プリセット名"));
@@ -170,7 +150,7 @@ impl Dashboard {
             if key.starts_with("set.") {
                 let field_name = match (e.op.as_str(), key.as_str()) {
                     ("engine.set", "set.sample_rate") => "サンプルレート（Hz）".into(),
-                    ("engine.set", "set.buffer_size") => "バッファサイズ（フレーム）".into(),
+                    ("engine.set", "set.buffer_size") => "I/Oバッファサイズ（フレーム）".into(),
                     _ => {
                         let name = key.trim_start_matches("set.");
                         list(&self.snapshot()["form"])
@@ -337,6 +317,9 @@ impl Dashboard {
             };
             edit.matrix = Some(Rc::new(matrix));
         }
+        if edit.op == "virtual.rate" {
+            edit.preview = Some("音声が一時的に途切れる場合があります。VirtualMix アプリで作成したデバイスの設定は変わりません。".into());
+        }
         if edit.op == "engine.set"
             && self.data()["runtime"]["state"] == "running"
             && self.data()["paused"] != true
@@ -477,7 +460,7 @@ impl Dashboard {
                         yes && cx.windows().contains(&owner) && cx.windows().contains(&e.owner);
                     let mut args = e.args.clone();
                     let op = e.op.clone();
-                    if matches!(op.as_str(), "route.remove" | "role.bind" | "role.unbind") {
+                    if op == "route.remove" {
                         args.as_object_mut().unwrap().remove("display");
                     }
                     let rev = e.rev.clone();
@@ -531,10 +514,9 @@ impl Dashboard {
         let field_name = field.map(Dashboard::field_title);
         let label = match e.key.as_str() {
             _ if e.op == "param.set" => field_name.as_deref().unwrap_or("パラメータ"),
-            "role.key" => "役割名",
             "virtual.name" => "表示名",
             "set.sample_rate" => "サンプルレート（Hz）",
-            "set.buffer_size" => "バッファサイズ（フレーム）",
+            "set.buffer_size" => "I/Oバッファサイズ（フレーム）",
             key if key.starts_with("set.") => {
                 let id = key.trim_start_matches("set.");
                 list(&self.snapshot()["form"])
@@ -679,17 +661,6 @@ impl Dashboard {
             Err("設定が変更されました。いったん閉じてやり直してください。")
         } else if self.live.busy() {
             Err("音量の変更を反映中です。少し待ってから保存してください。")
-        } else if e.key == "role.key" {
-            let name = s.trim();
-            if !audiorouter::policy::valid_role(name) {
-                Err("有効な役割名を入力してください。")
-            } else if snapshot["roles"].get(name).is_some() {
-                Err("同じ役割があります。一覧から選択してください。")
-            } else {
-                self.tabs.insert("role.key".into(), name.into());
-                self.dismiss_dialog(cx);
-                return;
-            }
         } else if let Some(matrix) = &e.matrix {
             matrix
                 .value()

@@ -127,10 +127,6 @@ static NSString *str(id v) { return [v isKindOfClass:NSString.class]?v:@""; }
 @property NSButton *lock,*reset,*align,*center;
 @property ARScale *scale;
 @property NSSegmentedControl *tabs;
-@property NSView *general, *shared;
-@property NSPopUpButton *sharedRate;
-@property NSButton *review, *publish;
-@property NSTextView *diff;
 @property NSScrollView *list,*reader;
 @property NSTableView *table;
 @property NSTextView *details;
@@ -184,7 +180,7 @@ static NSString *str(id v) { return [v isKindOfClass:NSString.class]?v:@""; }
         any|=entry.enabled;
         [p.menu addItem:entry];
     }
-    if (!items.count) [p addItemWithTitle:@"使用できる機器がありません"];
+    if (!items.count) [p addItemWithTitle:@"使用できるデバイスがありません"];
     [p selectItemAtIndex:MAX(0,MIN(selected,p.numberOfItems-1))];
     p.enabled=any;
     p.toolTip=p.titleOfSelectedItem;
@@ -202,62 +198,27 @@ static NSString *str(id v) { return [v isKindOfClass:NSString.class]?v:@""; }
     [items addObject:@{@"label":@"その他…",@"id":@"custom"}];
     [self populate:button items:items selected:[values indexOfObject:n]];
 }
-- (void)buildSettings:(NSView *)content {
-    [self makeTabs:@[@"一般",@"仮想ミックス"] parent:content];
-    NSRect page=NSMakeRect(0,54,content.bounds.size.width,353);
-    _general=[[ARToolsView alloc]initWithFrame:page];
-    _shared=[[ARToolsView alloc]initWithFrame:page];
-    [content addSubview:_general];
-    [content addSubview:_shared];
-    NSString *title=@"全ミックスのサンプルレート";
-    text(_shared,title,24,17,251).font=[NSFont boldSystemFontOfSize:13];
-    _sharedRate=[[NSPopUpButton alloc]initWithFrame:NSMakeRect(279,12,149,28) pullsDown:NO];
-    _sharedRate.accessibilityLabel=title;
-    _sharedRate.identifier=@"rate";
-    _sharedRate.target=self;
-    _sharedRate.action=@selector(fire:);
-    [_sharedRate addItemsWithTitles:@[@"44100 Hz",@"48000 Hz"]];
-    [_shared addSubview:_sharedRate];
-    separator(_shared,57);
-    heading(_shared,@"virtual.toml の変更",79);
-    _review=[self button:@"review" label:@"差分を確認" parent:_shared frame:NSMakeRect(306,71,123,32)];
-    NSScrollView *scroll=[[NSScrollView alloc]initWithFrame:NSMakeRect(24,114,402,181)];
-    scroll.borderType=NSBezelBorder;
-    scroll.hasVerticalScroller=YES;
-    scroll.autohidesScrollers=YES;
-    _diff=[[NSTextView alloc]initWithFrame:NSMakeRect(0,0,scroll.contentSize.width,scroll.contentSize.height)];
-    _diff.editable=NO;
-    _diff.selectable=YES;
-    _diff.textContainerInset=NSMakeSize(8,8);
-    _diff.textContainer.widthTracksTextView=YES;
-    _diff.autoresizingMask=NSViewWidthSizable;
-    _diff.verticallyResizable=YES;
-    _diff.font=[NSFont systemFontOfSize:13];
-    scroll.documentView=_diff;
-    [_shared addSubview:scroll];
-    _publish=[self button:@"publish" label:@"変更を適用…" parent:_shared frame:NSMakeRect(289,309,140,32)];
-    NSView *p=_general;
+- (void)buildSettings:(NSView *)p {
     heading(p,@"オーディオ",17);
     NSView *links=[[ARToolsView alloc]initWithFrame:NSMakeRect(0,296,450,57)];
     [p addSubview:links];
-    [self button:@"roles" label:@"機器の役割…" parent:links frame:NSMakeRect(19,13,114,30)];
     [self button:@"folder" label:@"設定フォルダを開く" parent:links frame:NSMakeRect(283,13,148,30)];
     separator(links,0);
-    _rate=[self menu:@"sample_rate" label:@"ルーティングのサンプルレート" parent:p y:50];
-    _buffer=[self menu:@"buffer_size" label:@"バッファサイズ" parent:p y:85];
+    _rate=[self menu:@"sample_rate" label:@"サンプルレート" parent:p y:50];
+    _buffer=[self menu:@"buffer_size" label:@"I/Oバッファサイズ" parent:p y:85];
     separator(p,127);
-    heading(p,@"配線図",146);
-    _lock=[NSButton checkboxWithTitle:@"機器の位置を固定" target:self action:@selector(fire:)];
+    heading(p,@"パッチベイ",146);
+    _lock=[NSButton checkboxWithTitle:@"デバイスの位置を固定" target:self action:@selector(fire:)];
     _lock.identifier=@"lock";
     _lock.frame=NSMakeRect(34,177,192,22);
     [p addSubview:_lock];
-    _align=[self button:@"align" label:@"機器を整列" parent:p frame:NSMakeRect(29,213,192,30)];
+    _align=[self button:@"align" label:@"デバイスを整列" parent:p frame:NSMakeRect(29,213,192,30)];
     _center=[self button:@"center" label:@"表示を中央に戻す" parent:p frame:NSMakeRect(234,213,193,30)];
     text(p,@"拡大率",36,263,68);
     _scale=[[ARScale alloc]initWithFrame:NSMakeRect(100,258,159,26)];
     _scale.minValue=70;
     _scale.maxValue=160;
-    _scale.accessibilityLabel=@"配線図の拡大率";
+    _scale.accessibilityLabel=@"パッチベイの拡大率";
     _scale.identifier=@"zoom";
     _scale.target=self;
     _scale.action=@selector(fire:);
@@ -355,27 +316,7 @@ static NSString *str(id v) { return [v isKindOfClass:NSString.class]?v:@""; }
     _status=note(p,@"",21,NSMaxY(area)+10,area.size.width);
     _status.autoresizingMask=NSViewWidthSizable|NSViewMinYMargin;
 }
-- (void)validateSharedSettings {
-    BOOL ready=[_state[@"connected"] boolValue] && ![_state[@"blocked"] boolValue];
-    BOOL writable=ready && !str(_state[@"virtualError"]).length;
-    _review.enabled=ready;
-    NSDictionary *review=[_state[@"review"] isKindOfClass:NSDictionary.class]?_state[@"review"]:nil;
-    BOOL fresh=[review[@"rev"] isEqual:_state[@"rev"]];
-    _publish.enabled=ready && fresh && [review[@"enabled"] boolValue] && ![_state[@"draft"] boolValue];
-    NSString *diff=fresh?str(review[@"text"]):review?@"設定が変更されました。もう一度差分を確認してください。":@"差分は未確認です。";
-    if (![_diff.string isEqual:diff]) _diff.string=diff;
-    NSNumber *rate=[_state[@"rate"] isKindOfClass:NSNumber.class]?_state[@"rate"]:nil;
-    [_sharedRate selectItemAtIndex:rate.integerValue==48000?1:rate.integerValue==44100?0:-1];
-    _sharedRate.enabled=writable && _sharedRate.indexOfSelectedItem>=0 && ![_state[@"draft"] boolValue];
-    _sharedRate.toolTip=!writable?@"サンプルレートを取得できません。":nil;
-}
 - (void)selectPage:(id)sender {
-    if (_general) {
-        _general.hidden=_tabs.selectedSegment!=0;
-        _shared.hidden=!_general.hidden;
-        [self validateSharedSettings];
-        if (sender) [_window makeFirstResponder:_general.hidden?_sharedRate:_rate];
-    }
     if (_reader) {
         _list.hidden=_tabs.selectedSegment!=0;
         _reader.hidden=!_list.hidden;
@@ -390,16 +331,6 @@ static NSString *str(id v) { return [v isKindOfClass:NSString.class]?v:@""; }
 }
 - (void)fire:(NSControl *)sender {
     NSString *op=sender.identifier;
-    if ([op isEqual:@"rate"]) {
-        if (_sharedRate.enabled && _sharedRate.indexOfSelectedItem>=0)
-            [self emit:op value:_sharedRate.indexOfSelectedItem==0?@44100:@48000];
-        [self validateSharedSettings];
-        return;
-    }
-    if ([op isEqual:@"publish"]) {
-        if (_publish.enabled) [self emit:op value:_state[@"review"][@"hash"]];
-        return;
-    }
     if ([op isEqual:@"zoom"]) {
         NSInteger zoom=sender==_reset?100:_scale.integerValue;
         _zoomLabel.stringValue=[NSString stringWithFormat:@"%ld%%",(long)zoom];
@@ -453,7 +384,7 @@ static NSString *str(id v) { return [v isKindOfClass:NSString.class]?v:@""; }
     if (_closing && !request) return;
     if (!_window) {
         BOOL dx=[_key isEqual:@"diagnostics"];
-        NSRect frame=NSMakeRect(0,0,dx?640:450,dx?272:407);
+        NSRect frame=NSMakeRect(0,0,dx?640:450,dx?272:353);
         NSWindowStyleMask mask=NSWindowStyleMaskTitled|NSWindowStyleMaskClosable|NSWindowStyleMaskMiniaturizable;
         if (dx) mask|=NSWindowStyleMaskResizable;
         _window=[[ARToolWindow alloc]initWithContentRect:frame styleMask:mask backing:NSBackingStoreBuffered defer:NO];
@@ -471,26 +402,18 @@ static NSString *str(id v) { return [v isKindOfClass:NSString.class]?v:@""; }
         CGFloat y=NSMidY(main.frame)+frame.size.height/2;
         [_window setFrameTopLeftPoint:NSMakePoint(MAX(NSMinX(bounds),MIN(x,NSMaxX(bounds)-frame.size.width)),MIN(NSMaxY(bounds),y))];
     }
-    NSDictionary *previous=_state;
-    BOOL force=request;
-    for (NSString *field in @[@"engine",@"virtual",@"virtualError",@"choices",@"connected"]) {
-        if (next[field] && ![next[field] isEqual:_state[field]]) {force=YES; break;}
-    }
+    BOOL force=request || ![next[@"engine"] isEqual:_state[@"engine"]] ||
+        ![next[@"connected"] isEqual:_state[@"connected"]];
     _state=next;
     if (request) {
         _closing=NO;
         NSString *page=next[@"page"];
-        if (_general && ![page isEqual:@"settings"]) _tabs.selectedSegment=0;
         if (_reader) _tabs.selectedSegment=[page isEqual:@"changes"]?1:[page isEqual:@"log"]?2:0;
     }
     [self updateControls:force];
     if (request) {
         if (_window.miniaturized) [_window deminiaturize:nil];
         [_window makeKeyAndOrderFront:nil];
-    }
-    NSString *reason=str(next[@"virtualError"]);
-    if (_general && [_state[@"connected"] boolValue] && reason.length && (request || ![reason isEqual:previous[@"virtualError"]])) {
-        [self showFailure:reason];
     }
 }
 @end
@@ -545,6 +468,8 @@ static BOOL matchesSearch(NSDictionary *r,NSString *query) {
 @property NSTextField *titleField,*summary,*hint,*nameField;
 @property NSButton *primary,*pin,*resetNode;
 @property NSButton *addDevice,*remove,*renameButton;
+@property NSView *mixFooter;
+@property NSPopUpButton *mixRate;
 @property NSTitlebarAccessoryViewController *renameAccessory;
 @property NSMutableDictionary<NSString *,NSControl *> *inputs;
 @end
@@ -572,7 +497,7 @@ static NSDictionary *addDeviceState(NSDictionary *state) {
         if (!present && !kind[@"offline"] && !(kind[@"create"] && !kind[@"uid"])) continue;
         if ([kind[@"key"] isEqual:connected] || kind[@"uid"]) {
             NSMutableDictionary *item=kind.mutableCopy;
-            if ([kind[@"key"] isEqual:connected]) item[@"title"]=@"登録済みの機器";
+            if ([kind[@"key"] isEqual:connected]) item[@"title"]=@"登録済みのデバイス";
             [item removeObjectForKey:@"create"];
             kind=item;
         }
@@ -711,8 +636,21 @@ static NSDictionary *addDeviceState(NSDictionary *state) {
     _remove=buttons.lastObject;
     _addDevice.toolTip=_addDevice.accessibilityLabel=@"デバイスを追加…";
     _remove.accessibilityLabel=@"デバイスを削除…";
+    // This rate belongs to the whole AudioRouter registry, independent of selection.
+    _mixFooter=[[ARToolsView alloc]initWithFrame:NSMakeRect(0,h-86,left,60)];
+    _mixFooter.autoresizingMask=NSViewWidthSizable|NSViewMinYMargin;
+    [sidebar addSubview:_mixFooter];
+    NSString *title=@"サンプルレート（全ミックス）";
+    note(_mixFooter,title,12,6,left-24).autoresizingMask=NSViewWidthSizable;
+    _mixRate=[[NSPopUpButton alloc]initWithFrame:NSMakeRect(8,25,left-16,26) pullsDown:NO];
+    _mixRate.autoresizingMask=NSViewWidthSizable;
+    _mixRate.accessibilityLabel=title;
+    _mixRate.target=self;
+    _mixRate.action=@selector(fire:);
+    [_mixRate addItemsWithTitles:@[@"44100 Hz",@"48000 Hz"]];
+    [_mixFooter addSubview:_mixRate];
     self.window.initialFirstResponder=_itemsTable;
-    _pin=[self button:@"pin" label:@"配線図に追加" parent:detail frame:NSMakeRect(NSWidth(detail.bounds)-164,13,148,32)];
+    _pin=[self button:@"pin" label:@"パッチベイに追加" parent:detail frame:NSMakeRect(NSWidth(detail.bounds)-164,13,148,32)];
     _pin.autoresizingMask=NSViewMinXMargin;
     return detail;
 }
@@ -924,38 +862,7 @@ static NSDictionary *addDeviceState(NSDictionary *state) {
 }
 - (void)renderRouting:(NSDictionary *)routing {
     CGFloat width=NSWidth(_body.bounds)-8,y=4;
-    NSInteger i=0;
-    BOOL hasOutput=NO;
-    for (NSDictionary *editor in routing[@"editors"]) {
-        text(_body,@"配線内の別名",4,y,width).autoresizingMask=NSViewWidthSizable;
-        NSTextField *alias=[NSTextField textFieldWithString:editor[@"alias"]];
-        alias.frame=NSMakeRect(4,y+24,width,24);
-        alias.accessibilityLabel=@"配線内の別名";
-        alias.autoresizingMask=NSViewWidthSizable;
-        [_body addSubview:alias];
-        text(_body,@"参照先",4,y+58,width).autoresizingMask=NSViewWidthSizable;
-        NSPopUpButton *choices=[[NSPopUpButton alloc]initWithFrame:NSMakeRect(0,y+78,width+8,28) pullsDown:NO];
-        choices.accessibilityLabel=@"参照先";
-        choices.cell.lineBreakMode=NSLineBreakByTruncatingMiddle;
-        choices.autoresizingMask=NSViewWidthSizable;
-        for (NSDictionary *choice in editor[@"choices"]) {
-            [choices addItemWithTitle:choice[@"label"]];
-            choices.lastItem.toolTip=choice[@"uid"];
-        }
-        [_body addSubview:choices];
-        NSSwitch *limit=[NSSwitch new];
-        if ([editor[@"output"] boolValue]) {
-            hasOutput=YES;
-            [self addLimiter:limit y:y+116 width:width enabled:[editor[@"limiter"] boolValue]];
-            y+=42;
-        }
-        NSButton *review=[self button:@"routing" label:@"変更を確認…" parent:_body frame:NSMakeRect(width-130,y+114,140,32)];
-        review.autoresizingMask=NSViewMinXMargin;
-        review.cell.representedObject=@[editor,alias,choices,limit];
-        for (NSControl *field in @[alias,choices,limit,review]) _inputs[@(i++).stringValue]=field;
-        y+=162;
-    }
-    if (!hasOutput && routing[@"limiter"]) {
+    if (routing[@"limiter"]) {
         NSDictionary *row=routing[@"limiter"];
         NSSwitch *toggle=[NSSwitch new];
         [self addLimiter:toggle y:y width:width enabled:[row[@"checked"] boolValue]];
@@ -1271,9 +1178,23 @@ static NSDictionary *addDeviceState(NSDictionary *state) {
     }
     return out;
 }
+- (void)updateMixRate:(BOOL)ready {
+    id rate=self.state[@"mixRate"];
+    _mixFooter.hidden=rate==nil;
+    NSScrollView *list=_itemsTable.enclosingScrollView;
+    CGFloat bottom=_mixFooter.hidden?NSMaxY(_mixFooter.frame):NSMinY(_mixFooter.frame);
+    [list setFrameSize:NSMakeSize(NSWidth(list.frame),bottom-NSMinY(list.frame))];
+    [_mixRate selectItemAtIndex:[rate isEqual:@48000]?1:[rate isEqual:@44100]?0:-1];
+    NSString *error=str(self.state[@"virtualError"]);
+    BOOL draft=[self.state[@"draft"] boolValue];
+    _mixRate.enabled=ready && !error.length && !draft && _mixRate.indexOfSelectedItem>=0;
+    _mixRate.toolTip=error.length?error:draft?@"先にルーティングの下書きを適用または破棄してください。":
+        @"AudioRouter で管理するすべての仮想ミックスに適用します。";
+}
 - (void)validate {
     NSDictionary *k=self.kind,*d=self.device;
     BOOL ready=[self.state[@"connected"] boolValue] && ![self.state[@"blocked"] boolValue] && !_waiting;
+    if (_manager) [self updateMixRate:ready];
     NSString *hint=_settings?str(self.state[@"notice"]):@"";
     if (_settings) {
         // A selection can precede the end of the inventory query. Prepare
@@ -1285,7 +1206,7 @@ static NSDictionary *addDeviceState(NSDictionary *state) {
         [self layoutTitle];
         _addDevice.enabled=ready;
         _pin.enabled=ready && d;
-        _pin.title=[d[@"shown"] boolValue]?@"配線図で表示":@"配線図に追加";
+        _pin.title=[d[@"shown"] boolValue]?@"パッチベイで表示":@"パッチベイに追加";
         NSString *blocked=str(d[@"removeBlocked"]);
         BOOL removable=ready && [d[@"remove"] boolValue] && ![d[@"busy"] boolValue] && !blocked.length;
         _remove.enabled=removable;
@@ -1307,13 +1228,13 @@ static NSDictionary *addDeviceState(NSDictionary *state) {
         BOOL offline=k[@"offline"]!=nil;
         NSDictionary *v=self.values;
         BOOL duplicate=offline && findRow(self.state[@"inventoryRows"],@"name",v[@"name"]);
-        _primary.title=offline?@"配線図に仮置き":create?@"作成して追加":@"配線図に追加";
+        _primary.title=offline?@"パッチベイに仮置き":create?@"作成して追加":@"パッチベイに追加";
         _primary.enabled=ready && k && (_existing?(d && [d[@"key"] isEqual:_kindKey]):((create || offline) && v && !duplicate));
-        if (k[@"node"]) { _primary.title=@"配線図に追加"; hint=v?str(k[@"notice"]):@"名前は127バイト以内で入力してください。"; }
+        if (k[@"node"]) { _primary.title=@"パッチベイに追加"; hint=v?str(k[@"notice"]):@"名前は127バイト以内で入力してください。"; }
         else if (create && _nameField.stringValue.length && !v) hint=@"入力した名前の長さと各項目の範囲を確認してください。";
         else if (_existing && !d && str(k[@"notice"]).length) hint=k[@"notice"];
         else if (!k) hint=@"デバイスの種類を選択してください。";
-        else if (offline) hint=duplicate?@"同名の機器があります。別の名前を入力してください。":@"";
+        else if (offline) hint=duplicate?@"同名のデバイスがあります。別の名前を入力してください。":@"";
         else if (_uid && !d) hint=@"このデバイスは見つかりません。";
         else if (k[@"uid"] && !d) hint=@"デバイスを確認中…";
         else if (d || create) hint=@"";
@@ -1342,6 +1263,17 @@ static NSDictionary *addDeviceState(NSDictionary *state) {
     if (_waiting) return;
     NSDictionary *k=self.kind,*d=self.device;
     NSString *op=sender.identifier;
+    if (sender==_mixRate) {
+        if (!_mixRate.enabled || _mixRate.indexOfSelectedItem<0) return;
+        NSNumber *rate=_mixRate.indexOfSelectedItem==0?@44100:@48000;
+        // Keep the confirmed rate until the service acknowledges the change.
+        [self updateMixRate:YES];
+        if (![rate isEqual:self.state[@"mixRate"]]) {
+            [self emit:@"mixRate" value:rate];
+            [self.window orderBack:nil];
+        }
+        return;
+    }
     if (sender==_resetNode) { [self renderFields]; return; }
     if ([op isEqual:@"processing"] && d[@"node"]) {
         [self submit:@"processing" args:@{@"uid":d[@"uid"]}];
@@ -1349,15 +1281,7 @@ static NSDictionary *addDeviceState(NSDictionary *state) {
     }
     if ([op isEqual:@"routing"] && sender.enabled && d[@"routing"]) {
         NSMutableDictionary *args=[@{@"uid":d[@"uid"],@"routing":_base[@"routing"]} mutableCopy];
-        NSArray *fields=[sender isKindOfClass:NSButton.class]?sender.cell.representedObject:nil;
-        if (fields) {
-            args[@"editor"]=fields[0];
-            args[@"alias"]=[fields[1] stringValue];
-            args[@"choice"]=@([fields[2] indexOfSelectedItem]);
-            args[@"limiter"]=[(NSSwitch *)fields[3] state]==NSControlStateValueOn?@YES:@NO;
-        } else {
             [(NSSwitch *)sender setState:[d[@"routing"][@"limiter"][@"checked"] boolValue]?NSControlStateValueOn:NSControlStateValueOff];
-        }
         [self emit:@"routing" value:args];
         [self.window orderBack:nil];
     } else if (sender==_addDevice && _addDevice.enabled) {
@@ -1485,9 +1409,7 @@ static NSDictionary *addDeviceState(NSDictionary *state) {
                         ![_base[@"declarationHash"]?:NSNull.null isEqual:d[@"declarationHash"]?:NSNull.null] ||
                         ![_base[@"owner_epoch"]?:NSNull.null isEqual:d[@"owner_epoch"]?:NSNull.null];
                     NSDictionary *oldRoutes=_base[@"routing"], *routes=d[@"routing"];
-                    BOOL routeChange=(oldRoutes || routes) &&
-                        (![oldRoutes[@"editors"] isEqual:routes[@"editors"]] ||
-                         ![(oldRoutes[@"limit"]?:NSNull.null) isEqual:(routes[@"limit"]?:NSNull.null)]);
+                    BOOL routeChange=![(oldRoutes?:NSNull.null) isEqual:(routes?:NSNull.null)];
                     BOOL pristine=!oldRoutes && !_panelContainer && !_editedText.count && self.values && !self.values.count;
                     if (changed || routeChange || pristine || [d[@"hasSettings"] boolValue]!=[_base[@"hasSettings"] boolValue]) {
                         [self renderFields];

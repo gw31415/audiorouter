@@ -345,75 +345,6 @@ impl Drop for Monitor {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn only_explicit_idle_rearms_direct_after_hal_reset() {
-        let mut monitor = Monitor {
-            endpoint: Endpoint::default(),
-            alias: "fx".into(),
-            requested: true,
-            blocks: 50,
-            advance: 15,
-        };
-        assert!(!monitor.observe(None));
-        assert!(monitor.requested);
-        for (enabled, advance, blocks) in
-            [(true, 0, 0), (true, 0, 51), (false, 15, 0), (false, 0, 1)]
-        {
-            assert!(!monitor.observe(Some(Status {
-                enabled,
-                advance,
-                blocks
-            })));
-            assert!(monitor.requested);
-        }
-        assert!(!monitor.observe(Some(Status {
-            enabled: false,
-            advance: 0,
-            blocks: 0
-        })));
-        assert!(!monitor.requested);
-        assert_eq!((monitor.advance, monitor.blocks), (0, 0));
-    }
-
-    #[test]
-    fn requires_both_directions_and_ignores_self_routes() {
-        let bridge = |edges: &[(&str, &str)]| is_bridge("fx", edges.iter().copied());
-        assert!(!bridge(&[("mic", "fx"), ("fx", "fx")]));
-        assert!(!bridge(&[("fx", "phones")]));
-        assert!(bridge(&[
-            ("mic", "fx"),
-            ("music", "fx"),
-            ("fx", "left"),
-            ("fx", "right")
-        ]));
-    }
-
-    #[test]
-    fn requires_version_exact_size_and_boolean() {
-        let mut p = [0; 16];
-        assert!(Status::parse(&p).is_none());
-        p[..4].copy_from_slice(b"DM02");
-        assert!(Status::parse(&p[..15]).is_none());
-        p[5] = 1;
-        assert!(Status::parse(&p).is_none());
-        p[5] = 0;
-        p[4] = 1;
-        p[8] = 15;
-        p[13] = 2;
-        assert_eq!(
-            Status::parse(&p),
-            Some(Status {
-                enabled: true,
-                advance: 15,
-                blocks: 512
-            })
-        );
-    }
-}
-
 // APV1 device extension. Verify the HAL owner before interpreting any CF pointers.
 const PUBLICATION: u32 = u32::from_be_bytes(*b"apv1");
 pub(crate) fn publication(uid: &str) -> Option<(u32, bool)> {
@@ -486,7 +417,7 @@ pub(crate) fn managed_uids() -> Vec<String> {
         && let Some(records) = data_property(plugin, aci, 160 * 32)
         && records.len().is_multiple_of(160)
     {
-        for row in records.chunks_exact(160) {
+        for row in records.as_chunks::<160>().0 {
             let uuid = u128::from_be_bytes(row[144..160].try_into().unwrap());
             result.push(format!("dev.amas.appcapture.{uuid:032x}"));
         }
@@ -535,4 +466,73 @@ pub(crate) fn managed_owner(id: u32) -> Option<String> {
             &uid,
         ) == Some(id))
     .then(|| owner.into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn only_explicit_idle_rearms_direct_after_hal_reset() {
+        let mut monitor = Monitor {
+            endpoint: Endpoint::default(),
+            alias: "fx".into(),
+            requested: true,
+            blocks: 50,
+            advance: 15,
+        };
+        assert!(!monitor.observe(None));
+        assert!(monitor.requested);
+        for (enabled, advance, blocks) in
+            [(true, 0, 0), (true, 0, 51), (false, 15, 0), (false, 0, 1)]
+        {
+            assert!(!monitor.observe(Some(Status {
+                enabled,
+                advance,
+                blocks
+            })));
+            assert!(monitor.requested);
+        }
+        assert!(!monitor.observe(Some(Status {
+            enabled: false,
+            advance: 0,
+            blocks: 0
+        })));
+        assert!(!monitor.requested);
+        assert_eq!((monitor.advance, monitor.blocks), (0, 0));
+    }
+
+    #[test]
+    fn requires_both_directions_and_ignores_self_routes() {
+        let bridge = |edges: &[(&str, &str)]| is_bridge("fx", edges.iter().copied());
+        assert!(!bridge(&[("mic", "fx"), ("fx", "fx")]));
+        assert!(!bridge(&[("fx", "phones")]));
+        assert!(bridge(&[
+            ("mic", "fx"),
+            ("music", "fx"),
+            ("fx", "left"),
+            ("fx", "right")
+        ]));
+    }
+
+    #[test]
+    fn requires_version_exact_size_and_boolean() {
+        let mut p = [0; 16];
+        assert!(Status::parse(&p).is_none());
+        p[..4].copy_from_slice(b"DM02");
+        assert!(Status::parse(&p[..15]).is_none());
+        p[5] = 1;
+        assert!(Status::parse(&p).is_none());
+        p[5] = 0;
+        p[4] = 1;
+        p[8] = 15;
+        p[13] = 2;
+        assert_eq!(
+            Status::parse(&p),
+            Some(Status {
+                enabled: true,
+                advance: 15,
+                blocks: 512
+            })
+        );
+    }
 }

@@ -40,10 +40,7 @@ pub fn valid(id: &str) -> Result<&str> {
     Ok(id)
 }
 fn path(root: &Path, name: &str) -> Result<PathBuf> {
-    if !matches!(
-        name,
-        "main.luau" | "dashboard.luau" | "devices.toml" | "virtual.toml"
-    ) {
+    if !matches!(name, "main.luau" | "dashboard.luau" | "virtual.toml") {
         let (dir, base) = name.split_once('/').context("invalid path")?;
         let (id, ext) = base.rsplit_once('.').context("invalid extension")?;
         valid(id)?;
@@ -73,13 +70,14 @@ pub fn read(root: &Path, name: &str) -> Result<String> {
     Ok(fs::read_to_string(p)?)
 }
 pub fn collect(root: &Path) -> Result<Files> {
+    for name in ["devices.toml", "config.toml"] {
+        ensure!(
+            !root.join(name).try_exists()?,
+            "unsupported configuration file: {name}"
+        );
+    }
     let mut f = Files::new();
-    for name in [
-        "main.luau",
-        "devices.toml",
-        "virtual.toml",
-        "dashboard.luau",
-    ] {
+    for name in ["main.luau", "virtual.toml", "dashboard.luau"] {
         if name == "main.luau" || root.join(name).exists() {
             f.insert(name.into(), read(root, name)?);
         }
@@ -176,21 +174,8 @@ pub fn remove(root: &Path, name: &str) -> Result<()> {
     Ok(fs::remove_file(path(root, name)?)?)
 }
 pub fn init(root: &Path) -> Result<()> {
-    for (name, source) in [
-        (
-            "main.luau",
-            "return { select = function(ctx) return ctx:scene(\"desk\") end }\n",
-        ),
-        ("presets/record.luau", include_str!("record.luau")),
-        ("presets/voice.luau", include_str!("voice.luau")),
-        (
-            "scenes/desk.toml",
-            "preset = \"voice\"\nversion = 1\n\n[params]\nformant = 1.5\n",
-        ),
-    ] {
-        if !root.join(name).exists() {
-            write(root, name, source, false)?
-        }
+    if !root.join("main.luau").exists() {
+        write(root, "main.luau", "return {}\n", false)?;
     }
     Ok(())
 }

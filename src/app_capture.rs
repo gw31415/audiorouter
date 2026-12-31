@@ -449,8 +449,10 @@ mod tests {
     }
     #[test]
     fn renewal_is_due_well_before_expiry() {
-        let mut c = ServiceHost::default();
-        c.mock = Some(|_, _| panic!("premature renewal"));
+        let mut c = ServiceHost {
+            mock: Some(|_, _| panic!("premature renewal")),
+            ..Default::default()
+        };
         c.demand.insert("group".into());
         c.last_ack = Some(Instant::now());
         c.renew_due();

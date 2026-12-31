@@ -28,14 +28,9 @@ brew install --cask gw31415/tap/appcapture
 brew install --cask gw31415/tap/koe
 ```
 
-**Upgrading from the bundled HAL driver (0.8 or earlier)?** Before removing
-or upgrading the old cask, run [preserve-mix-uids.py](scripts/preserve-mix-uids.py)
-with Python 3 while the old service and its devices are running. Back up the
-configuration and AudioRouter state together. After the old driver is removed,
-install VirtualMix 0.1.1 or later. The original UID survives a rename and a
-restart. Deleting and recreating a mix issues a new UID. If the original
-driver was already removed, restore the old installation and registry to
-capture its published identities first.
+VirtualMix assigns each virtual device a UID in the `dev.amas.virtualmix.`
+namespace. Renaming a device preserves its identity. Deleting and recreating
+it assigns a new UID. Select the new device in apps that use it.
 
 **Koe Inline** requires AudioRouter 0.10 and Koe 0.6 together. Older versions
 can still use the processed HAL input. See [monitoring](docs/src/reference/direct-monitor.md).
@@ -50,11 +45,11 @@ This also applies when a saved scene loads or a device reconnects.
 
 ## Set up routing
 
-Open **プリセット → 現在のプリセットを調整…** to set up the active preset.
-The starter leaves **入力** unselected (`@none`) and chooses **出力** automatically
-(`@auto`). A Luau preset can also expose switches, numeric controls and channel
-mappings. Save a named version with **別名で保存…** or update it with
-**上書き保存…** under **ファイル** on macOS. Adjust the level on a Gain card. Use the cable menu to mute. On macOS,
+Start with an empty patchbay. Add devices and connect their ports. Use
+**固定プリセットとして保存…** to save manual wiring. If a preset is active,
+**別名で保存…** saves a named scene with its parameters and **上書き保存…**
+updates the selected scene. Adjust the level on a Gain card and use the
+cable menu to mute. On macOS,
 click the **Koe** node to adjust Pitch and Formant in Koe’s embedded SwiftUI
 panel. When assigned to a preset, these edits remain temporary until you
 save the whole preset. The panel requires a compatible build of `/Applications/Koe.app`

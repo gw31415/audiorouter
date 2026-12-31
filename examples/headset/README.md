@@ -23,8 +23,9 @@ The preview selects `quiet` and maps input channel 1 to output channels 1
 and 2 at −24 dB. The preview leaves the active graph untouched. Both
 presets check that the selected output is confirmed as headphones. The
 voice preset selects its monitoring method automatically. To use the
-project on hardware, bind the roles to actual device IDs. Check the input
-and output before reloading because audio may start immediately. Inspect
+project on hardware, set `input_device` and `output_device` in
+`scenes/quiet.toml` to the IDs from `audiorouter device list --json`.
+Check the input and output before reloading because audio may start immediately. Inspect
 the active connection with `route explain record`.
 
 `config use` on a running service switches to a different absolute root,

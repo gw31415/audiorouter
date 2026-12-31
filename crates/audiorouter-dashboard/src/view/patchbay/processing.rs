@@ -57,11 +57,6 @@ impl Wiring {
                     }
                 }
             }
-            for v in p.outlets.values() {
-                if let Some(uid) = v["uid"].as_str() {
-                    cards.remove(&format!("device:coreaudio:{uid}"));
-                }
-            }
             w.links.clear();
             w.pending = s.edit.dirty() || p.pending;
             for n in &d.nodes {
@@ -129,9 +124,6 @@ impl Wiring {
                 cards.insert(key, card);
             }
             for e in &d.edges {
-                if e.to[0] == "$out" && p.outlets.contains_key(&format!("$out:{}", e.to[1])) {
-                    continue;
-                }
                 let resolve = |pin: &[String; 2]| -> Option<String> {
                     if !pin[0].starts_with('$') {
                         return Some(format!("node:{}", pin[0]));

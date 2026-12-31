@@ -17,7 +17,7 @@ pub(super) fn access(s: &Value, i: usize, draft: bool) -> Access {
     });
     let ambiguous = (!unique).then_some("接続を一意に識別できません。");
     let channels = if draft {
-        Some("先に配線の下書きを適用または破棄してください。")
+        Some("先にルーティングの下書きを適用または破棄してください。")
     } else {
         ambiguous
     };
@@ -72,7 +72,7 @@ pub(super) fn manual_warning(data: &Value, remaining: usize) -> &'static str {
             || (list(&s["processors"]).is_empty()
                 && list(&data["graph"]["virtual_devices"]).is_empty()))
     {
-        "\n手動配線に切り替わり、プリセット・シーンとの連動が解除されます。"
+        "\n手動ルーティングに切り替わり、プリセット・シーンとの連動が解除されます。"
     } else {
         ""
     }
@@ -98,8 +98,9 @@ pub(super) fn remove_action(data: &Value, i: usize, devices: &Value) -> ActionSp
     let mut display = describe_route(g, &g["routes"][i], devices);
     let remaining = list(&g["routes"]).len().saturating_sub(1);
     if remaining == 0 {
-        display
-            .push_str("\n最後の接続を削除すると、AudioRouter の配線を通る音がすべて止まります。");
+        display.push_str(
+            "\n最後の接続を削除すると、AudioRouter のルーティングを通る音がすべて止まります。",
+        );
     }
     display.push_str(manual_warning(data, remaining));
     ask(

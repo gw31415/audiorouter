@@ -94,6 +94,33 @@ fn verified(path: &Path, id: &str, team: &str) -> bool {
         .output()
         .is_ok_and(|o| o.status.success())
 }
+
+pub(crate) fn manager_size(p: &Value) -> Option<[u64; 2]> {
+    let size = &p["panelInfo"]["ManagerContentSize"];
+    let width = size["Width"].as_u64()?;
+    let height = size["Height"].as_u64()?;
+    (allowed(p) && (280..=1200).contains(&width) && (120..=900).contains(&height))
+        .then_some([width, height])
+}
+
+pub(crate) fn dimensions(p: &Value) -> [f32; 4] {
+    const LEGACY: [f32; 4] = [430., 465., 370., 335.];
+    if !allowed(p) || !valid(p) {
+        return LEGACY;
+    }
+    let panel = &p["panelInfo"];
+    let read = |key: &str| {
+        let width = panel[key]["Width"].as_u64()?;
+        let height = panel[key]["Height"].as_u64()?;
+        ((280..=1200).contains(&width) && (120..=900).contains(&height))
+            .then_some((width as f32, height as f32))
+    };
+    match (read("PreferredContentSize"), read("MinimumContentSize")) {
+        (Some((w, h)), Some((mw, mh))) if mw <= w && mh <= h => [w, h, mw, mh],
+        _ => LEGACY,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -162,31 +189,5 @@ mod tests {
         p["panelInfo"]["LibrarySHA256"] = json!("0".repeat(64));
         assert!(verify_copy(path, &p).is_none());
         crate::device_ui::load(staged).unwrap();
-    }
-}
-
-pub(crate) fn manager_size(p: &Value) -> Option<[u64; 2]> {
-    let size = &p["panelInfo"]["ManagerContentSize"];
-    let width = size["Width"].as_u64()?;
-    let height = size["Height"].as_u64()?;
-    (allowed(p) && (280..=1200).contains(&width) && (120..=900).contains(&height))
-        .then_some([width, height])
-}
-
-pub(crate) fn dimensions(p: &Value) -> [f32; 4] {
-    const LEGACY: [f32; 4] = [430., 465., 370., 335.];
-    if !allowed(p) || !valid(p) {
-        return LEGACY;
-    }
-    let panel = &p["panelInfo"];
-    let read = |key: &str| {
-        let width = panel[key]["Width"].as_u64()?;
-        let height = panel[key]["Height"].as_u64()?;
-        ((280..=1200).contains(&width) && (120..=900).contains(&height))
-            .then_some((width as f32, height as f32))
-    };
-    match (read("PreferredContentSize"), read("MinimumContentSize")) {
-        (Some((w, h)), Some((mw, mh))) if mw <= w && mh <= h => [w, h, mw, mh],
-        _ => LEGACY,
     }
 }

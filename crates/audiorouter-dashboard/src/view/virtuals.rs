@@ -170,7 +170,7 @@ impl Dashboard {
         for choice in choices {
             root = root.child(self.entry(
                 strval(&choice["label"]).to_owned(),
-                "配線図に表示",
+                "パッチベイに表示",
                 ActionSpec::Pin(strval(&choice["id"]).to_owned()),
                 cx,
             ));
@@ -278,7 +278,7 @@ impl Dashboard {
                 cx,
             ))
             .child(label(
-                "AudioRouterからこの機器に送る全経路・全プリセット共通",
+                "AudioRouterからこのデバイスに送る全経路・全プリセット共通",
             ));
         body
     }

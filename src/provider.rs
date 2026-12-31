@@ -621,8 +621,10 @@ mod mac {
             }
             _tx.send(()).unwrap();
             assert!(budget.wait(&rx).is_ok());
-            let mut pool = Provider::default();
-            pool.budget = budget;
+            let mut pool = Provider {
+                budget,
+                ..Default::default()
+            };
             pool.begin_cycle();
             assert_eq!(pool.budget.0, Duration::from_millis(400));
         }

@@ -109,7 +109,7 @@ fn default_buffer_size() -> u32 {
 /// Channel numbers are stored as `usize` but represent **1-based physical
 /// channel numbers**.
 #[derive(Debug, Clone, Deserialize, Serialize)]
-#[serde(try_from = "StoredRoute")]
+#[serde(from = "RouteInput")]
 pub struct RouteConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub composite: Option<Box<crate::composite::Instance>>,
@@ -124,10 +124,10 @@ pub struct RouteConfig {
     pub mute: bool,
 }
 
-// Legacy TOML and accepted snapshots are decoded here, never written back
-// with an edge level. Explicit unity devices retain identity.
+// Allow editor metadata, but never silently drop attenuation. A field
+// deserializer runs even for explicit null, unlike Option<T>.
 #[derive(Deserialize)]
-struct StoredRoute {
+struct RouteInput {
     composite: Option<Box<crate::composite::Instance>>,
     from: String,
     to: String,
@@ -135,31 +135,27 @@ struct StoredRoute {
     to_channels: Vec<usize>,
     #[serde(default)]
     nodes: Vec<crate::composite::Node>,
-    gain_db: Option<f32>,
     #[serde(default)]
     mute: bool,
+    #[serde(default, rename = "gain_db", deserialize_with = "reject_route_gain")]
+    _gain: (),
 }
-impl TryFrom<StoredRoute> for RouteConfig {
-    type Error = &'static str;
-    fn try_from(mut r: StoredRoute) -> Result<Self, Self::Error> {
-        if let Some(db) = r.gain_db {
-            if !r.nodes.is_empty() {
-                return Err("cannot combine legacy route gain with devices");
-            }
-            if db != 0. {
-                r.nodes
-                    .push(crate::composite::Node::gain("legacy_gain", db));
-            }
+
+fn reject_route_gain<'de, D: serde::Deserializer<'de>>(_: D) -> Result<(), D::Error> {
+    Err(serde::de::Error::custom("use a Gain device in nodes"))
+}
+
+impl From<RouteInput> for RouteConfig {
+    fn from(route: RouteInput) -> Self {
+        Self {
+            composite: route.composite,
+            from: route.from,
+            to: route.to,
+            from_channels: route.from_channels,
+            to_channels: route.to_channels,
+            nodes: route.nodes,
+            mute: route.mute,
         }
-        Ok(Self {
-            composite: r.composite,
-            from: r.from,
-            to: r.to,
-            from_channels: r.from_channels,
-            to_channels: r.to_channels,
-            nodes: r.nodes,
-            mute: r.mute,
-        })
     }
 }
 
@@ -246,6 +242,46 @@ pub fn read_config(path: &Path) -> anyhow::Result<Config> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn route_gain_is_rejected_by_both_file_readers() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("routes.toml");
+        std::fs::write(
+            &path,
+            r#"[[routes]]
+from="mic"
+to="hp"
+from_channels=[1]
+to_channels=[1]
+gain_db=-48.0
+"#,
+        )
+        .unwrap();
+        for error in [
+            read_config(&path).unwrap_err(),
+            crate::api_types::read_dashboard_config(&path).unwrap_err(),
+        ] {
+            assert!(error.to_string().contains("use a Gain device"), "{error}");
+        }
+    }
+
+    #[test]
+    fn route_metadata_and_gain_nodes_survive_validation_of_edge_fields() {
+        use serde_json::{from_value, json};
+        let mut route = json!({
+            "id":"r", "bindings":{}, "from":"mic", "to":"hp",
+            "from_channels":[1], "to_channels":[1],
+            "nodes":[{"id":"trim", "builtin":"gain", "gain_db":-48.0}]
+        });
+        let parsed: RouteConfig = from_value(route.clone()).unwrap();
+        assert_eq!(parsed.nodes[0].gain_db, Some(-48.0));
+        for gain in [json!(null), json!(-12.0), json!(0)] {
+            route["gain_db"] = gain;
+            assert!(from_value::<RouteConfig>(route.clone()).is_err());
+            assert!(from_value::<Config>(json!({"routes":[route]})).is_err());
+        }
+    }
+
     const SAMPLE_CONFIG: &str = r#"
 [engine]
 sample_rate = 48000
@@ -273,21 +309,21 @@ from = "vt4"
 to = "blackhole"
 from_channels = [3, 4]
 to_channels = [1, 2]
-gain_db = 0.0
+
 
 [[routes]]
 from = "mic"
 to = "blackhole"
 from_channels = [1, 1]
 to_channels = [1, 2]
-gain_db = -8.0
+nodes = [{id="trim", builtin="gain", gain_db=-8.0}]
 
 [[routes]]
 from = "vt4"
 to = "speaker"
 from_channels = [3, 4]
 to_channels = [1, 2]
-gain_db = -12.0
+nodes = [{id="trim", builtin="gain", gain_db=-12.0}]
 "#;
 
     #[test]

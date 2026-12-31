@@ -27,54 +27,33 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-// Bit zero is the durable latch. Each incoming emergency holds two units
-// until the writer has latched it. Either condition blocks audio in one load.
-struct PanicLatch(AtomicUsize);
-impl PanicLatch {
-    const fn new() -> Self {
-        Self(AtomicUsize::new(0))
-    }
-    #[inline]
-    fn blocked(&self) -> bool {
-        self.0.load(Ordering::Acquire) != 0
-    }
-    fn begin(&self) {
-        self.0.fetch_add(2, Ordering::AcqRel);
-    }
-    fn latch(&self) {
-        self.0.fetch_or(1, Ordering::Release);
-    }
-    fn finish(&self) {
-        self.0.fetch_sub(2, Ordering::AcqRel);
-    }
-    fn clear(&self, remove_marker: impl FnOnce() -> Result<()>) -> Result<()> {
-        let state = self.0.load(Ordering::Acquire);
-        ensure!(state <= 1, "conflict: emergency stop pending");
-        remove_marker()?;
-        // A listener may have received panic while the filesystem blocked.
-        // Only the writer can finish processing that request after this call.
-        ensure!(
-            self.0
-                .compare_exchange(state, 0, Ordering::AcqRel, Ordering::Acquire)
-                .is_ok(),
-            "conflict: emergency stop pending"
-        );
-        Ok(())
-    }
-}
-static PANIC: PanicLatch = PanicLatch::new();
+// In-flight quit requests close the audio gate before the control thread responds.
+static QUITTING: AtomicUsize = AtomicUsize::new(0);
 static SHUTDOWN: AtomicBool = AtomicBool::new(false);
 // Only emergency and graph-wide stops inhibit all outputs. Lease checks
 // belong to the controlled send/return consumers, including inline returns.
 const OPEN: usize = 0;
 const CLOSED: usize = 1;
+// A device open finishing after shutdown may clear CLOSED but never STOPPED.
+const STOPPED: usize = 2;
 static GATE: AtomicUsize = AtomicUsize::new(OPEN);
 
 #[inline]
 pub fn blocked() -> bool {
-    PANIC.blocked() || GATE.load(Ordering::Acquire) != OPEN
+    QUITTING.load(Ordering::Acquire) != 0 || GATE.load(Ordering::Acquire) != OPEN
 }
 pub use audiorouter::operations;
+fn supports_preview(op: &str) -> bool {
+    matches!(
+        op,
+        "preset.apply"
+            | "scene.apply"
+            | "config.reload"
+            | "param.set"
+            | "processor.set"
+            | "graph.apply"
+    )
+}
 fn describe(op: &str) -> Value {
     let args = match op {
         "composite.inspect" => "id:string revision:integer",
@@ -91,7 +70,6 @@ fn describe(op: &str) -> Value {
         "config.use" => "id:path",
         "config.test" => "inventory?:object set?:object expect?:object",
         "config.plan" | "config.diff" | "config.check" => "inventory?:object set?:object",
-        "role.bind" => "id:role value:endpoint_id",
         "processor.set" => "id:string set:object selection_generation?:integer",
         "route.set" => {
             "id:string set:object selection_generation?:integer inventory_generation?:integer"
@@ -106,8 +84,7 @@ fn describe(op: &str) -> Value {
         "settings.edit" => "mode:scene|preset id:string set:object",
         "scene.save" => "id:string overwrite?:boolean",
         "scene.rename" | "scene.duplicate" | "preset.duplicate" => "id:string name:string",
-        "graph.validate" => "graph:object",
-        "graph.apply" => {
+        "graph.validate" | "graph.apply" => {
             "graph:object node_patch?:boolean inventory_generation?:integer selection_generation?:integer"
         }
         "route.remove" => "id:string inventory_generation?:integer selection_generation?:integer",
@@ -147,15 +124,16 @@ fn describe(op: &str) -> Value {
         }
         "source.put" => "id:string source:string hash?:string",
         "source.delete" => "id:string hash:string",
-        "preset.create" | "preset.update" => "id:string source:string",
+        "preset.create" | "preset.update" => {
+            "id:string source?:string format?:luau|toml graph?:object"
+        }
         "view.validate" | "view.preview" | "view.set" => "source:string",
-        "startup.set" => "mode?:scene|preset id:string",
         "events" | "logs" => "since?:integer",
         "meter.get" => "detail?:boolean",
-        "operation.get" | "plan.show" | "plan.apply" | "source.read" | "role.unbind"
-        | "role.explain" | "device.show" | "preset.delete" | "scene.show" | "scene.delete"
-        | "processor.get" | "processor.open_ui" | "processor.reset" | "processor.show"
-        | "param.get" | "route.show" | "route.explain" | "virtual.show" => "id:string",
+        "operation.get" | "plan.show" | "plan.apply" | "source.read" | "device.show"
+        | "preset.delete" | "scene.show" | "scene.delete" | "processor.get"
+        | "processor.open_ui" | "processor.reset" | "processor.show" | "param.get"
+        | "route.show" | "route.explain" | "virtual.show" => "id:string",
         "virtual.remove" => "id:string uid?:string",
         "virtual.disconnect" => {
             "id:string uid:string inventory_generation?:integer selection_generation?:integer"
@@ -170,6 +148,7 @@ fn describe(op: &str) -> Value {
             | "get"
             | "list"
             | "panel"
+            | "wait"
             | "inspect"
             | "describe"
             | "explain"
@@ -192,15 +171,7 @@ fn describe(op: &str) -> Value {
             | "doctor"
             | "capabilities"
     );
-    let dry_run = matches!(
-        op,
-        "preset.apply"
-            | "scene.apply"
-            | "config.reload"
-            | "param.set"
-            | "processor.set"
-            | "graph.apply"
-    );
+    let dry_run = supports_preview(op);
     let fields = args
         .split_whitespace()
         .map(|s| {
@@ -211,14 +182,22 @@ fn describe(op: &str) -> Value {
             )
         })
         .collect::<serde_json::Map<_, _>>();
-    json!({"args":fields,"read_only":read,"dry_run":dry_run,"permission":"same_os_user","response":"data","errors":["busy","invalid_request","operation_failed","conflict","stale_form","unsupported"]})
+    let mut method = json!({"args":fields,"read_only":read,"dry_run":dry_run,"permission":"same_os_user","response":"data","errors":["busy","invalid_request","operation_failed","conflict","stale_form","unsupported"]});
+    if dry_run {
+        method["args"]["dry_run"] = json!({"type":"boolean","required":false});
+    }
+    if matches!(op, "preset.create" | "preset.update") {
+        method["one_of"] = json!([["source"], ["graph"]]);
+        method["requires"] = json!({"format":"source"});
+    }
+    method
 }
 pub fn schema() -> Value {
     let methods = operations()
         .iter()
         .map(|op| (op.to_string(), describe(op)))
         .collect::<serde_json::Map<_, _>>();
-    json!({"api_version":1,"methods":methods,"operations":operations(),"local":["service.start","service.stop","service.enable","service.disable","service.restart","dashboard","tui","completions","device.watch","meter.watch","preset.watch","view.watch"],"transport":"one newline-delimited JSON object per connection","max_bytes":audiorouter::LIMIT,"request":{"op":"string","args":"object","if_revision":"optional integer","request_id":"optional string"},"response":{"ok":"boolean","data":"operation result","error":"{code,message}","revision":"integer"},"args":{"id":"resource id","set":"object of parameter values","selection_generation":"optional integer","dry_run":"preview preset.apply or scene.apply","graph.apply":"graph: config","route.add":"route: route config","role.bind":"id: role, value: endpoint id"},"audio_control":cfg!(target_os="macos"),"virtual_devices":cfg!(target_os="macos")})
+    json!({"api_version":1,"methods":methods,"operations":operations(),"local":["service.start","service.stop","service.enable","service.disable","service.restart","dashboard","tui","completions","device.watch","meter.watch","preset.watch","view.watch"],"transport":"one newline-delimited JSON object per connection","max_bytes":audiorouter::LIMIT,"request":{"op":"string","args":"object","if_revision":"optional integer","request_id":"optional string"},"response":{"ok":"boolean","data":"operation result","error":"{code,message}","revision":"integer"},"args":{"id":"resource id","set":"object of parameter values","selection_generation":"optional integer","dry_run":"preview methods with dry_run enabled","graph.apply":"graph: config","route.add":"route: route config"},"audio_control":cfg!(target_os="macos"),"virtual_devices":cfg!(target_os="macos")})
 }
 pub(crate) fn atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     use std::io::Write;
@@ -239,7 +218,6 @@ fn counter() -> u64 {
 #[derive(Default, Clone, Serialize, Deserialize)]
 struct Safety {
     paused: bool,
-    muted: bool,
 }
 #[derive(Debug)]
 struct FailedControl(String, String);
@@ -249,6 +227,10 @@ impl std::fmt::Display for FailedControl {
     }
 }
 impl std::error::Error for FailedControl {}
+struct WiringBase {
+    topology: Value,
+    inventory: std::sync::Arc<Value>,
+}
 struct Controller {
     services: services::Hosts,
     publication: Publication,
@@ -274,7 +256,9 @@ struct Controller {
     active: Value,
     draft: Option<Value>,
     manual: Option<Value>,
-    overlay: Option<Value>,
+    overlay: Option<WiringBase>,
+    suspended_wiring: Option<Value>,
+    parked_wiring: std::collections::BTreeMap<String, (WiringBase, Value)>,
     events: VecDeque<Value>,
     cursor: u64,
     plans: VecDeque<(String, u64, Instant, Value)>,
@@ -292,30 +276,47 @@ fn binding<'a>(config: &'a Config, alias: &'a str) -> &'a str {
         .map_or(alias, |d| d.device.as_str())
 }
 
+// A reduced graph must not retain a chain for a destination that lost
+// every input. Validation would reject even the unrelated surviving routes.
+fn selected_routes(config: &Config, indices: impl IntoIterator<Item = usize>) -> Config {
+    let routes: Vec<_> = indices
+        .into_iter()
+        .map(|i| config.routes[i].clone())
+        .collect();
+    let output_fx = config
+        .output_fx
+        .iter()
+        .filter(|(alias, _)| routes.iter().any(|r| &r.to == *alias))
+        .map(|(alias, fx)| (alias.clone(), fx.clone()))
+        .collect();
+    Config {
+        engine: config.engine.clone(),
+        virtual_devices: config.virtual_devices.clone(),
+        devices: config.devices.clone(),
+        routes,
+        output_fx,
+    }
+}
+
 // Keep public indices stable when retrying a failed stream negotiation.
-// A system endpoint can be bound indirectly through a policy role.
-fn without_system_routes(
+fn system_exclusions(
     config: &Config,
     reasons: &[Value],
     input: bool,
     output: bool,
-) -> (Config, Vec<usize>) {
-    let mut reduced = config.clone();
-    let mut excluded = vec![];
-    reduced.routes.clear();
-    for (index, (route, reason)) in config.routes.iter().zip(reasons).enumerate() {
-        if !reason.is_null() {
-            continue;
-        }
-        if (input && system_endpoint(binding(config, &route.from)))
-            || (output && system_endpoint(binding(config, &route.to)))
-        {
-            excluded.push(index);
-        } else {
-            reduced.routes.push(route.clone());
-        }
-    }
-    (reduced, excluded)
+) -> BTreeSet<usize> {
+    config
+        .routes
+        .iter()
+        .zip(reasons)
+        .enumerate()
+        .filter_map(|(index, (route, reason))| {
+            (reason.is_null()
+                && ((input && system_endpoint(binding(config, &route.from)))
+                    || (output && system_endpoint(binding(config, &route.to)))))
+            .then_some(index)
+        })
+        .collect()
 }
 
 // Prefer the exact failed stream when the backend identifies it. Unknown
@@ -341,12 +342,7 @@ fn retry_exclusions(
             }
         }
     }
-    let system = |input, output| {
-        without_system_routes(config, reasons, input, output)
-            .1
-            .into_iter()
-            .collect::<BTreeSet<_>>()
-    };
+    let system = |input, output| system_exclusions(config, reasons, input, output);
     let monitor = system(false, true);
     let input = system(true, false);
     let apps: BTreeSet<_> = groups
@@ -468,6 +464,58 @@ fn check_feedback(inv: &Value, pairs: &[(String, String)]) -> Result<()> {
     }
     Ok(())
 }
+// Availability and failure recovery only need endpoint IDs. Resolve against
+// the borrowed graph without cloning every route and DSP definition per cable.
+fn pin_pair(
+    c: &Config,
+    route: &crate::config::RouteConfig,
+    inv: &Value,
+    publication: &Publication,
+) -> Result<(String, String)> {
+    let resolve = |alias: &str, input| -> Result<String> {
+        let device = binding(c, alias);
+        let declared = c.virtual_devices.iter().any(|v| v.name == device);
+        let matched = if declared {
+            let uid = publication
+                .get(device)
+                .with_context(|| format!("device_missing: unpublished virtual {device}"))?;
+            inv[if input { "inputs" } else { "outputs" }]
+                .as_array()
+                .and_then(|items| items.iter().find(|d| d["uid"] == *uid))
+                .with_context(|| format!("device_missing: {device}"))?
+        } else {
+            endpoint(inv, device, input)?
+        };
+        let (channels, field) = if input {
+            (&route.from_channels, "maxInputChannels")
+        } else {
+            (&route.to_channels, "maxOutputChannels")
+        };
+        if let Some(max) = matched[field].as_u64() {
+            ensure!(
+                channels.iter().all(|&ch| ch > 0 && ch as u64 <= max),
+                "channel unavailable: {device}"
+            );
+        }
+        let id = matched["id"].as_str().context("missing id")?.to_owned();
+        if declared {
+            ensure!(
+                matched["uid"]
+                    .as_str()
+                    .is_some_and(crate::devices::mix_namespace),
+                "device_missing: {device}"
+            );
+        }
+        Ok(id)
+    };
+    let from = resolve(&route.from, true)?;
+    let to = resolve(&route.to, false)?;
+    ensure!(
+        route.from != route.to || from == to,
+        "ambiguous_device: use distinct input and output names"
+    );
+    Ok((from, to))
+}
 fn pinned(
     config: &Config,
     inv: &Value,
@@ -478,50 +526,20 @@ fn pinned(
     let mut aliases = std::collections::BTreeMap::new();
     let mut loopbacks = std::collections::BTreeMap::new();
     for route in &c.routes {
-        let mut resolve = |alias: &str, input| -> Result<String> {
+        let pair = pin_pair(&c, route, inv, publication)?;
+        for (alias, id) in [(&route.from, &pair.0), (&route.to, &pair.1)] {
             let device = binding(&c, alias);
-            let declared = c.virtual_devices.iter().any(|v| v.name == device);
-            let matched = if declared {
-                let uid = publication
-                    .get(device)
-                    .with_context(|| format!("device_missing: unpublished virtual {device}"))?;
-                inv[if input { "inputs" } else { "outputs" }]
-                    .as_array()
-                    .and_then(|items| items.iter().find(|d| d["uid"] == *uid))
-                    .with_context(|| format!("device_missing: {device}"))?
-            } else {
-                endpoint(inv, device, input)?
-            };
-            let (channels, field) = if input {
-                (&route.from_channels, "maxInputChannels")
-            } else {
-                (&route.to_channels, "maxOutputChannels")
-            };
-            if let Some(max) = matched[field].as_u64() {
-                ensure!(
-                    channels.iter().all(|&ch| ch > 0 && ch as u64 <= max),
-                    "channel unavailable: {device}"
-                );
-            }
-            let id = matched["id"].as_str().context("missing id")?.to_owned();
-            if declared {
-                ensure!(
-                    matched["uid"]
-                        .as_str()
-                        .is_some_and(crate::devices::mix_namespace),
-                    "device_missing: {device}"
-                );
+            if c.virtual_devices.iter().any(|v| v.name == device) {
                 loopbacks.insert(device.to_owned(), format!("id:{id}"));
             }
-            if let Some(old) = aliases.insert(alias.to_string(), id.clone()) {
+            if let Some(old) = aliases.insert(alias.clone(), id.clone()) {
                 ensure!(
-                    old == id,
-                    "ambiguous_device: separate input/output roles required"
+                    old == *id,
+                    "ambiguous_device: use distinct input and output names"
                 );
             }
-            Ok(id)
-        };
-        pairs.push((resolve(&route.from, true)?, resolve(&route.to, false)?));
+        }
+        pairs.push(pair);
     }
     for (name, id) in aliases {
         let device = format!("id:{id}");
@@ -556,15 +574,15 @@ impl Controller {
             audiorouter::config_dir()?
         };
         let flags = dir.join("safety.json");
-        let safety = if flags.try_exists()? {
-            serde_json::from_slice(&fs::read(flags)?)?
+        let mut safety: Safety = if flags.try_exists()? {
+            serde_json::from_slice(&fs::read(&flags)?)?
         } else {
             Safety::default()
         };
         let marker = dir.join("unclean");
-        if marker.try_exists()? || dir.join("panic").try_exists()? {
-            atomic(&dir.join("panic"), b"stop")?;
-            PANIC.latch()
+        if marker.try_exists()? {
+            safety.paused = true;
+            atomic(&flags, &serde_json::to_vec(&safety)?)?;
         }
         atomic(&marker, b"running")?;
         let policy = Policy::new(root.clone(), dir.clone());
@@ -594,6 +612,8 @@ impl Controller {
             draft: None,
             manual: None,
             overlay: None,
+            suspended_wiring: None,
+            parked_wiring: Default::default(),
             events: VecDeque::new(),
             cursor: counter(),
             plans: VecDeque::new(),
@@ -667,7 +687,7 @@ impl Controller {
         }
     }
     fn stop_engine(&mut self) {
-        GATE.store(CLOSED, Ordering::Release);
+        GATE.fetch_or(CLOSED, Ordering::Release);
         if let Some(e) = self.engine.take() {
             let bank = e.meter_bank().clone();
             e.stop();
@@ -727,8 +747,8 @@ impl Controller {
             {
                 #[cfg(feature = "route-profile")]
                 let _timer = crate::audio::route_profile::timer("headphones");
-                crate::headphones::enrich(&mut devices)
-            };
+                crate::headphones::enrich(&mut devices);
+            }
             devices
         };
         let mut inventory = serde_json::to_value(devices)?;
@@ -790,8 +810,7 @@ impl Controller {
                     .iter()
                     .any(|r| r["code"] == "stream_unavailable"))
             && !self.safety.paused
-            && !self.safety.muted
-            && !blocked_panic()
+            && !quitting()
         {
             let old = self.error.clone();
             let reasons = self.reasons.clone();
@@ -806,8 +825,23 @@ impl Controller {
             .as_ref()
             .unwrap_or(&self.policy.snapshot()["graph"])
     }
+    // Policy snapshots keep route IDs separate from the engine config.
+    // Attach them before removing, muting or appending any rows.
+    fn editable_graph(&self) -> Value {
+        let mut graph = self.graph().clone();
+        if self.manual.is_none()
+            && let Some(rows) = graph["routes"].as_array_mut()
+        {
+            for (i, row) in rows.iter_mut().enumerate() {
+                if let Some(id) = self.policy.snapshot()["routes"][i].get("id") {
+                    row["id"] = id.clone();
+                }
+            }
+        }
+        graph
+    }
     fn config(&self) -> Result<Config> {
-        Ok(serde_json::from_value(self.graph().clone())?)
+        Ok(Config::deserialize(self.graph())?)
     }
     fn reconcile(&mut self) {
         self.reconcile_routes();
@@ -828,7 +862,7 @@ impl Controller {
         }
     }
     fn apply(&mut self) -> Result<()> {
-        if blocked_panic() || self.safety.paused || self.safety.muted {
+        if quitting() || self.safety.paused {
             self.stop_audio();
             return Ok(());
         }
@@ -886,12 +920,10 @@ impl Controller {
             {
                 continue;
             }
-            let mut reduced = available.clone();
-            reduced.routes = indices
-                .iter()
-                .filter(|i| !excluded.contains(i))
-                .map(|&i| config.routes[i].clone())
-                .collect();
+            let reduced = selected_routes(
+                &config,
+                indices.iter().copied().filter(|i| !excluded.contains(i)),
+            );
             if self.start_routes(&reduced).is_err() {
                 continue;
             }
@@ -919,29 +951,15 @@ impl Controller {
         Err(error)
     }
     fn available_routes(&mut self, config: &Config) -> Result<(Config, BTreeSet<usize>)> {
-        let mut available = config.clone();
         self.reasons.clear();
-        available.routes.clear();
         let mut candidates = Vec::new();
         for (index, r) in config.routes.iter().enumerate() {
-            let single = Config {
-                engine: config.engine.clone(),
-                devices: config.devices.clone(),
-                virtual_devices: config.virtual_devices.clone(),
-                routes: vec![r.clone()],
-                output_fx: config
-                    .output_fx
-                    .get(&r.to)
-                    .map(|fx| (r.to.clone(), fx.clone()))
-                    .into_iter()
-                    .collect(),
-            };
             let reason = match self
-                .check_virtual_rate(&single)
-                .and_then(|_| pinned(&single, &self.devices, &self.publication))
+                .check_route_rates(config, std::slice::from_ref(r))
+                .and_then(|_| pin_pair(config, r, &self.devices, &self.publication))
             {
-                Ok((_, pairs)) => {
-                    candidates.push((index, pairs[0].clone()));
+                Ok(pair) => {
+                    candidates.push((index, pair));
                     Value::Null
                 }
                 Err(e) => json!({"code":"device_unavailable","message":e.to_string()}),
@@ -1013,22 +1031,25 @@ impl Controller {
             });
             host.await_publication(waiting);
         }
-        available.routes.extend(
-            config
-                .routes
+        let available = selected_routes(
+            config,
+            self.reasons
                 .iter()
-                .zip(&self.reasons)
-                .filter(|(_, reason)| reason.is_null())
-                .map(|(route, _)| route.clone()),
+                .enumerate()
+                .filter_map(|(i, r)| r.is_null().then_some(i)),
         );
-        available
-            .output_fx
-            .retain(|alias, _| available.routes.iter().any(|r| &r.to == alias));
         Ok((available, groups))
     }
     fn check_virtual_rate(&self, config: &Config) -> Result<()> {
+        self.check_route_rates(config, &config.routes)
+    }
+    fn check_route_rates(
+        &self,
+        config: &Config,
+        routes: &[crate::config::RouteConfig],
+    ) -> Result<()> {
         if !self.stats["virtual_restore_error"].is_null() && publication::pending(&self.dir)? {
-            for route in &config.routes {
+            for route in routes {
                 let name = binding(config, &route.to);
                 ensure!(
                     !config.virtual_devices.iter().any(|d| d.name == name)
@@ -1041,7 +1062,7 @@ impl Controller {
         if config.engine.sample_rate == self.virtual_sample_rate {
             return Ok(());
         }
-        for r in &config.routes {
+        for r in routes {
             for (alias, input) in [(&r.from, true), (&r.to, false)] {
                 let name = binding(config, alias);
                 let registered = if config.virtual_devices.iter().any(|d| d.name == name) {
@@ -1180,18 +1201,16 @@ impl Controller {
                         anyhow::anyhow!("{e}")
                     }
                 })?;
-                if crate::distribution::requires_control(uid)
-                    || advertises(id, u32::from_be_bytes(*b"ac01"))
+                if (crate::distribution::requires_control(uid)
+                    || advertises(id, u32::from_be_bytes(*b"ac01")))
+                    && (!processors.iter().any(|p| p["uid"] == uid)
+                        || crate::provider::control_device(uid) != Some(id))
                 {
-                    if !processors.iter().any(|p| p["uid"] == uid)
-                        || crate::provider::control_device(uid) != Some(id)
-                    {
-                        return Err(FailedControl(
-                            uid.into(),
-                            "processor_required: missing assignment or unexpected HAL owner".into(),
-                        )
-                        .into());
-                    }
+                    return Err(FailedControl(
+                        uid.into(),
+                        "processor_required: missing assignment or unexpected HAL owner".into(),
+                    )
+                    .into());
                 }
             }
         }
@@ -1246,14 +1265,12 @@ impl Controller {
         if let Some(uid) = self.processors.keys().find(|uid| !self.provider.owns(uid)) {
             return Err(FailedControl(uid.clone(), "lease_lost".into()).into());
         }
-        GATE.store(OPEN, Ordering::Release);
+        GATE.fetch_and(!CLOSED, Ordering::Release);
         Ok(())
     }
     // Drop both directions of a failed processor. Never patch its source
     // straight into a destination, or remove an unrelated route to that mix.
     fn without_processor(&mut self, config: &Config, failed: &str, reason: &str) -> Result<Config> {
-        let mut reduced = config.clone();
-        reduced.routes.clear();
         let mut excluded = BTreeSet::new();
         let mut pairs = Vec::new();
         let mut indices = Vec::new();
@@ -1263,10 +1280,7 @@ impl Controller {
             if !self.reasons[i].is_null() {
                 continue;
             }
-            let mut single = config.clone();
-            single.routes = vec![r.clone()];
-            let (_, mut one) = pinned(&single, &self.devices, &self.publication)?;
-            let pair = one.pop().context("missing processor endpoints")?;
+            let pair = pin_pair(config, r, &self.devices, &self.publication)?;
             for (id, input) in [(&pair.0, true), (&pair.1, false)] {
                 let uid = &endpoint(&self.devices, &format!("id:{id}"), input)?["uid"];
                 if uid == failed {
@@ -1286,13 +1300,13 @@ impl Controller {
         ensure!(!excluded.is_empty(), "{reason}");
         let controls = controls.iter().map(String::as_str).collect::<Vec<_>>();
         exclude_orphan_returns(&mut excluded, &indices, &pairs, &controls);
-        for i in indices {
-            if excluded.contains(&i) {
-                self.reasons[i] = json!({"code":"stream_unavailable","message":reason});
-            } else {
-                reduced.routes.push(config.routes[i].clone());
-            }
+        for &i in &excluded {
+            self.reasons[i] = json!({"code":"stream_unavailable","message":reason});
         }
+        let reduced = selected_routes(
+            config,
+            indices.into_iter().filter(|i| !excluded.contains(i)),
+        );
         Ok(reduced)
     }
     fn tick(&mut self, slow: bool) {
@@ -1329,8 +1343,8 @@ impl Controller {
                 {
                     #[cfg(feature = "route-profile")]
                     let _timer = crate::audio::route_profile::timer("monitors");
-                    engine.poll_monitors()
-                };
+                    engine.poll_monitors();
+                }
                 let bank = engine.meter_bank();
                 Self::collect_route_stats(&mut self.stats, bank, true);
                 if self
@@ -1363,8 +1377,8 @@ impl Controller {
             {
                 #[cfg(feature = "route-profile")]
                 let _timer = crate::audio::route_profile::timer("services");
-                services::reconcile(self)
-            };
+                services::reconcile(self);
+            }
             #[cfg(target_os = "macos")]
             check(self);
             self.refresh();
@@ -1374,8 +1388,8 @@ impl Controller {
                 {
                     #[cfg(feature = "route-profile")]
                     let _timer = crate::audio::route_profile::timer("sync");
-                    self.sync_control(true)
-                };
+                    self.sync_control(true);
+                }
                 check(self);
             }
         }
@@ -1387,6 +1401,10 @@ impl Controller {
             snap["routes"] = json!(self.routes());
             snap["graph"] = self.graph().clone();
             snap["override"] = json!(true);
+            if self.suspended_wiring.is_some() {
+                snap["patch_suspended"] = json!(true);
+                snap["reason"] = json!("scene_topology_unavailable");
+            }
             if !self.uses_policy() {
                 snap["form"] = json!([]);
                 snap["params"] = json!({});
@@ -1442,7 +1460,9 @@ impl Controller {
             .config()
             .map(|c| self.virtual_outputs(&c))
             .unwrap_or_default();
-        json!({"running":true,"virtual_outputs":outputs,"virtual_sample_rate":self.virtual_sample_rate,"virtual_devices":self.virtual_devices,"virtual_restore_error":self.stats["virtual_restore_error"],"snapshot":self.effective_snapshot(),"has_draft":self.draft.is_some(),"graph":self.graph(),"error":self.error,"runtime":runtime,"monitor":self.engine.as_ref().map(|e|e.meter_bank().monitor_label().trim()),"panic":blocked_panic(),"paused":self.safety.paused,"muted":self.safety.muted,"route_reasons":reasons,"cursor":self.cursor,"inventory_generation":self.inventory_generation,"provider_healthy":self.provider.healthy()})
+        let mut status = json!({"running":true,"virtual_outputs":outputs,"virtual_sample_rate":self.virtual_sample_rate,"virtual_devices":self.virtual_devices,"virtual_restore_error":self.stats["virtual_restore_error"],"snapshot":self.effective_snapshot(),"has_draft":self.draft.is_some(),"graph":null,"error":self.error,"runtime":runtime,"monitor":self.engine.as_ref().map(|e|e.meter_bank().monitor_label().trim()),"paused":self.safety.paused,"route_reasons":reasons,"cursor":self.cursor,"inventory_generation":self.inventory_generation,"provider_healthy":self.provider.healthy()});
+        status["graph"] = self.editable_graph();
+        status
     }
     fn routes(&self) -> Vec<Value> {
         let routes = if self.manual.is_none() {
@@ -1509,12 +1529,8 @@ impl Controller {
         p["reason"] = if p["active"] == true {
             Value::Null
         } else {
-            json!(if blocked_panic() {
-                "panic"
-            } else if self.safety.paused {
+            json!(if self.safety.paused {
                 "paused"
-            } else if self.safety.muted {
-                "muted"
             } else {
                 self.error.as_deref().unwrap_or("not_sending")
             })
@@ -1562,7 +1578,7 @@ impl Controller {
         // A pending intent must win over automatic restoration. Never publish
         // a stale registry between a HAL commit and file reconciliation.
         if let Some(mut journal) = publication::Journal::load(&self.dir, &self.root)? {
-            let (registry, plan) = journal.plan(&self.dir)?;
+            let (registry, plan) = journal.plan()?;
             let (before, after) = journal.policy();
             let current = publication::read(&self.dir.join("accepted.json"))?;
             ensure!(
@@ -1598,7 +1614,7 @@ impl Controller {
             return Ok(());
         }
         let config: Config = serde_json::from_value(published["config"].clone())?;
-        let registry = virtual_devices::Registry::read(&self.dir, saved)?;
+        let registry = virtual_devices::Registry::read(saved)?;
         let plan = validate_config(config).map_err(|e| anyhow::anyhow!(e.join("; ")))?;
         self.virtual_devices = registry.published_entries(&plan.config)?;
         self.sync_private_buses();
@@ -1608,7 +1624,21 @@ impl Controller {
         // may contain drafts that have never been published.
         let file = File {
             engine: plan.config.engine.clone(),
-            virtual_devices: serde_json::from_value(json!(self.virtual_devices))?,
+            virtual_devices: self
+                .virtual_devices
+                .iter()
+                .zip(&plan.config.virtual_devices)
+                .map(|(entry, device)| {
+                    Ok(Entry {
+                        id: entry["id"]
+                            .as_str()
+                            .context("missing published ID")?
+                            .to_owned(),
+                        limiter: entry["limiter"] == true,
+                        device: device.clone(),
+                    })
+                })
+                .collect::<Result<_>>()?,
         };
         self.policy
             .accept_virtuals(&toml::to_string(&file)?)
@@ -1659,7 +1689,7 @@ impl Controller {
         );
         let config = self.config()?;
         let outputs = self.virtual_outputs(&config);
-        let mut graph = self.graph().clone();
+        let mut graph = self.editable_graph();
         let routes = graph["routes"].as_array_mut().context("expected routes")?;
         let before = routes.len();
         routes.retain(|route| {
@@ -1726,7 +1756,7 @@ impl Controller {
                 published_engine =
                     serde_json::from_value(saved["published"]["config"]["engine"].clone())?;
             }
-            virtual_devices::Registry::read(&self.dir, saved)?
+            virtual_devices::Registry::read(saved)?
         } else {
             ensure!(
                 self.virtual_devices.is_empty(),
@@ -1920,7 +1950,7 @@ impl Controller {
             (old_registry, serde_json::to_string(&saved)?),
             (accepted, proposed),
         )?;
-        let (guarded, checked) = journal.plan(&self.dir)?;
+        let (guarded, checked) = journal.plan()?;
         if journal.hardware() {
             match publish(&guarded, &checked) {
                 Ok(commit) => commit(),
@@ -2052,26 +2082,117 @@ impl Controller {
             .flatten()
             .map(|p| json!([p["id"], p["device"], p["uid"]]))
             .collect();
-        json!([
-            s["key"],
-            s["graph"]["devices"],
-            s["graph"]["virtual_devices"],
-            s["graph"]["output_fx"].as_object().map(|map| map
-                .iter()
-                .map(|(alias, fx)| json!([alias, fx["id"], fx["definition"]]))
-                .collect::<Vec<_>>()),
-            routes,
-            processors
-        ])
+        json!({
+            "key":s["key"],
+            "devices":s["graph"]["devices"],
+            "virtual_devices":s["graph"]["virtual_devices"],
+            "output_fx":s["graph"]["output_fx"].as_object().map(|map| map.iter()
+                .map(|(alias,fx)| (alias.clone(),json!([fx["id"], fx["definition"]])))
+                .collect::<serde_json::Map<_,_>>()),
+            "routes":routes,
+            "processors":processors
+        })
     }
+    // Hotplug is not permission to undo an applied deletion or restore a
+    // dry path. Project from the complete edit on every inventory change,
+    // never from a previous projection, so reconnect restores the same slots.
     fn refresh_overlay(&mut self) {
-        let Some(base) = &self.overlay else { return };
-        if *base != self.topology() {
-            self.overlay = None;
-            self.manual = None;
+        if !self.uses_policy() {
             return;
         }
-        Self::refresh_bindings(self.manual.as_mut().unwrap(), self.policy.snapshot());
+        let snapshot = self.policy.snapshot();
+        // Keep at most one complete edit per accepted key. Never transfer a
+        // partial projection or another selection’s wiring to the new graph.
+        if self
+            .overlay
+            .as_ref()
+            .is_some_and(|base| base.topology["key"] != snapshot["key"])
+        {
+            let base = self.overlay.take().unwrap();
+            let full = self.suspended_wiring.take().or(self.manual.take()).unwrap();
+            if let Some(key) = base.topology["key"].as_str() {
+                self.parked_wiring.insert(key.to_owned(), (base, full));
+            }
+        }
+        if self.overlay.is_none() {
+            let Some((base, full)) = snapshot["key"]
+                .as_str()
+                .and_then(|key| self.parked_wiring.remove(key))
+            else {
+                return;
+            };
+            self.overlay = Some(base);
+            self.manual = Some(full);
+        }
+        let base = &self.overlay.as_ref().unwrap().topology;
+        let next = Self::snapshot_topology(snapshot);
+        if *base == next {
+            if let Some(full) = self.suspended_wiring.take() {
+                self.manual = Some(full);
+            }
+            Self::refresh_bindings(self.manual.as_mut().unwrap(), snapshot);
+            return;
+        }
+        let full = self
+            .suspended_wiring
+            .get_or_insert_with(|| self.manual.take().unwrap());
+        let mut active = full.clone();
+        fn signatures(rows: &Value) -> std::collections::BTreeMap<&str, &Value> {
+            rows.as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|r| Some((r[0].as_str()?, r)))
+                .collect()
+        }
+        let before = signatures(&base["routes"]);
+        let after = signatures(&next["routes"]);
+        fn endpoints(topology: &Value) -> std::collections::BTreeMap<&str, Vec<&Value>> {
+            // Endpoint aliases can keep their names while their device changes.
+            let mut result = std::collections::BTreeMap::new();
+            for field in ["devices", "virtual_devices", "processors"] {
+                for item in topology[field].as_array().into_iter().flatten() {
+                    let key = if field == "processors" {
+                        &item[1]
+                    } else {
+                        &item["name"]
+                    };
+                    result
+                        .entry(key.as_str().unwrap_or_default())
+                        .or_insert_with(Vec::new)
+                        .push(item);
+                }
+            }
+            result
+        }
+        let old_devices = endpoints(base);
+        let new_devices = endpoints(&next);
+        active["routes"].as_array_mut().unwrap().retain(|row| {
+            let (Some(id), Some(from), Some(to)) =
+                (row["id"].as_str(), row["from"].as_str(), row["to"].as_str())
+            else {
+                return false;
+            };
+            before.contains_key(id)
+                && before.get(id) == after.get(id)
+                && old_devices.get(from) == new_devices.get(from)
+                && old_devices.get(to) == new_devices.get(to)
+                && base["output_fx"][to] == next["output_fx"][to]
+        });
+        Self::refresh_bindings(&mut active, snapshot);
+        let destinations: BTreeSet<_> = active["routes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|row| row["to"].as_str().map(str::to_owned))
+            .collect();
+        if let Some(outputs) = active.get_mut("output_fx").and_then(Value::as_object_mut) {
+            outputs.retain(|alias, _| destinations.contains(alias));
+        }
+        if graph_checked(&active).is_err() {
+            active["routes"] = json!([]);
+            active.as_object_mut().unwrap().remove("output_fx");
+        }
+        self.manual = Some(active);
     }
     fn refresh_bindings(manual: &mut Value, s: &Value) {
         let nodes = manual["node_patch"] == true;
@@ -2129,7 +2250,7 @@ impl Controller {
         let Some(draft) = self.draft.take() else {
             return;
         };
-        let mut graph = self.graph().clone();
+        let mut graph = self.editable_graph();
         let Some(routes) = graph["routes"].as_array_mut() else {
             return;
         };
@@ -2141,22 +2262,20 @@ impl Controller {
         };
         routes.extend_from_slice(extra);
         if let Ok(mut checked) = graph_checked(&graph)
-            && self.prepare_edit(&mut checked).is_ok()
+            && self.prepare_wiring(&mut checked, false, false).is_ok()
         {
             self.draft = Some(checked);
         }
     }
-    fn prepare_edit(&self, graph: &mut Value) -> Result<Option<Value>> {
-        self.prepare_wiring(graph, false)
-    }
-    fn prepare_wiring(&self, graph: &mut Value, editing_nodes: bool) -> Result<Option<Value>> {
+    fn prepare_wiring(
+        &self,
+        graph: &mut Value,
+        editing_nodes: bool,
+        engine_only: bool,
+    ) -> Result<Option<Value>> {
         let snap = self.policy.snapshot();
-        let nodes = editing_nodes
-            || self.graph()["node_patch"] == true
-            || (self.uses_policy() && snap["node_patch"] == true);
-        if nodes {
-            graph["node_patch"] = json!(true);
-        }
+        let bound =
+            |r: &Value| r["bindings"]["mute"].is_string() || r["bindings"]["nodes"].is_object();
         if !editing_nodes
             && (self.graph()["output_fx"].is_object()
                 || self.uses_policy() && snap["preset"].is_string())
@@ -2177,16 +2296,13 @@ impl Controller {
             && snap["processors"]
                 .as_array()
                 .is_some_and(|p| p.iter().any(has_send));
-        let g: Config = serde_json::from_value(graph.clone())?;
+        let g = Config::deserialize(&*graph)?;
         self.check_virtual_rate(&g)?;
-        let mut pairs = Vec::new();
-        for r in &g.routes {
-            let mut single = g.clone();
-            single.routes = vec![r.clone()];
-            if let Ok((_, mut pair)) = pinned(&single, &self.devices, &self.publication) {
-                pairs.append(&mut pair);
-            }
-        }
+        let pairs = g
+            .routes
+            .iter()
+            .filter_map(|r| pin_pair(&g, r, &self.devices, &self.publication).ok())
+            .collect::<Vec<_>>();
         check_feedback(&self.devices, &pairs)?;
         #[cfg(target_os = "macos")]
         for (_, to) in &pairs {
@@ -2217,16 +2333,52 @@ impl Controller {
                 || snap["graph"]["routes"]
                     .as_array()
                     .is_some_and(|rows| rows.iter().any(|r| r["composite"].is_object())));
+        // A plain preset can still own mute and Gain controls. Retain its
+        // bindings while any controlled cable survives. Unrelated replacement
+        // wiring and a cleared patchbay remain manual.
+        let plain = self.uses_policy() && !managed && !has_composite && !references_virtual;
+        let retains_controls = plain
+            && !engine_only
+            && snap["routes"].as_array().is_some_and(|rows| {
+                rows.iter().filter(|r| bound(r)).any(|r| {
+                    g.routes
+                        .iter()
+                        .any(|next| r["from"] == next.from && r["to"] == next.to)
+                })
+            });
+        let nodes = editing_nodes
+            || retains_controls
+            || self.graph()["node_patch"] == true
+            || (self.uses_policy() && snap["node_patch"] == true);
+        if nodes {
+            graph["node_patch"] = json!(true);
+        }
         if (!managed
             && !references_virtual
             && !has_composite
             && !(nodes && self.uses_policy() && snap["preset"].is_string()))
             || (g.routes.is_empty() && (managed || g.virtual_devices.is_empty()))
         {
+            // Explicit IDs may be numeric. Never let an implicit row index
+            // shadow an existing cable after a removal or draft append.
+            let rows = graph["routes"].as_array_mut().unwrap();
+            let mut used: BTreeSet<_> = rows
+                .iter()
+                .filter_map(|row| row["id"].as_str().map(str::to_owned))
+                .collect();
+            for (index, row) in rows.iter_mut().enumerate() {
+                if row.get("id").is_none() {
+                    let mut id = index.to_string();
+                    while !used.insert(id.clone()) {
+                        id.push('_');
+                    }
+                    row["id"] = json!(id);
+                }
+            }
             return Ok(None);
         }
         if references_virtual {
-            let original: Config = serde_json::from_value(snap["graph"].clone())?;
+            let original = Config::deserialize(&snap["graph"])?;
             ensure!(
                 original
                     .virtual_devices
@@ -2236,16 +2388,17 @@ impl Controller {
             );
         }
         let base = snap["routes"].as_array().context("missing base routes")?;
-        let mut matched = BTreeSet::new();
         let routes = graph["routes"].as_array_mut().unwrap();
-        for (i, r) in routes.iter_mut().enumerate() {
-            if let Some((n, orig)) = base.iter().enumerate().find(|(n, o)| {
-                !matched.contains(n)
-                    && o["from"] == r["from"]
-                    && o["to"] == r["to"]
-                    && (nodes || r["composite"] == snap["graph"]["routes"][*n]["composite"])
-            }) {
-                matched.insert(n);
+        let origins = policy::match_routes(snap, routes, nodes)?;
+        let matched: BTreeSet<_> = origins.iter().flatten().copied().collect();
+        let mut used: BTreeSet<_> = base
+            .iter()
+            .chain(routes.iter())
+            .filter_map(|r| r["id"].as_str().map(str::to_owned))
+            .collect();
+        for (i, (r, origin)) in routes.iter_mut().zip(origins).enumerate() {
+            if let Some(n) = origin {
+                let orig = &base[n];
                 ensure!(
                     !orig["bindings"]["mute"].is_string()
                         || snap["graph"]["routes"][n]["mute"] == r["mute"],
@@ -2264,11 +2417,13 @@ impl Controller {
                 }
             } else {
                 ensure!(
-                    !base.iter().enumerate().any(|(n, o)| !matched.contains(&n)
-                        && o["from"] == r["from"]
+                    !base.iter().enumerate().any(|(n, o)| o["from"] == r["from"]
                         && o["to"] == r["to"]
-                        && snap["graph"]["routes"][n]["composite"].is_object()),
-                    "conflict: composite mismatch"
+                        && ((!nodes
+                            && snap["graph"]["routes"][n]["composite"].is_object()
+                            && r["composite"] != snap["graph"]["routes"][n]["composite"])
+                            || (!matched.contains(&n) && bound(o)))),
+                    "conflict: composite or bound route mismatch"
                 );
                 if !nodes && let Some(fx) = r.get("composite") {
                     let origin = base
@@ -2281,11 +2436,13 @@ impl Controller {
                         .context("conflict: unknown shared input FX")?;
                     r["shared_from"] = origin.1["id"].clone();
                 }
-                let mut id = format!("edit:{i}");
-                while base.iter().any(|r| r["id"] == id) {
-                    id.push('_');
+                if r.get("id").is_none() {
+                    let mut id = format!("edit:{i}");
+                    while !used.insert(id.clone()) {
+                        id.push('_');
+                    }
+                    r["id"] = json!(id);
                 }
-                r["id"] = json!(id);
             }
         }
         for p in snap["processors"]
@@ -2295,10 +2452,6 @@ impl Controller {
             .filter(|p| has_send(p))
         {
             let alias = &p["device"];
-            ensure!(
-                matched.iter().any(|n| base[*n]["to"] == *alias),
-                "conflict: removing the managed send requires a preset change or explicit graph clear"
-            );
             let target = |graph: &Value| {
                 graph["devices"]
                     .as_array()
@@ -2355,6 +2508,78 @@ impl Controller {
         }
         Ok(Some(policy))
     }
+    // Policy can validate saved scenes, but only the daemon knows about
+    // unsaved wiring. Check before mutating live parameters or scene files.
+    fn check_wiring_adjustment(&mut self, op: &str, a: &Value) -> Result<Option<Value>> {
+        let editing = self.overlay.is_some() || self.draft.is_some();
+        match op {
+            "settings.edit" if self.uses_policy() => {}
+            "param.set" | "param.reset" | "live.reset" | "processor.set" | "processor.reset"
+            | "scene.param_clear"
+                if editing && self.uses_policy() => {}
+            _ => return Ok(None),
+        }
+        let mut args = a.clone();
+        args["dry_run"] = json!(true);
+        let (next, mut candidate) = self.policy.preview_adjustment(op, &args)?;
+        let current = self.policy.snapshot();
+        if op == "settings.edit" {
+            ensure!(
+                next["reason"] != "scene_topology_unavailable"
+                    || current["reason"] == "scene_topology_unavailable",
+                "conflict: この変更で保存済みの配線が使えなくなります。配線に対応する設定を選んでください。"
+            );
+        }
+        let check = |before: &Value, after: &Value, full: Option<&Value>| -> Result<()> {
+            let topology = Self::snapshot_topology(after);
+            ensure!(
+                full == Some(&topology) || topology == Self::snapshot_topology(before),
+                "conflict: 配線が変わるため変更できません。残したい下書きは適用し、配線をシーンに保存してください。シーンまたはプリセットを選び直すと、未保存の配線と下書きは破棄されます。"
+            );
+            Ok(())
+        };
+        // A disconnected processor can hide both the old and new inputs.
+        // Evaluate the staged model (including live overrides) with the devices
+        // present when the edit was made. Never install that simulated graph.
+        let mut check_return = |base: &WiringBase| -> Result<()> {
+            let key = base.topology["key"].as_str().context("missing selection")?;
+            let restored = candidate
+                .selected_at(key, &base.inventory)
+                .context("conflict: 再接続後の配線を確認できません。")?;
+            ensure!(
+                Self::snapshot_topology(&restored) == base.topology,
+                "conflict: 再接続後の配線が変わるため変更できません。未保存の配線を破棄するにはシーンまたはプリセットを選び直してください。"
+            );
+            Ok(())
+        };
+        if editing {
+            check(
+                current,
+                &next,
+                self.overlay.as_ref().map(|base| &base.topology),
+            )?;
+            if self.suspended_wiring.is_some()
+                && let Some(base) = &self.overlay
+            {
+                check_return(base)?;
+            }
+        }
+        if op == "settings.edit" && !self.parked_wiring.is_empty() {
+            let mode = a["mode"].as_str().context("missing mode")?;
+            let id = a["id"].as_str().context("missing id")?;
+            let key = format!("{mode}:{id}");
+            if let Some((base, _)) = self.parked_wiring.get(&key) {
+                let mut target = self.policy.clone();
+                target
+                    .call(&format!("{mode}.apply"), &json!({"id":id}))
+                    .map_err(anyhow::Error::msg)?;
+                check_return(base)?;
+                let edited = candidate.selected_at(&key, &self.devices)?;
+                check(target.snapshot(), &edited, Some(&base.topology))?;
+            }
+        }
+        Ok(Some(next))
+    }
     fn command(&mut self, op: &str, a: &Value) -> Result<Value> {
         self.command_checked(op, a, None)
     }
@@ -2405,6 +2630,7 @@ impl Controller {
             op,
             "composite.apply"
                 | "graph.apply"
+                | "graph.validate"
                 | "route.add"
                 | "route.remove"
                 | "route.set"
@@ -2422,7 +2648,30 @@ impl Controller {
                 "conflict: stale selection"
             );
         }
-        let editing_nodes = op == "graph.apply" && a["node_patch"] == true;
+        if self.suspended_wiring.is_some()
+            && matches!(
+                op,
+                "route.add"
+                    | "route.draft_add"
+                    | "route.remove"
+                    | "draft.apply"
+                    | "engine.set"
+                    | "composite.apply"
+                    | "graph.apply"
+                    | "graph.validate"
+                    | "scene.save"
+            )
+        {
+            anyhow::bail!(
+                "conflict: 一部の接続を停止しています。機器を再接続してください。未保存の配線を破棄する場合は、シーンまたはプリセットを選び直してください。"
+            );
+        }
+        let replacing = matches!(op, "graph.apply" | "graph.validate");
+        ensure!(
+            !replacing || a.get("node_patch").is_none_or(Value::is_boolean),
+            "invalid_request: expected node_patch boolean"
+        );
+        let editing_nodes = replacing && a["node_patch"] == true;
         if editing_nodes {
             ensure!(
                 a["inventory_generation"].is_u64()
@@ -2432,46 +2681,47 @@ impl Controller {
                 "conflict: refresh patchbay before applying"
             );
         }
-        if op == "graph.apply" && !disconnecting && !editing_nodes {
+        if replacing && !disconnecting && !editing_nodes {
             // A full replacement from an older editor must never flatten a
             // processed branch. Explicit route.remove remains available.
             let rows = a["graph"]["routes"].as_array();
+            let mut retained = BTreeSet::new();
             for old in self.graph()["routes"]
                 .as_array()
                 .into_iter()
                 .flatten()
                 .filter(|r| r["composite"].is_object())
             {
-                ensure!(
-                    rows.is_some_and(|rows| rows.iter().any(|r| r["from"] == old["from"]
-                        && r["to"] == old["to"]
-                        && r["composite"] == old["composite"])),
-                    "conflict: retain input FX or explicitly remove its route"
-                );
+                let index = rows
+                    .and_then(|rows| {
+                        rows.iter().enumerate().position(|(i, r)| {
+                            !retained.contains(&i)
+                                && r["from"] == old["from"]
+                                && r["to"] == old["to"]
+                                && r["composite"] == old["composite"]
+                                && (old.get("id").is_none()
+                                    || r.get("id").is_none()
+                                    || old["id"] == r["id"])
+                        })
+                    })
+                    .context("conflict: retain input FX or explicitly remove its route")?;
+                retained.insert(index);
             }
         }
+        let adjustment = self.check_wiring_adjustment(op, a)?;
         if a["dry_run"] == true {
-            ensure!(
-                matches!(
-                    op,
-                    "preset.apply"
-                        | "scene.apply"
-                        | "config.reload"
-                        | "param.set"
-                        | "processor.set"
-                        | "graph.apply"
-                ),
-                "unsupported dry run"
-            );
+            ensure!(supports_preview(op), "unsupported dry run");
             let mut args = a.clone();
             args["dry_run"] = json!(false);
             let preview = if op == "graph.apply" {
                 let mut graph = graph_checked(&a["graph"])?;
-                self.prepare_wiring(&mut graph, editing_nodes)?;
+                self.prepare_wiring(&mut graph, editing_nodes, false)?;
                 if editing_nodes {
                     self.node_policy(&graph)?;
                 }
                 graph
+            } else if let Some(next) = adjustment {
+                next
             } else {
                 self.policy.call(op, a).map_err(anyhow::Error::msg)?
             };
@@ -2573,25 +2823,11 @@ impl Controller {
                 }
                 return self.command(next, &plan["args"]);
             }
-            "panic" => {
-                PANIC.latch();
-                self.stop_audio();
-                atomic(&self.dir.join("panic"), b"stop")?;
-            }
-            "panic.clear" => PANIC.clear(|| {
-                let p = self.dir.join("panic");
-                if p.try_exists()? {
-                    fs::remove_file(p)?
-                }
-                Ok(())
-            })?,
-            "engine.pause" | "engine.resume" | "mic.mute" | "mic.unmute" => {
+            "engine.pause" | "engine.resume" => {
                 let mut next = self.safety.clone();
                 match op {
                     "engine.pause" => next.paused = true,
                     "engine.resume" => next.paused = false,
-                    "mic.mute" => next.muted = true,
-                    "mic.unmute" => next.muted = false,
                     _ => unreachable!(),
                 }
                 atomic(&self.dir.join("safety.json"), &serde_json::to_vec(&next)?)?;
@@ -2610,6 +2846,8 @@ impl Controller {
                 self.stop_audio();
                 self.manual = None;
                 self.overlay = None;
+                self.suspended_wiring = None;
+                self.parked_wiring.clear();
                 self.draft = None;
                 self.safety.paused = true;
                 atomic(
@@ -2717,7 +2955,6 @@ impl Controller {
                 return Ok(self.stats.clone());
             }
             "logs" => return crate::log_buffer::read(a["since"].as_u64()),
-            "startup.get" => return self.command("startup.show", a),
             "events" => {
                 let since = a["since"]
                     .as_u64()
@@ -2752,7 +2989,7 @@ impl Controller {
                 return self.virtuals(op, a);
             }
             "config.show" => return Ok(self.effective_snapshot()),
-            "graph.get" | "graph.export" | "graph.show" => return Ok(self.graph().clone()),
+            "graph.get" | "graph.show" | "graph.export" => return Ok(self.editable_graph()),
             "engine.show" => return Ok(self.graph()["engine"].clone()),
             "route.list" => return Ok(json!(self.routes())),
             "route.show" | "route.explain" => {
@@ -2779,7 +3016,7 @@ impl Controller {
                 ensure!(
                     self.graph()["node_patch"] != true
                         && self.policy.snapshot()["node_patch"] != true,
-                    "ノードの配線画面で編集してください。"
+                    "ノードのパッチベイで編集してください。"
                 );
                 let mut args = a.clone();
                 let i = a["index"].as_u64().context("expected route index")? as usize;
@@ -2811,17 +3048,30 @@ impl Controller {
                         Self::refresh_bindings(&mut graph, policy.snapshot());
                         graph_checked(&graph)?;
                         self.manual = Some(graph);
-                        self.overlay = Some(Self::snapshot_topology(policy.snapshot()));
+                        self.overlay = Some(WiringBase {
+                            topology: Self::snapshot_topology(policy.snapshot()),
+                            inventory: self.policy.inventory_snapshot(),
+                        });
                     }
                     self.policy = policy;
                 } else {
-                    let graph = self
+                    let mut graph = self
                         .policy
                         .edit_manual_fx(self.effective_snapshot(), &args)?;
+                    // FX validation round-trips through Config, which omits
+                    // cable IDs. An FX edit never adds or reorders cables.
+                    for (row, original) in graph["routes"]
+                        .as_array_mut()
+                        .context("missing FX routes")?
+                        .iter_mut()
+                        .zip(rows)
+                    {
+                        row["id"] = original["id"].clone();
+                    }
                     self.manual = Some(graph);
                 }
             }
-            "draft.show" => return Ok(self.draft.clone().unwrap_or_else(|| self.graph().clone())),
+            "draft.show" => return Ok(self.draft.clone().unwrap_or_else(|| self.editable_graph())),
             "draft.discard" => {
                 self.draft = None;
                 self.change(op);
@@ -2860,18 +3110,28 @@ impl Controller {
                         .draft
                         .clone()
                         .context("conflict: missing or invalidated draft")?,
-                    "route.draft_add" => self.draft.clone().unwrap_or_else(|| self.graph().clone()),
-                    _ => self.graph().clone(),
+                    "route.draft_add" => {
+                        self.draft.clone().unwrap_or_else(|| self.editable_graph())
+                    }
+                    _ => self.editable_graph(),
                 };
                 ensure!(g.is_object(), "invalid_request: expected graph object");
-                if g["routes"].is_null() {
+                if g.get("routes").is_none() {
                     g["routes"] = json!([])
                 }
                 match op {
-                    "route.add" | "route.draft_add" => g["routes"]
-                        .as_array_mut()
-                        .context("expected routes")?
-                        .push(a.get("route").context("missing route")?.clone()),
+                    "route.add" | "route.draft_add" => {
+                        let mut route = a.get("route").context("missing route")?.clone();
+                        // A copied route is a new cable, never an edit of the source.
+                        route
+                            .as_object_mut()
+                            .context("invalid_request: expected route")?
+                            .remove("id");
+                        g["routes"]
+                            .as_array_mut()
+                            .context("expected routes")?
+                            .push(route);
+                    }
                     "route.remove" => {
                         let (i, _) = self.route(a)?;
                         g["routes"].as_array_mut().unwrap().remove(i);
@@ -2897,19 +3157,33 @@ impl Controller {
                     }
                     _ => (),
                 }
-                ensure!(
-                    !g["routes"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .any(|r| r.get("gain_db").is_some()),
-                    "invalid_request: use a Gain device in nodes"
-                );
                 let mut graph = graph_checked(&g)?;
                 if op == "engine.set" && graph["engine"] == self.graph()["engine"] {
                     return Ok(self.status());
                 }
-                let mut overlay = self.prepare_wiring(&mut graph, editing_nodes)?;
+                if op == "route.set"
+                    && let Some(full) = self.suspended_wiring.as_mut()
+                {
+                    let row = full["routes"]
+                        .as_array_mut()
+                        .unwrap()
+                        .iter_mut()
+                        .find(|row| row["id"] == id)
+                        .context("missing suspended route")?;
+                    row["mute"] = graph["routes"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .find(|row| row["id"] == id)
+                        .context("missing active route")?["mute"]
+                        .clone();
+                    self.refresh_overlay();
+                    self.reconcile();
+                    self.change(op);
+                    return Ok(self.status());
+                }
+                let mut overlay =
+                    self.prepare_wiring(&mut graph, editing_nodes, op == "engine.set")?;
                 // Engine-only changes must not detach form bindings or
                 // write a stale copy of a dynamic preset's routing.
                 if op == "engine.set"
@@ -2918,7 +3192,7 @@ impl Controller {
                     && self.policy.snapshot()["preset"].is_string()
                 {
                     let snap = self.policy.snapshot();
-                    let mut expected = snap["graph"].clone();
+                    let mut expected = self.editable_graph();
                     expected["engine"] = graph["engine"].clone();
                     if graph_checked(&expected)? == graph {
                         for (route, metadata) in graph["routes"]
@@ -2939,13 +3213,16 @@ impl Controller {
                 if op == "engine.set"
                     && let Some(draft) = &self.draft
                 {
-                    let mut pending: Config = serde_json::from_value(draft.clone())?;
+                    let mut pending = Config::deserialize(draft)?;
                     pending.engine = serde_json::from_value(graph["engine"].clone())?;
                     self.check_virtual_rate(&pending)?;
                     validate_config(pending)
                         .map_err(|e| anyhow::anyhow!("conflict: draft: {}", e.join("; ")))?;
                 }
                 if op == "graph.validate" {
+                    if editing_nodes {
+                        self.node_policy(&graph)?;
+                    }
                     return Ok(graph);
                 }
                 if op == "route.draft_add" {
@@ -2956,7 +3233,13 @@ impl Controller {
                 if editing_nodes && let Some(policy) = self.node_policy(&graph)? {
                     self.policy = policy;
                 }
-                self.overlay = overlay;
+                if overlay.is_none() {
+                    self.parked_wiring.clear();
+                }
+                self.overlay = overlay.map(|topology| WiringBase {
+                    topology,
+                    inventory: self.policy.inventory_snapshot(),
+                });
                 self.manual = Some(graph);
                 if matches!(op, "route.set" | "engine.set") {
                     self.refresh_draft();
@@ -2974,12 +3257,9 @@ impl Controller {
                     |s: &Value| json!([s["key"], s["graph"], s["routes"], s["processors"]]);
                 let before = matches!(
                     op,
-                    "startup.set"
-                        | "settings.edit"
+                    "settings.edit"
                         | "settings.delete"
                         | "preset.delete"
-                        | "role.bind"
-                        | "role.unbind"
                         | "scene.save"
                         | "scene.duplicate"
                         | "scene.rename"
@@ -2995,8 +3275,6 @@ impl Controller {
                             | "settings.edit"
                             | "param.reset"
                             | "scene.param_clear"
-                            | "role.bind"
-                            | "role.unbind"
                             | "live.reset"
                             | "processor.set"
                             | "processor.reset"
@@ -3004,10 +3282,15 @@ impl Controller {
                 .then(|| self.topology());
                 // Only save the validated, applied edit. Pending draft routes
                 // and arbitrary caller-provided graphs must never enter a scene.
+                // Overwriting the selected scene commits the applied edit. Its
+                // validated round trip becomes the new baseline for hotplug.
+                let commit_wiring = op == "scene.save"
+                    && self.overlay.is_some()
+                    && self.policy.snapshot()["scene"] == id;
                 let mut scene_args;
                 let args = if op == "scene.save" && self.overlay.is_some() {
                     ensure!(
-                        self.overlay.as_ref() == Some(&self.topology()),
+                        self.overlay.as_ref().map(|base| &base.topology) == Some(&self.topology()),
                         "conflict: stale overlay"
                     );
                     scene_args = a.clone();
@@ -3016,22 +3299,6 @@ impl Controller {
                 } else {
                     a
                 };
-                if matches!(op, "role.bind" | "role.unbind" | "settings.edit") && self.uses_policy()
-                {
-                    let mut preview = args.clone();
-                    preview["dry_run"] = json!(true);
-                    let next = self.policy.call(op, &preview).map_err(anyhow::Error::msg)?;
-                    ensure!(
-                        next["reason"] != "scene_topology_unavailable"
-                            || self.policy.snapshot()["reason"] == "scene_topology_unavailable",
-                        "conflict: この変更で保存済みの配線が使えなくなります。別のプリセットに切り替えてから変更し、元の割り当てに戻すと配線を復元できます。"
-                    );
-                    ensure!(
-                        (self.overlay.is_none() && self.draft.is_none())
-                            || Self::snapshot_topology(&next) == self.topology(),
-                        "conflict: この変更で配線が変わります。下書きを適用または破棄し、配線を保存してプリセットを選び直してください。"
-                    );
-                }
                 let response = if let Some(preview) = expected {
                     self.policy.reload_checked(args, preview)
                 } else {
@@ -3059,6 +3326,17 @@ impl Controller {
                     self.safety = next;
                 }
                 if resume || old != self.policy.revision() {
+                    // Retire inactive edits with their definitions, including
+                    // same-name replacements that happen to have identical routes.
+                    match op {
+                        "scene.save" | "scene.delete" | "scene.rename" => {
+                            self.parked_wiring.remove(&format!("scene:{id}"));
+                        }
+                        "settings.delete" | "preset.delete" => {
+                            self.parked_wiring.remove(&format!("preset:{id}"));
+                        }
+                        _ => {}
+                    }
                     // A detached graph can only be replaced by an explicit selection
                     // or configuration activation, never by a background policy edit.
                     let activate = matches!(
@@ -3072,23 +3350,19 @@ impl Controller {
                     // Coming back from Off needs streams even when the
                     // explicit selection matches the automatic graph.
                     if resume
+                        || commit_wiring
                         || ((self.uses_policy() || activate)
                             && before.is_none_or(|old| old != audio_state(self.policy.snapshot())))
                     {
-                        if self.overlay.is_some()
-                            && !matches!(
-                                op,
-                                "preset.apply"
-                                    | "scene.apply"
-                                    | "selection.auto"
-                                    | "config.reload"
-                                    | "config.rollback"
-                            )
-                        {
+                        if activate {
+                            self.parked_wiring.clear();
+                        }
+                        if !activate && !commit_wiring {
                             self.refresh_overlay();
                         } else {
                             self.manual = None;
                             self.overlay = None;
+                            self.suspended_wiring = None;
                         }
                         if draft_base.is_some_and(|base| base == self.topology()) {
                             self.refresh_draft();
@@ -3184,16 +3458,7 @@ impl Controller {
                 )),
                 "invalid_request: unexpected request field"
             );
-            if matches!(
-                op,
-                "panic"
-                    | "panic.clear"
-                    | "service.stop"
-                    | "engine.pause"
-                    | "engine.resume"
-                    | "mic.mute"
-                    | "mic.unmute"
-            ) {
+            if matches!(op, "service.stop" | "engine.pause" | "engine.resume") {
                 ensure!(
                     args.as_object().unwrap().is_empty(),
                     "invalid_request: operation takes no arguments"
@@ -3271,21 +3536,39 @@ impl Controller {
 }
 fn graph_checked(g: &Value) -> Result<Value> {
     ensure!(g.is_object(), "expected graph object");
-    let c: Config = serde_json::from_value(g.clone())?;
+    audiorouter::policy::check_route_fields(g)?;
+    let c = Config::deserialize(g)?;
     let p = validate_config(c).map_err(|e| anyhow::anyhow!(e.join("; ")))?;
-    Ok(json!(p.config))
+    let mut checked = json!(p.config);
+    let mut seen = BTreeSet::new();
+    for (i, row) in checked["routes"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .enumerate()
+    {
+        if let Some(id) = g["routes"][i].get("id") {
+            let id = id.as_str().context("invalid_request: expected route ID")?;
+            ensure!(
+                !id.trim().is_empty() && seen.insert(id),
+                "conflict: invalid or duplicate route ID"
+            );
+            row["id"] = json!(id);
+        }
+    }
+    Ok(checked)
 }
 #[cfg(target_os = "macos")]
 pub(crate) fn service_inhibited() -> bool {
-    blocked_panic()
+    quitting()
         || SHUTDOWN.load(Ordering::Acquire)
         || !crate::status_item::MENU_RUNNING.load(Ordering::Acquire)
         || std::env::var_os("AUDIOROUTER_HOME").is_some()
 }
-fn blocked_panic() -> bool {
-    PANIC.blocked()
+fn quitting() -> bool {
+    QUITTING.load(Ordering::Acquire) != 0
 }
-// Keep one listener available for the panic gate even when HAL blocks the writer.
+// Keep one listener available for the quit request even when HAL blocks the writer.
 const LISTENERS: usize = 5;
 static WAITING: AtomicUsize = AtomicUsize::new(0);
 struct ReplySlot<'a>(&'a AtomicUsize);
@@ -3293,7 +3576,7 @@ impl<'a> ReplySlot<'a> {
     fn reserve(count: &'a AtomicUsize, stopping: bool) -> Option<Self> {
         // then_some eagerly creates the guard, returning the slot on rejection.
         // Leave a second slot for service cancellation when normal
-        // requests are waiting on a provider, in addition to panic.
+        // requests are waiting on a provider, in addition to quit.
         let limit = if stopping {
             LISTENERS - 1
         } else {
@@ -3324,8 +3607,7 @@ fn handle(
     };
     // This gate is independent from the single writer and policy VM. Even a
     // blocked device open cannot keep a live output callback sending audio.
-    // Quit also gates immediately, but never persists a panic marker.
-    let urgent = matches!(req["op"].as_str(), Some("panic" | "service.stop"))
+    let urgent = req["op"] == "service.stop"
         && req.as_object().is_some_and(|o| {
             o.keys()
                 .all(|k| matches!(k.as_str(), "op" | "api_version" | "args"))
@@ -3337,7 +3619,7 @@ fn handle(
             .get("args")
             .is_none_or(|args| args.as_object().is_some_and(|o| o.is_empty()));
     if urgent {
-        PANIC.begin();
+        QUITTING.fetch_add(1, Ordering::AcqRel);
     }
     let _slot = if urgent {
         None
@@ -3356,7 +3638,7 @@ fn handle(
         .map_err(|_| anyhow::anyhow!("service stopped"))?;
     let result = reply.recv()?;
     if urgent {
-        PANIC.finish();
+        QUITTING.fetch_sub(1, Ordering::AcqRel);
     }
     audiorouter::write_frame(&mut stream, &result)?;
     let _ = ack.send(());
@@ -3450,7 +3732,7 @@ fn listen(tx: mpsc::SyncSender<Job>) -> Result<()> {
     Ok(())
 }
 pub fn shutdown() {
-    GATE.store(CLOSED, Ordering::Release);
+    GATE.fetch_or(STOPPED, Ordering::Release);
     SHUTDOWN.store(true, Ordering::Release);
 }
 pub fn start() -> Result<()> {
@@ -3564,6 +3846,303 @@ fn serve(dir: PathBuf) -> Result<()> {
 mod safety_tests {
     use super::*;
     #[test]
+    fn automatic_selection_parks_only_the_complete_edit_for_each_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("config");
+        fs::create_dir_all(root.join("presets")).unwrap();
+        fs::create_dir_all(root.join("scenes")).unwrap();
+        fs::write(dir.path().join("root"), root.to_str().unwrap()).unwrap();
+        fs::write(
+            root.join("main.luau"),
+            r#"return {select=function(ctx)
+            if ctx:available("desk","output") then return ctx:scene("board") end
+            if ctx:available("away","output") then return ctx:preset("board") end
+            return {}
+        end}"#,
+        )
+        .unwrap();
+        fs::write(
+            root.join("scenes/board.toml"),
+            "version=4\npreset='board'\n[required_output_fx]\n[params]\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("presets/board.luau"),
+            r#"return {build=function(ctx)
+            local g=ctx:graph()
+            g:route("music","id:app","id:call",{channels={{1,1}}})
+            g:route("mic","id:mic","id:call",{channels={{1,1}}})
+            if ctx:available("phones","output") then
+                g:route("monitor","id:mic","id:phones",{channels={{1,1}}})
+            end
+            return g
+        end}"#,
+        )
+        .unwrap();
+        let mut c = Controller::new(dir.path().into()).unwrap();
+        c.safety.paused = true;
+        let plug = |c: &mut Controller, ids: &[&str]| {
+            let all: Vec<_> = ids
+                .iter()
+                .map(|id| json!({"id":id,"uid":id,"maxOutputChannels":2}))
+                .collect();
+            c.update_inventory(policy::with_system_devices(&json!({"all":all})), false);
+        };
+        let edit = |c: &mut Controller, remove: usize| {
+            let mut graph = c.editable_graph();
+            graph["routes"].as_array_mut().unwrap().remove(remove);
+            graph["routes"][0]["nodes"] = json!([{"builtin":"gain","id":"trim","gain_db":-12.0}]);
+            c.command(
+                "graph.apply",
+                &json!({"graph":graph,"node_patch":true,
+                "inventory_generation":c.inventory_generation,
+                "selection_generation":c.policy.snapshot()["selection_generation"]}),
+            )
+            .unwrap();
+            c.graph().clone()
+        };
+        let desk = &["desk", "phones"][..];
+        plug(&mut c, desk);
+        c.command("config.reload", &json!({})).unwrap();
+        let first = edit(&mut c, 1);
+        plug(&mut c, &["desk"]);
+        assert!(c.suspended_wiring.is_some());
+        plug(&mut c, &["away"]);
+        assert_eq!(c.routes().len(), 2);
+        assert!(c.suspended_wiring.is_none());
+        let second = edit(&mut c, 0);
+        for _ in 0..2 {
+            plug(&mut c, &[]);
+            assert!(c.policy.snapshot()["key"].is_null());
+            assert_eq!(c.parked_wiring.len(), 2);
+            plug(&mut c, &["desk"]);
+            assert_eq!(c.routes().len(), 1);
+            assert_eq!(c.routes()[0]["id"], "music");
+            plug(&mut c, desk);
+            assert_eq!(c.graph(), &first);
+            plug(&mut c, &["away"]);
+            assert_eq!(c.graph(), &second);
+        }
+        assert!(c.command("scene.save", &json!({"id":"board"})).is_err());
+        assert_eq!(c.parked_wiring.len(), 1);
+        c.command("scene.delete", &json!({"id":"board"})).unwrap();
+        assert!(c.parked_wiring.is_empty());
+        c.command("scene.save", &json!({"id":"board"})).unwrap();
+        plug(&mut c, &["desk"]);
+        assert_eq!(c.routes()[0]["id"], "mic");
+        assert_eq!(c.parked_wiring.len(), 1);
+        c.command("selection.auto", &json!({})).unwrap();
+        assert!(c.parked_wiring.is_empty());
+        plug(&mut c, &["away"]);
+        assert_eq!(c.routes().len(), 2);
+
+        plug(&mut c, &["desk"]);
+        c.command("route.set", &json!({"id":"mic","set":{"mute":true}}))
+            .unwrap();
+        assert_eq!(c.routes()[0]["mute"], true);
+        plug(&mut c, &["away"]);
+        assert_eq!(c.parked_wiring.len(), 1);
+        c.command("scene.save", &json!({"id":"board","overwrite":true}))
+            .unwrap();
+        assert!(c.parked_wiring.is_empty());
+        plug(&mut c, &["desk"]);
+        assert_eq!(c.routes().len(), 2);
+        assert_eq!(c.routes()[1]["mute"], false);
+    }
+    #[test]
+    fn adjustment_cannot_suspend_active_or_parked_wiring() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("config");
+        fs::create_dir_all(root.join("presets")).unwrap();
+        fs::create_dir_all(root.join("scenes")).unwrap();
+        fs::write(dir.path().join("root"), root.to_str().unwrap()).unwrap();
+        fs::write(
+            root.join("main.luau"),
+            r#"return {select=function(ctx)
+            if ctx:available("desk","output") then return ctx:scene("live") end
+            return {}
+        end}"#,
+        )
+        .unwrap();
+        let scene = root.join("scenes/live.toml");
+        fs::write(
+            &scene,
+            "version=4\npreset='board'\n[required_output_fx]\n[params]\n",
+        )
+        .unwrap();
+        fs::write(root.join("presets/board.luau"),r#"return {params={
+            mic={type="number",default=1}, level={type="number",default=0}
+        },build=function(ctx,p)
+            local g=ctx:graph()
+            if ctx:available("desk","output") then
+                g:route("send",p.mic==1 and "id:a" or "id:b","id:call",{channels={{1,1}},nodes={g:gain("trim",g:bind("level"))}})
+            end
+            g:route("other","id:music","id:call",{channels={{1,1}}})
+            return g
+        end}"#).unwrap();
+        let mut c = Controller::new(dir.path().into()).unwrap();
+        c.safety.paused = true;
+        let desk = policy::with_system_devices(
+            &json!({"all":[{"id":"desk","uid":"desk","maxOutputChannels":2}]}),
+        );
+        c.update_inventory(desk.clone(), false);
+        c.command("config.reload", &json!({})).unwrap();
+        c.command("scene.apply", &json!({"id":"live"})).unwrap();
+        c.command("param.set", &json!({"set":{"mic":2}})).unwrap();
+        c.command("route.remove", &json!({"id":"other"})).unwrap();
+        let absent = policy::with_system_devices(&json!({"all":[]}));
+        // The same change must be rejected while both potential inputs
+        // are hidden and the projected graph has no remaining routes.
+        for inventory in [desk.clone(), absent.clone()] {
+            c.update_inventory(inventory, false);
+            let prior = c.effective_snapshot();
+            let set = json!({"mic":1});
+            for (op, args) in [
+                ("param.set", json!({"set":set})),
+                ("param.set", json!({"dry_run":true,"set":set})),
+                (
+                    "batch",
+                    json!({"operations":[{"op":"param.set","args":{"set":set}}]}),
+                ),
+                ("param.reset", json!({"id":"mic"})),
+                ("live.reset", json!({})),
+            ] {
+                let err = c.command(op, &args).unwrap_err();
+                assert!(err.to_string().contains("conflict"), "{op} {args}: {err:#}");
+                assert_eq!(c.effective_snapshot(), prior);
+            }
+        }
+        assert!(c.suspended_wiring.is_some());
+        assert!(c.routes().is_empty());
+        let plan = c
+            .command("param.set", &json!({"dry_run":true,"set":{"level":-6.5}}))
+            .unwrap();
+        c.command("plan.apply", &json!({"id":plan["plan_id"]}))
+            .unwrap();
+        assert!(c.routes().is_empty());
+        c.update_inventory(desk.clone(), false);
+        assert_eq!(c.routes()[0]["nodes"][0]["gain_db"], -6.5);
+        c.command("scene.apply", &json!({"id":"live"})).unwrap();
+        assert_eq!(c.routes().len(), 2);
+        c.command("param.reset", &json!({"id":"mic"})).unwrap();
+        c.command("selection.auto", &json!({})).unwrap();
+        c.command("route.remove", &json!({"id":"other"})).unwrap();
+        let graph = c.graph().clone();
+        let saved = fs::read(&scene).unwrap();
+        c.update_inventory(absent, false);
+        let edit = json!({"mode":"scene","id":"live","set":{"mic":2},"selection_generation":c.policy.snapshot()["selection_generation"]});
+        let err = c.command("settings.edit", &edit).unwrap_err();
+        assert!(err.to_string().contains("conflict"), "{edit}: {err:#}");
+        assert_eq!(fs::read(&scene).unwrap(), saved);
+        c.command(
+            "settings.edit",
+            &json!({"mode":"scene","id":"live","set":{"level":-3}}),
+        )
+        .unwrap();
+        assert!(c.routes().is_empty());
+        c.update_inventory(desk, false);
+        assert_eq!(c.graph(), &graph); // live Gain still masks the saved level
+        assert!(c.suspended_wiring.is_none());
+    }
+    #[test]
+    fn hotplug_does_not_reopen_deleted_send_or_drop_live_gain_and_mute() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("config");
+        fs::create_dir_all(root.join("presets")).unwrap();
+        fs::write(dir.path().join("root"), root.to_str().unwrap()).unwrap();
+        fs::write(
+            root.join("main.luau"),
+            "return {select=function(ctx) return ctx:preset('board') end}",
+        )
+        .unwrap();
+        fs::write(
+            root.join("presets/board.luau"),
+            r#"
+            return {build=function(ctx,p)
+                local g=ctx:graph({sample_rate=48000})
+                g:route("music","id:app","id:call",{channels={{1,1}}})
+                g:route("mic","id:mic","id:call",{channels={{1,1}}})
+                if ctx:available("phones","output") then
+                    g:route("monitor","id:mic","id:phones",{channels={{1,1}}})
+                end
+                return g
+            end}"#,
+        )
+        .unwrap();
+        let mut c = Controller::new(dir.path().into()).unwrap();
+        c.safety.paused = true;
+        let mut inv = json!({"all":[{"id":"call","uid":"call","maxOutputChannels":2},{"id":"phones","uid":"phones","maxOutputChannels":2}]});
+        c.devices = policy::with_system_devices(&inv);
+        c.policy.inventory(&c.devices).unwrap();
+        c.command("config.reload", &json!({})).unwrap();
+        let plugged = inv.clone();
+        let mut g = c.editable_graph();
+        g["routes"][0]["nodes"] = json!([{"builtin":"gain","id":"trim","gain_db":-12.0}]);
+        g["routes"][2]["mute"] = json!(true);
+        g["output_fx"]["id:call"] = json!({"id":"post","definition":{
+            "schema":1,"id":"noise","revision":1,"rate":48000,
+            "inputs":[{"id":"mic","channels":1}],"outputs":[{"id":"send","channels":1}],
+            "nodes":[{"id":"dn","builtin":"denoise","parameters":{"1":6.0}}],
+            "edges":[{"id":"input","from":["$in","mic"],"to":["dn","in"]},
+                     {"id":"output","from":["dn","out"],"to":["$out","send"]}]
+        }});
+        g["routes"].as_array_mut().unwrap().remove(1);
+        let a = json!({"node_patch":true,"graph":g,"inventory_generation":c.inventory_generation,"selection_generation":c.policy.snapshot()["selection_generation"]});
+        c.command("graph.apply", &a).unwrap();
+        assert!(c.overlay.is_some());
+        let initial = c.graph().clone();
+        inv["all"].as_array_mut().unwrap().pop();
+        let inventory = |c: &mut Controller, inv: &Value| {
+            c.update_inventory(policy::with_system_devices(inv), false);
+        };
+        for _ in 0..2 {
+            inventory(&mut c, &inv);
+            assert_eq!(c.routes().len(), 1);
+            assert_eq!(c.routes()[0]["id"], "music");
+            assert_eq!(c.routes()[0]["nodes"][0]["gain_db"], -12.);
+            assert_eq!(c.graph()["output_fx"], initial["output_fx"]);
+            assert_eq!(
+                c.effective_snapshot()["reason"],
+                "scene_topology_unavailable"
+            );
+            assert!(c.command("scene.save", &json!({"id":"partial"})).is_err());
+        }
+        inventory(&mut c, &plugged);
+        assert_eq!(*c.graph(), initial);
+        inventory(&mut c, &inv);
+        c.command("route.set", &json!({"id":"music","set":{"mute":true}}))
+            .unwrap();
+        assert_eq!(c.routes()[0]["mute"], true);
+        inventory(&mut c, &plugged);
+        assert_eq!(c.routes().len(), 2);
+        assert!(c.routes().iter().all(|r| r["mute"] == true));
+        inventory(&mut c, &inv);
+        c.command("preset.apply", &json!({"id":"board"})).unwrap();
+        assert!(c.suspended_wiring.is_none());
+        assert!(c.routes().iter().any(|r| r["id"] == "mic"));
+        inventory(&mut c, &plugged);
+        assert_eq!(c.routes().len(), 3);
+
+        c.command("scene.save", &json!({"id":"current"})).unwrap();
+        c.command("scene.apply", &json!({"id":"current"})).unwrap();
+        let mut graph = c.editable_graph();
+        graph["routes"].as_array_mut().unwrap().remove(1);
+        c.command(
+            "graph.apply",
+            &json!({"graph":graph,"node_patch":true,
+            "inventory_generation":c.inventory_generation,
+            "selection_generation":c.policy.snapshot()["selection_generation"]}),
+        )
+        .unwrap();
+        c.command("scene.save", &json!({"id":"current","overwrite":true}))
+            .unwrap();
+        assert!(c.overlay.is_none());
+        assert!(c.suspended_wiring.is_none());
+        assert_eq!(c.routes().len(), 2);
+        assert!(!c.routes().iter().any(|r| r["id"] == "mic"));
+    }
+
+    #[test]
     fn unpublished_fixed_route_prepares_without_demand_and_keeps_voice() {
         let dir = tempfile::tempdir().unwrap();
         let mut c = Controller::new(dir.path().into()).unwrap();
@@ -3625,13 +4204,9 @@ mod safety_tests {
         assert_eq!(c.reasons[1]["code"], "stream_unavailable");
     }
     #[test]
-    fn legacy_empty_grants_do_not_block_mic_to_koe() {
+    fn mic_to_koe_with_routing_enabled() {
         let dir = tempfile::tempdir().unwrap();
-        std::fs::write(
-            dir.path().join("safety.json"),
-            r#"{"paused":false,"muted":false,"grants":[],"headphones":[],"speakers":[]}"#,
-        )
-        .unwrap();
+        std::fs::write(dir.path().join("safety.json"), r#"{"paused":false}"#).unwrap();
         let mut c = Controller::new(dir.path().to_owned()).unwrap();
         c.devices = policy::with_system_devices(&json!({"all":[
             {"id":"mic","name":"MacBook Airのマイク","uid":"BuiltInMic","maxInputChannels":1},
@@ -3639,7 +4214,7 @@ mod safety_tests {
             {"id":"mix","uid":"dev.amas.virtualmix.mix","maxOutputChannels":2}
         ]}));
         c.manual = Some(json!({"routes":[
-            {"from":"mic","to":"fx","from_channels":[1],"to_channels":[1],"gain_db":-3.0},
+            {"from":"mic","to":"fx","from_channels":[1],"to_channels":[1],"nodes":[{"id":"trim","builtin":"gain","gain_db":-3.0}]},
             {"from":"fx","to":"mix","from_channels":[1],"to_channels":[2],"mute":true}
         ]}));
         let config = c.config().unwrap();
@@ -3743,8 +4318,12 @@ mod safety_tests {
         );
         assert_eq!(send, BTreeSet::from([0, 2, 3]));
         assert!(reasons[2].is_null() && reasons[4].is_null());
-        let (reduced, excluded) = without_system_routes(&config, &reasons, false, true);
-        assert_eq!(excluded, vec![2]);
+        let excluded = system_exclusions(&config, &reasons, false, true);
+        assert_eq!(excluded, BTreeSet::from([2]));
+        let reduced = selected_routes(
+            &config,
+            (0..reasons.len()).filter(|&i| reasons[i].is_null() && !excluded.contains(&i)),
+        );
         assert_eq!(
             reduced
                 .routes
@@ -3753,8 +4332,12 @@ mod safety_tests {
                 .collect::<Vec<_>>(),
             ["system:input", "koe", "id:app-input"]
         );
-        let (reduced, excluded) = without_system_routes(&config, &reasons, true, false);
-        assert_eq!(excluded, vec![0]);
+        let excluded = system_exclusions(&config, &reasons, true, false);
+        assert_eq!(excluded, BTreeSet::from([0]));
+        let reduced = selected_routes(
+            &config,
+            (0..reasons.len()).filter(|&i| reasons[i].is_null() && !excluded.contains(&i)),
+        );
         assert_eq!(
             reduced
                 .routes
@@ -3816,37 +4399,7 @@ mod safety_tests {
         assert!(pinned(&config, &inv, &published).is_err());
     }
     #[test]
-    fn older_state_keeps_pause_and_mute_without_endpoint_rules() {
-        let state: Safety = serde_json::from_value(
-            json!({"paused":true,"muted":false,"headphones":[["old","old"]]}),
-        )
-        .unwrap();
-        assert_eq!(json!(state), json!({"paused":true,"muted":false}));
-    }
-    #[test]
-    fn emergency_during_marker_removal_cannot_be_cleared() {
-        let gate = PanicLatch::new();
-        gate.latch();
-        let result = gate.clear(|| {
-            gate.begin();
-            Ok(())
-        });
-        assert!(result.is_err());
-        assert!(gate.blocked());
-        assert!(gate.clear(|| unreachable!()).is_err());
-        gate.latch();
-        gate.finish();
-        assert!(gate.blocked());
-        gate.clear(|| Ok(())).unwrap();
-        assert!(!gate.blocked());
-        gate.begin();
-        assert!(gate.blocked());
-        gate.latch();
-        gate.finish();
-        assert!(gate.blocked());
-    }
-    #[test]
-    fn stalled_replies_leave_a_listener_for_panic() {
+    fn stalled_replies_leave_a_listener_for_quit() {
         let count = AtomicUsize::new(0);
         let mut held = (2..LISTENERS)
             .map(|_| ReplySlot::reserve(&count, false).unwrap())
@@ -3948,6 +4501,7 @@ mod safety_tests {
         c.safety.paused = true;
         c.update_inventory(json!({"all":[],"inputs":[],"outputs":[]}), false);
         c.command("config.init", &json!({})).unwrap();
+        support::example(&c.root);
         c.command("config.reload", &json!({})).unwrap();
         c.command("preset.apply", &json!({"id":"record"})).unwrap();
         c.command("engine.set", &json!({"set":{"buffer_size":173}}))
@@ -4276,6 +4830,7 @@ channels=2
         c.safety.paused = true;
         c.update_inventory(json!({"all":[],"inputs":[],"outputs":[]}), false);
         c.command("config.init", &json!({})).unwrap();
+        support::example(&c.root);
         c.command("config.reload", &json!({})).unwrap();
         c.command("preset.apply", &json!({"id":"voice"})).unwrap();
         c.command("scene.save", &json!({"id":"one"})).unwrap();
@@ -4308,8 +4863,6 @@ channels=2
         }
         c.error = Some("preserve".into());
         for (op, args) in [
-            ("startup.set", json!({"id":"auto"})),
-            ("role.bind", json!({"id":"headset_mic","value":"absent"})),
             (
                 "scene.duplicate",
                 json!({"id":"one","value":"two","name":"two"}),
@@ -4332,6 +4885,7 @@ channels=2
         c.safety.paused = true;
         c.update_inventory(json!({"all":[],"inputs":[],"outputs":[]}), false);
         c.command("config.init", &json!({})).unwrap();
+        support::example(&c.root);
         fs::write(
             root.join("presets/voice.luau"),
             r#"
@@ -4429,6 +4983,59 @@ channels=2
         );
         assert_eq!(c.status()["virtual_devices"], devices);
         assert!(c.status()["snapshot"]["virtual_refs"][0]["uid"].is_null());
+    }
+    #[test]
+    fn reload_plan_cannot_adopt_mock_inventory() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("config");
+        fs::create_dir(&root).unwrap();
+        fs::write(dir.path().join("root"), root.to_str().unwrap()).unwrap();
+        let mut c = Controller::new(dir.path().to_owned()).unwrap();
+        c.safety.paused = true;
+        c.update_inventory(json!({"all":[],"inputs":[],"outputs":[]}), false);
+        c.command("config.init", &json!({})).unwrap();
+        for preview in [false, true] {
+            let r = c.respond(
+                json!({"op":"config.reload","args":{"dry_run":preview,"inventory":{"all":[]}}}),
+            );
+            assert_eq!(r["ok"], false, "{r}");
+            assert!(c.plans.is_empty());
+            assert!(!dir.path().join("accepted.json").exists());
+        }
+        let preview = c
+            .command("config.reload", &json!({"dry_run":true}))
+            .unwrap();
+        c.command("plan.apply", &json!({"id":preview["plan_id"]}))
+            .unwrap();
+        assert!(dir.path().join("accepted.json").exists());
+        assert!(c.safety.paused);
+    }
+    #[test]
+    fn manual_fx_preserves_parallel_route_ids() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("config");
+        fs::create_dir_all(root.join("composites")).unwrap();
+        fs::write(dir.path().join("root"), root.to_str().unwrap()).unwrap();
+        let source = include_str!("../design/graph/voice.toml");
+        fs::write(root.join("composites/voice-1.toml"), source).unwrap();
+        fs::write(root.join("main.luau"), "return {}").unwrap();
+        let mut c = Controller::new(dir.path().to_owned()).unwrap();
+        c.safety.paused = true;
+        c.command("config.reload", &json!({})).unwrap();
+        let graph = json!({"engine":{"sample_rate":48000},"routes":[
+            {"id":"left","from":"mic","to":"phones","from_channels":[1],"to_channels":[1]},
+            {"id":"right","from":"mic","to":"phones","from_channels":[2],"to_channels":[1]}
+        ]});
+        c.command("graph.apply", &json!({"graph":graph})).unwrap();
+        let args = json!({"position":"output","index":1,"from":"mic","to":"phones","instance":"talk","id":"voice","revision":1,"digest":audiorouter::library::digest(source)});
+        c.command("composite.apply", &args).unwrap();
+        assert_eq!(c.graph()["output_fx"]["phones"]["id"], "talk");
+        assert_eq!(c.routes()[1]["id"], "right");
+        c.command("instance.set", &json!({"id":"talk","set":{"pitch":-5}}))
+            .unwrap();
+        c.command("instance.reset", &json!({"id":"talk"})).unwrap();
+        c.command("route.remove", &json!({"id":"left"})).unwrap();
+        assert_eq!(c.editable_graph()["routes"][0]["id"], "right");
     }
     #[test]
     fn composite_policy_stays_pinned_across_cable_edits() {
@@ -4546,6 +5153,11 @@ end}"#
         fs::write(&main, original).unwrap();
         assert_eq!(c.graph()["output_fx"]["phones"]["id"], "post");
         assert_eq!(c.routes().len(), 3);
+        let config = c.config().unwrap();
+        let surviving = selected_routes(&config, [1, 2]);
+        assert!(surviving.output_fx.is_empty());
+        assert!(validate_config(surviving).is_ok());
+        assert_eq!(selected_routes(&config, [0]).output_fx["phones"].id, "post");
         let mut old = c.graph().clone();
         old.as_object_mut().unwrap().remove("output_fx");
         assert!(c.command("graph.apply", &json!({"graph":old})).is_err());
@@ -4560,6 +5172,89 @@ end}"#
         assert_eq!(c.routes().len(), 3);
     }
     #[test]
+    fn parallel_cable_edits_preserve_controls_and_identity() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("config");
+        fs::create_dir_all(root.join("presets")).unwrap();
+        fs::write(dir.path().join("root"), root.to_str().unwrap()).unwrap();
+        fs::write(
+            root.join("main.luau"),
+            "return {select=function(ctx) return ctx:preset('pair') end}",
+        )
+        .unwrap();
+        fs::write(root.join("presets/pair.luau"),r#"return {params={
+            left={type="number",default=-6}, right={type="number",default=-18},
+            mute_left={type="boolean",default=false}, mute_right={type="boolean",default=true}},
+            build=function(ctx)
+                local g=ctx:graph()
+                for i,id in ipairs({"left","right"}) do
+                    g:route(id,"id:missing_mic","id:missing_mix",{channels={{i,i}},nodes={g:gain("trim",g:bind(id))},mute=g:bind("mute_"..id)})
+                end
+                return g
+            end}"#).unwrap();
+        let mut c = Controller::new(dir.path().to_owned()).unwrap();
+        c.safety.paused = true;
+        c.command("config.reload", &json!({})).unwrap();
+        c.command("preset.apply", &json!({"id":"pair"})).unwrap();
+        c.command("engine.set", &json!({"set":{"buffer_size":173}}))
+            .unwrap();
+        assert!(c.graph().get("node_patch").is_none());
+        assert_eq!(c.routes()[1]["bindings"]["mute"], "mute_right");
+        let original = c.command("graph.get", &json!({})).unwrap();
+        assert_eq!(original, c.status()["graph"]);
+        assert_eq!(original, c.command("draft.show", &json!({})).unwrap());
+        for op in ["graph.validate", "graph.apply"] {
+            assert!(c.command(op, &json!({"graph":{"routes":null}})).is_err());
+        }
+        let mut g = original.clone();
+        g["routes"].as_array_mut().unwrap().remove(0);
+        let mut a = json!({"graph":g});
+        let checked = c.command("graph.validate", &a).unwrap();
+        assert_eq!(checked["routes"][0]["id"], "right");
+        a["dry_run"] = json!(true);
+        let plan = c.command("graph.apply", &a).unwrap();
+        assert_eq!(checked, plan["preview"]);
+        assert_eq!(c.editable_graph(), original);
+        a["graph"]["routes"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("id");
+        assert_eq!(
+            c.command("graph.validate", &json!({"graph":a["graph"]}))
+                .unwrap(),
+            checked
+        );
+        for bad in [json!("missing"), json!("left"), json!(false)] {
+            a["graph"]["routes"][0]["id"] = bad;
+            assert!(c.command("graph.apply", &a).is_err());
+        }
+        assert_eq!(c.editable_graph(), original);
+        c.command("route.remove", &json!({"id":"left"})).unwrap();
+        assert_eq!(*c.graph(), checked);
+        assert_eq!(c.routes()[0]["bindings"]["nodes"]["trim"], "right");
+        c.command(
+            "route.draft_add",
+            &json!({"route":{"from":"id:new","to":"id:out","from_channels":[1],"to_channels":[1]}}),
+        )
+        .unwrap();
+        c.command("route.set", &json!({"id":"right","set":{"mute":false}}))
+            .unwrap();
+        c.command("param.set", &json!({"set":{"right":-24}}))
+            .unwrap();
+        c.command("draft.apply", &json!({})).unwrap();
+        assert_eq!(c.routes()[0]["id"], "right");
+        assert_eq!(c.routes()[0]["nodes"][0]["gain_db"], -24.);
+        assert_eq!(c.routes()[0]["mute"], false);
+        assert_eq!(c.policy.snapshot()["params"]["left"], -6.);
+        assert_eq!(c.policy.snapshot()["params"]["mute_right"], false);
+        c.command("scene.save", &json!({"id":"single"})).unwrap();
+        c.command("scene.apply", &json!({"id":"single"})).unwrap();
+        assert_eq!(c.routes()[0]["id"], "right");
+        assert_eq!(c.routes()[0]["bindings"]["mute"], "mute_right");
+        assert_eq!(c.routes()[0]["from_channels"], json!([2]));
+        assert!(c.safety.paused);
+    }
+    #[test]
     fn node_patch_updates_bound_gain_without_touching_the_saved_preset() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("config");
@@ -4572,7 +5267,7 @@ end}"#
         .unwrap();
         fs::write(root.join("presets/board.luau"),r#"return {params={level={type="number",min=-60,max=20,default=6.5}},build=function(ctx,p)
           local g=ctx:graph({sample_rate=48000,buffer=15})
-          g:route("return","id:missing_src","id:missing_sink",{channels={{1,1}},gain_db=g:bind("level")})
+          g:route("return","id:missing_src","id:missing_sink",{channels={{1,1}},nodes={g:gain("gain_return",g:bind("level"))}})
           return g end}"#).unwrap();
         let mut c = Controller::new(dir.path().to_owned()).unwrap();
         c.safety.paused = true;
@@ -4602,10 +5297,13 @@ end}"#
         let mic = json!({"id":"mic","uid":"test-mic","maxInputChannels":1,"maxOutputChannels":0});
         c.update_inventory(json!({"all":[mic],"inputs":[mic],"outputs":[]}), false);
         c.command("config.init", &json!({})).unwrap();
+        support::example(&c.root);
         c.command("config.reload", &json!({})).unwrap();
-        c.command("role.bind", &json!({"id":"headset_mic","value":"mic"}))
-            .unwrap();
-        c.command("preset.apply", &json!({"id":"voice"})).unwrap();
+        c.command(
+            "preset.apply",
+            &json!({"id":"voice","set":{"input_device":"mic"}}),
+        )
+        .unwrap();
         let route = |to: &str| json!({"route":{"from":"id:mic","to":to,"from_channels":[1],"to_channels":[1]}});
         c.command("route.add", &route("id:extra")).unwrap();
         c.command("route.draft_add", &route("id:pending")).unwrap();
@@ -4621,11 +5319,6 @@ end}"#
         assert!(c.draft.is_none());
         assert_eq!(c.routes().len(), 1);
         c.command("scene.apply", &json!({"id":"test"})).unwrap();
-        c.command("role.bind", &json!({"id":"unrelated","value":"other"}))
-            .unwrap();
-        assert_eq!(c.routes().len(), 2);
-        c.command("role.unbind", &json!({"id":"unrelated"}))
-            .unwrap();
         assert_eq!(c.routes().len(), 2);
         assert_eq!(c.routes()[1]["to"], "id:extra");
         assert_eq!(c.routes()[0]["mute"], true);
@@ -4649,6 +5342,7 @@ end}"#
         c.safety.paused = true;
         c.update_inventory(json!({"all":[],"inputs":[],"outputs":[]}), false);
         c.command("config.init", &json!({})).unwrap();
+        support::example(&c.root);
         c.command("config.reload", &json!({})).unwrap();
         c.command("preset.apply", &json!({"id":"voice"})).unwrap();
         let route = |to: &str| json!({"route":{"from":"no-input","to":to,"from_channels":[1],"to_channels":[1]}});
@@ -4711,9 +5405,9 @@ end}"#
         fs::create_dir(&root).unwrap();
         fs::write(dir.path().join("root"), root.to_str().unwrap()).unwrap();
         let mut c = Controller::new(dir.path().to_owned()).unwrap();
-        c.safety.muted = true;
         c.update_inventory(json!({"all":[],"inputs":[],"outputs":[]}), false);
         c.command("config.init", &json!({})).unwrap();
+        support::example(&c.root);
         c.command("config.reload", &json!({})).unwrap();
         c.command("engine.pause", &json!({})).unwrap();
         assert!(
@@ -4732,7 +5426,7 @@ end}"#
         assert!(c.safety.paused);
         c.command("plan.apply", &json!({"id":preview["plan_id"]}))
             .unwrap();
-        assert!(!c.safety.paused && c.safety.muted);
+        assert!(!c.safety.paused);
         c.command("scene.save", &json!({"id":"saved"})).unwrap();
         for (op, args) in [
             ("scene.apply", json!({"id":"saved","resume":true})),
@@ -4740,7 +5434,7 @@ end}"#
         ] {
             c.command("engine.pause", &json!({})).unwrap();
             c.command(op, &args).unwrap();
-            assert!(!c.safety.paused && c.safety.muted);
+            assert!(!c.safety.paused);
         }
         let auto = c.graph().clone();
         assert_eq!(c.policy.snapshot()["scene"], "desk");
@@ -4749,12 +5443,12 @@ end}"#
         c.command("scene.apply", &json!({"id":"desk","resume":true}))
             .unwrap();
         assert_eq!(c.graph(), &auto);
-        assert!(!c.safety.paused && c.safety.muted);
+        assert!(!c.safety.paused);
         assert!(c.error.is_none(), "reconcile must clear the stale error");
         drop(c);
         fs::remove_file(dir.path().join("unclean")).unwrap();
         let restored = Controller::new(dir.path().to_owned()).unwrap();
-        assert!(!restored.safety.paused && restored.safety.muted);
+        assert!(!restored.safety.paused);
     }
     #[test]
     fn device_change_discards_draft_and_rejects_stale_edits() {
@@ -4762,10 +5456,7 @@ end}"#
         let root = dir.path().join("config");
         fs::create_dir(&root).unwrap();
         fs::write(dir.path().join("root"), root.to_str().unwrap()).unwrap();
-        let safety = Safety {
-            paused: true,
-            ..Default::default()
-        };
+        let safety = Safety { paused: true };
         fs::write(
             dir.path().join("safety.json"),
             serde_json::to_vec(&safety).unwrap(),
@@ -4829,6 +5520,7 @@ end}"#
         fs::write(dir.path().join("root"), root.to_str().unwrap()).unwrap();
         let mut c = Controller::new(dir.path().to_owned()).unwrap();
         c.policy.call("config.init", &json!({})).unwrap();
+        support::example(&c.root);
         c.policy.call("config.reload", &json!({})).unwrap();
         let old = c.policy.revision();
         let original = c
@@ -4859,3 +5551,7 @@ end}"#
         assert_eq!(c.policy_reply(old, pending.clone()), pending);
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/support/mod.rs"]
+mod support;
