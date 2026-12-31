@@ -2,9 +2,9 @@ mod app_capture;
 mod audio;
 mod cli;
 mod composite;
-mod denoise;
 mod daemon;
 mod dashboard;
+mod denoise;
 #[cfg(target_os = "macos")]
 mod direct_monitor;
 mod distribution;
@@ -26,11 +26,19 @@ use serde_json::{Value, json};
 
 fn main() -> std::process::ExitCode {
     use tracing_subscriber::fmt::writer::MakeWriterExt;
-    tracing_subscriber::fmt()
-        .with_ansi(false)
-        .with_writer(std::io::stderr.and(log_buffer::Writer::default))
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "warn".into()),
+    use tracing_subscriber::{filter::Targets, prelude::*};
+    // Only target and level directives are used by the router. Keep regular
+    // expression parsing out of the audio service and short-lived CLI.
+    let filter = std::env::var("RUST_LOG")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .and_then(|s| s.parse::<Targets>().ok())
+        .unwrap_or_else(|| Targets::new().with_default(tracing::Level::WARN));
+    tracing_subscriber::registry()
+        .with(filter)
+        .with(
+            tracing_subscriber::fmt::layer()
+                .with_writer(std::io::stderr.and(log_buffer::Writer::default)),
         )
         .init();
     let args: Vec<_> = std::env::args().skip(1).collect();

@@ -515,7 +515,7 @@ pub(super) struct Tap<P = Processor> {
 fn premix(input: &[f32], width: usize, out: &mut [f32], channels: usize, routes: &[RouteMixMeta]) {
     out.fill(0.);
     for meta in routes {
-        mix_route_interleaved(
+        render_route::<true>(
             input,
             width,
             out,

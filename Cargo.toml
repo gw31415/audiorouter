@@ -14,6 +14,9 @@ route-profile = []
 
 [build-dependencies]
 cc = "1"
+clap = "4"
+clap_complete = "4"
+miniz_oxide = "0.8"
 
 [dependencies]
 unicode-width = "0.2"
@@ -25,8 +28,7 @@ serde_json = "1"
 getrandom = "0.3"
 libc = "0.2"
 anyhow = ">=1,<2"
-clap = { version = ">=4,<5", features = ["derive"] }
-clap_complete = ">=4,<5"
+miniz_oxide = "0.8"
 cpal = ">=0.18,<0.19"
 ctrlc = {version="3",features=["termination"]}
 dirs = ">=6,<7"
@@ -35,7 +37,7 @@ serde = { version = ">=1,<2", features = ["derive"] }
 toml = ">=1.1,<1.2"
 crossterm = ">=0.29,<0.30"
 tracing = ">=0.1,<0.2"
-tracing-subscriber = { version = ">=0.3,<0.4", features = ["env-filter"] }
+tracing-subscriber = { version = ">=0.3,<0.4", default-features = false, features = ["fmt", "tracing-log"] }
 
 [workspace]
 default-members = [".", "crates/audiorouter-core"]
@@ -56,3 +58,14 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Securit
 
 [patch.crates-io]
 cpal = { path = "vendor/cpal" }
+
+# Keep DSP and audio callbacks at the default release speed setting.
+[profile.release.package.audiorouter-dashboard]
+opt-level = "z"
+codegen-units = 1
+
+[profile.release.package.audiorouter]
+codegen-units = 1
+
+[profile.release.package.audiorouter-core]
+codegen-units = 1

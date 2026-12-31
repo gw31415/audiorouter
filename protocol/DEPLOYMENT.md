@@ -68,7 +68,11 @@ stage="$(mktemp -d)/AudioRouter"
 scripts/stage-cask.sh "$stage"
 ```
 
-The stage signs the nested CLI as `audiorouter` and
+The CLI resolves its own location through Homebrew symlinks and uses
+`execv` to enter the single Rust executable inside AudioRouterMenu.app.
+The helper owns the denoiser library. Only a graphical daemon attaches a
+status item. Headless sessions and ordinary commands use the same executable.
+The stage signs the small CLI launcher as `audiorouter` and
 `AudioRouter.app/Contents/Helpers/AudioRouterMenu.app` as
 `dev.amas.audiorouter.menu` before sealing the dashboard. Both receive
 the audio-input entitlement. In a normal bundled GUI session the menu

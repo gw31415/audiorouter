@@ -74,90 +74,7 @@ static GATE: AtomicUsize = AtomicUsize::new(OPEN);
 pub fn blocked() -> bool {
     PANIC.blocked() || GATE.load(Ordering::Acquire) != OPEN
 }
-const METHODS: &[&str] = &[
-    "status",
-    "startup.get",
-    "doctor",
-    "capabilities",
-    "composite.inspect",
-    "composite.validate",
-    "instance.set",
-    "instance.reset",
-    "publication.bind",
-    "schema",
-    "service.status",
-    "provider.ui_status",
-    "provider.open_ui",
-    "service.stop",
-    "engine.pause",
-    "engine.resume",
-    "engine.show",
-    "engine.set",
-    "panic",
-    "panic.clear",
-    "mic.mute",
-    "mic.unmute",
-    "device.list",
-    "device.show",
-    "graph.get",
-    "graph.show",
-    "graph.export",
-    "graph.validate",
-    "graph.apply",
-    "route.list",
-    "route.show",
-    "route.explain",
-    "route.set",
-    "route.add",
-    "route.remove",
-    "draft.show",
-    "draft.discard",
-    "draft.apply",
-    "route.draft_add",
-    "meter.get",
-    "meter.reset",
-    "metrics",
-    "logs",
-    "events",
-    "processor.get",
-    "processor.open_ui",
-    "provider.status",
-    "provider.control_status",
-    "provider.control_set",
-    "provider.control_handoff",
-    "provider.control_reset",
-    "provider.control_save",
-    "provider.list",
-    "provider.refresh",
-    "provider.inspect",
-    "provider.panel",
-    "provider.put",
-    "provider.create",
-    "provider.update",
-    "provider.remove",
-    "provider.rename",
-    "provider.stop",
-    "driver.status",
-    "virtual.show",
-    "virtual.publish",
-    "virtual.plan",
-    "virtual.rate",
-    "virtual.list",
-    "virtual.create",
-    "virtual.remove",
-    "virtual.disconnect",
-    "device.publish",
-    "virtual.update",
-    "plan.show",
-    "plan.apply",
-    "batch",
-    "operation.wait",
-    "operation.get",
-    "config.use",
-];
-pub fn operations() -> Vec<&'static str> {
-    METHODS.iter().chain(policy::OPS).copied().collect()
-}
+pub use audiorouter::operations;
 fn describe(op: &str) -> Value {
     let args = match op {
         "composite.inspect" => "id:string revision:integer",
@@ -2822,7 +2739,7 @@ impl Controller {
                     } else {
                         self.last_meter = Some(Instant::now());
                         bank.enable();
-                        for (key, s) in bank.logical_levels(a["detail"] == true) {
+                        for (key, s) in bank.logical_levels() {
                             meters.push(json!({"id":format!("{}:{}",key.alias,key.channel),"alias":key.alias,"channel":key.channel,"side":if key.input {"input"}else{"output"},"peak":s.peak,"rms":s.rms,"clipped":s.clipped,"peak_hold":s.peak_hold}))
                         }
                     }

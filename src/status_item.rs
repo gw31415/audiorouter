@@ -1,5 +1,5 @@
 //! The GUI resident keeps the existing Dimble identity and owns the engine.
-//! CLI and LaunchAgent entry points exec it without leaving a supervisor.
+//! The packaged CLI launcher has already entered this executable.
 use objc2::{MainThreadOnly, define_class, msg_send, rc::Retained, runtime::ProtocolObject};
 use objc2_app_kit::{
     NSApplication, NSApplicationActivationPolicy, NSImage, NSSquareStatusItemLength, NSStatusBar,
@@ -19,16 +19,6 @@ unsafe extern "C" {
 #[link(name = "CoreFoundation", kind = "framework")]
 unsafe extern "C" {
     fn CFRelease(obj: *const c_void);
-}
-fn packaged(path: &Path) -> bool {
-    path.parent().is_some_and(|dir| {
-        dir.ends_with("Contents/MacOS")
-            && dir
-                .parent()
-                .and_then(Path::parent)
-                .and_then(Path::extension)
-                .is_some_and(|ext| ext == "app")
-    })
 }
 fn graphical() -> bool {
     if [
@@ -56,25 +46,8 @@ fn graphical() -> bool {
 
 const HELPER: &str = "Helpers/AudioRouterMenu.app/Contents/MacOS/AudioRouterMenu";
 
-fn menu_path(daemon: &Path) -> Option<std::path::PathBuf> {
-    (packaged(daemon) && !daemon.ends_with(HELPER))
-        .then(|| daemon.parent().unwrap().parent().unwrap().join(HELPER))
-}
-
 pub fn enter_resident() -> anyhow::Result<bool> {
-    let exe = std::env::current_exe()?.canonicalize()?;
-    if !packaged(&exe) || !graphical() {
-        return Ok(false);
-    }
-    enter_gui(&exe)
-}
-
-fn enter_gui(exe: &Path) -> anyhow::Result<bool> {
-    use std::os::unix::process::CommandExt;
-    if let Some(menu) = menu_path(exe) {
-        return Err(std::process::Command::new(menu).arg("daemon").exec().into());
-    }
-    Ok(exe.ends_with(HELPER))
+    Ok(std::env::current_exe()?.canonicalize()?.ends_with(HELPER) && graphical())
 }
 
 pub fn cli_path(exe: &Path) -> std::path::PathBuf {
@@ -234,41 +207,6 @@ fn quit() {
 mod tests {
     use super::*;
     #[test]
-    fn gui_exec_keeps_pid_and_passes_daemon_argument() {
-        use std::os::unix::fs::PermissionsExt;
-        use std::process::{Command, Stdio};
-        // Run exec in a separate test process against a stub. No AppKit or
-        // real service instance is started, even inside a GUI login session.
-        const STUB: &str = "AUDIOROUTER_TEST_RESIDENT_STUB";
-        if let Some(exe) = std::env::var_os(STUB) {
-            panic!("exec returned: {:?}", enter_gui(Path::new(&exe)));
-        }
-        let tmp = tempfile::tempdir().unwrap();
-        let exe = tmp
-            .path()
-            .join("Audio Router.app/Contents/MacOS/audiorouter");
-        let helper = menu_path(&exe).unwrap();
-        assert!(enter_gui(&helper).unwrap());
-        std::fs::create_dir_all(helper.parent().unwrap()).unwrap();
-        std::fs::write(&helper, "#!/bin/sh\necho RESIDENT=$$,$#,$1\n").unwrap();
-        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let child = Command::new(std::env::current_exe().unwrap())
-            .arg("status_item::tests::gui_exec_keeps_pid_and_passes_daemon_argument")
-            .arg("--exact")
-            .env(STUB, exe)
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let pid = child.id();
-        let out = child.wait_with_output().unwrap();
-        assert!(out.status.success(), "{out:?}");
-        assert!(
-            String::from_utf8_lossy(&out.stdout).contains(&format!("RESIDENT={pid},1,daemon")),
-            "{out:?}"
-        );
-    }
-
-    #[test]
     fn quit_only_contacts_an_existing_dashboard() {
         let dir = tempfile::tempdir().unwrap();
         assert!(close_dashboard(dir.path()).is_err());
@@ -288,25 +226,12 @@ mod tests {
         }
     }
     #[test]
-    fn only_bundled_daemon_has_a_menu_item() {
-        assert!(packaged(Path::new(
-            "/Users/A/Applications/AudioRouter.app/Contents/MacOS/audiorouter"
-        )));
-        assert_eq!(
-            menu_path(Path::new(
-                "/Applications/AudioRouter.app/Contents/MacOS/audiorouter"
-            ))
-            .unwrap(),
-            Path::new("/Applications/AudioRouter.app/Contents").join(HELPER)
-        );
-        let cli = Path::new("/Applications/Audio Router.app/Contents/MacOS/audiorouter");
-        let menu = menu_path(cli).unwrap();
-        assert!(menu_path(&menu).is_none());
-        assert_eq!(cli_path(&menu), cli);
-        assert_eq!(cli_path(cli), cli);
-        assert!(menu_path(Path::new("/opt/bin/audiorouter")).is_none());
-        assert!(!packaged(Path::new(
-            "/tmp/nobundle/Contents/MacOS/audiorouter"
-        )));
+    fn only_menu_resolves_to_outer_cli() {
+        let contents = Path::new("/Applications/Audio Router.app/Contents");
+        let cli = contents.join("MacOS/audiorouter");
+        assert_eq!(cli_path(&contents.join(HELPER)), cli);
+        assert_eq!(cli_path(&cli), cli);
+        let plain = Path::new("/opt/bin/audiorouter");
+        assert_eq!(cli_path(plain), plain);
     }
 }

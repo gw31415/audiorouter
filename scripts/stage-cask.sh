@@ -16,7 +16,7 @@ case "${2:-}" in
     *) exit 2 ;;
 esac
 mkdir -p "$stage/completions"
-CODE_SIGN_IDENTITY="$identity" scripts/stage-macos.sh target/release "$stage"
+CODE_SIGN_IDENTITY="$identity" scripts/stage-macos.sh "${CARGO_TARGET_DIR:-target}/release" "$stage"
 cp LICENSE "$stage/"
 test "$("$stage/audiorouter" --version)" = "audiorouter $version"
 for shell in bash fish zsh; do
@@ -25,7 +25,8 @@ done
 # Sign the CLI and menu helper separately before sealing the outer app.
 daemon="$stage/AudioRouter.app/Contents/MacOS/audiorouter"
 menu="$stage/AudioRouter.app/Contents/Helpers/AudioRouterMenu.app"
-cmp "$daemon" "$menu/Contents/MacOS/AudioRouterMenu"
+test -f "$menu/Contents/Frameworks/libspecbleach.dylib"
+test ! -e "$stage/AudioRouter.app/Contents/Frameworks/libspecbleach.dylib"
 test "$(plutil -extract LSUIElement raw "$menu/Contents/Info.plist")" = true
 test "$(plutil -extract CFBundleExecutable raw "$menu/Contents/Info.plist")" = AudioRouterMenu
 test -s "$menu/Contents/Resources/AppIcon.icns"
@@ -49,3 +50,5 @@ test "$("$menu/Contents/MacOS/AudioRouterMenu" --version)" = "audiorouter $versi
 codesign --display --xml --entitlements - "$daemon" > "$temp/daemon-entitlements.plist"
 test "$(/usr/libexec/PlistBuddy -c 'Print :com.apple.security.device.audio-input' "$temp/daemon-entitlements.plist")" = true
 codesign --verify --strict -R='anchor apple generic and certificate leaf[subject.OU] = "P5X9736J6B" and identifier "audiorouter"' "$daemon"
+# Exercise the installed link after sealing the enclosing app.
+test "$("$stage/audiorouter" --version)" = "audiorouter $version"

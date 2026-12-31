@@ -11,6 +11,8 @@ pub mod native_menu;
 pub use audiorouter_core::composite;
 pub mod device;
 pub mod library;
+mod operations;
+pub use operations::operations;
 pub mod policy;
 pub mod virtual_config;
 pub const LIMIT: u64 = 4 * 1024 * 1024;

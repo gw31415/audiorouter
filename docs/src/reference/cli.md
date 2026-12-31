@@ -4,6 +4,11 @@
 starting one. Use `--help`, `capabilities --json` and `schema --json`
 for discovery. The schema lists local commands separately from daemon methods.
 
+The Rust service defaults to warning-level logs. Set `RUST_LOG` to a level
+or a comma-separated list of target prefixes and levels, for example
+`RUST_LOG=warn,audiorouter=debug`. Regular expressions and span field
+filters are no longer supported.
+
 ## Read and inspect
 
 ```sh

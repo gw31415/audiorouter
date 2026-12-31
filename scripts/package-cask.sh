@@ -22,5 +22,6 @@ codesign --verify --deep --strict --all-architectures "$expanded/AudioRouter.app
 xcrun notarytool submit "$zip" --keychain-profile "$profile" --wait --output-format plist > "$temp/notary.plist"
 plutil -p "$temp/notary.plist"
 test "$(plutil -extract status raw "$temp/notary.plist")" = Accepted
-mv "$zip" target/
-shasum -a 256 "target/AudioRouter-macos-arm64.zip"
+out="${CARGO_TARGET_DIR:-target}/AudioRouter-macos-arm64.zip"
+mv "$zip" "$out"
+shasum -a 256 "$out"

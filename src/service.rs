@@ -122,7 +122,10 @@ fn register(on: bool) -> Result<()> {
         std::env::var_os("AUDIOROUTER_HOME").is_none(),
         "login registration requires the standard state directory"
     );
-    let exe = std::env::current_exe()?.to_string_lossy().into_owned();
+    let exe = std::env::current_exe()?;
+    #[cfg(target_os = "macos")]
+    let exe = crate::status_item::cli_path(&exe);
+    let exe = exe.to_string_lossy().into_owned();
     #[cfg(unix)]
     {
         let path = registration()?;

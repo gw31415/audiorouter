@@ -1,6 +1,7 @@
 #!/bin/sh
 # Assemble a development app from existing binaries.
 set -eu
+export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-15.0}"
 root=$(CDPATH="" cd "$(dirname "$0")/.." && pwd)
 if [ "$#" -gt 2 ]; then
     echo "usage: $0 [binary-directory [output.app]]" >&2
@@ -29,19 +30,24 @@ mkdir "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp "$root/assets/AppIcon.icns" "$app/Contents/Resources/"
 cp "$root/vendor/clap/LICENSE" "$app/Contents/Resources/CLAP-LICENSE.txt"
-cp "$bin/audiorouter" "$bin/audiorouter-dashboard" "$app/Contents/MacOS/"
+xcrun clang -Os -Wall -Wextra -Werror "$root/scripts/cli-macos.c" -o "$app/Contents/MacOS/audiorouter"
+# Strip only staged copies. Keep local binaries intact for profiling.
+stage_rust() {
+    xcrun strip -x -o "$2" "$1"
+    codesign --force --sign - "$2"
+}
+stage_rust "$bin/audiorouter-dashboard" "$app/Contents/MacOS/audiorouter-dashboard"
 # The GUI resident runs both AppKit and the service under the existing menu identity.
 menu="$app/Contents/Helpers/AudioRouterMenu.app"
 mkdir -p "$menu/Contents/MacOS" "$menu/Contents/Resources"
-cp "$bin/audiorouter" "$menu/Contents/MacOS/AudioRouterMenu"
+stage_rust "$bin/audiorouter" "$menu/Contents/MacOS/AudioRouterMenu"
 cp "$root/assets/AppIcon.icns" "$menu/Contents/Resources/"
-mkdir -p "$app/Contents/Frameworks" "$menu/Contents/Frameworks"
-dylib="$app/Contents/Frameworks/libspecbleach.dylib"
+mkdir -p "$menu/Contents/Frameworks"
+dylib="$menu/Contents/Frameworks/libspecbleach.dylib"
 sh "$root/scripts/build-denoise.sh" "$dylib"
 timestamp=--timestamp=none
 if [ "${AUDIOROUTER_NO_TIMESTAMP:-1}" = 0 ]; then timestamp=--timestamp; fi
 codesign --force --options runtime "$timestamp" --sign "${CODE_SIGN_IDENTITY:--}" "$dylib"
-cp "$dylib" "$menu/Contents/Frameworks/"
 cp "$root/vendor/libspecbleach/LICENSE" "$app/Contents/Resources/libspecbleach-LICENSE.txt"
 cp "$root/vendor/libspecbleach/thirdparty/pffft/LICENSE.txt" "$app/Contents/Resources/pffft-LICENSE.txt"
 cat > "$menu/Contents/Info.plist" <<PLIST

@@ -50,7 +50,7 @@ impl Stream {
 
 use crate::error::AppError;
 use crate::meter::MeterBank;
-use crate::mixer::{PeakLimiter, mix_route_interleaved};
+use crate::mixer::{PeakLimiter, render_route};
 use crate::validate::ValidatedConfig;
 
 #[cfg(target_os = "macos")]
@@ -517,9 +517,6 @@ impl AudioEngine {
         }
         let signals = Arc::new(meters.signals());
         let meters = Arc::new(meters);
-        for (_, meter) in &meters.meters {
-            meter.set_sample_rate(plan.config.engine.sample_rate);
-        }
         let requested = plan.config.engine.buffer_size;
         let mut inputs = Changes::new();
         let mut outputs = Changes::new();
@@ -1760,27 +1757,20 @@ impl OutputState {
                     break;
                 }
                 let (out, rest) = dst.split_at_mut(frames * self.channels);
-                if initialized {
-                    mix_route_interleaved(
-                        &src[..frames * route.channels],
-                        route.channels,
-                        out,
-                        self.channels,
-                        &meta.from_channels,
-                        &meta.to_channels,
-                        meta.gain,
-                    );
+                let render = if initialized {
+                    render_route::<true>
                 } else {
-                    crate::mixer::write_route_interleaved(
-                        &src[..frames * route.channels],
-                        route.channels,
-                        out,
-                        self.channels,
-                        &meta.from_channels,
-                        &meta.to_channels,
-                        meta.gain,
-                    );
-                }
+                    render_route::<false>
+                };
+                render(
+                    &src[..frames * route.channels],
+                    route.channels,
+                    out,
+                    self.channels,
+                    &meta.from_channels,
+                    &meta.to_channels,
+                    meta.gain,
+                );
                 dst = rest;
             }
             if !initialized {

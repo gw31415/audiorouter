@@ -1,5 +1,6 @@
 #!/bin/sh
 set -eu
+export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-15.0}"
 cd "$(dirname "$0")/.."
 lib=vendor/libspecbleach
 pffft=$lib/thirdparty/pffft

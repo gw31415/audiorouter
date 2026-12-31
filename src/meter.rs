@@ -1,48 +1,17 @@
-//! Real-time audio level metering and waveform history.
-//!
-//! All structures here use atomic operations and lock-free ring buffers so
-//! they are safe to update from inside the real-time audio callback without
-//! any allocation or blocking. The TUI thread reads snapshots periodically.
-
+//! Atomic channel levels and stream progress. No audio samples are retained.
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-/// Number of samples to retain for the waveform scroll-back display.
-const WAVEFORM_LEN: usize = 120;
-
-/// Number of logarithmic frequency bands for the spectrum display.
-pub const NUM_BANDS: usize = 16;
-
-/// Centre frequencies (Hz) for each band — covering ~60 Hz to ~16 kHz.
-pub const BAND_FREQS: [f32; NUM_BANDS] = [
-    60.0, 80.0, 120.0, 170.0, 250.0, 350.0, 500.0, 700.0, 1000.0, 1400.0, 2000.0, 3000.0, 4000.0,
-    6000.0, 9000.0, 13000.0,
-];
-
-/// Each stream owns its own history, even for a full-duplex device alias.
-/// Slots are allocated only during stream setup, never on the callback.
+/// Two writers can overlap during stream replacement.
+#[derive(Default)]
 pub struct ChannelMeter {
-    slots: [std::sync::OnceLock<History>; 2],
-    sample_rate: AtomicUsize,
+    slots: [History; 2],
 }
 
 impl ChannelMeter {
-    fn new() -> Self {
-        Self {
-            slots: Default::default(),
-            sample_rate: AtomicUsize::new(48000),
-        }
-    }
-
-    pub fn set_sample_rate(&self, sr: u32) {
-        self.sample_rate.store(sr as usize, Ordering::Relaxed);
-    }
-
-    fn claim(self: &Arc<Self>, spectrum: bool) -> Option<Writer> {
-        for (index, slot) in self.slots.iter().enumerate() {
-            let history = slot.get_or_init(|| History::new(spectrum));
+    fn claim(self: &Arc<Self>) -> Option<Writer> {
+        for (index, history) in self.slots.iter().enumerate() {
             if !history.busy.swap(true, Ordering::Acquire) {
-                history.end.store(0, Ordering::Relaxed);
                 history.cursor.store(0, Ordering::Relaxed);
                 history.complete.store(0, Ordering::Relaxed);
                 history.last_seen.store(0, Ordering::Relaxed);
@@ -57,58 +26,37 @@ impl ChannelMeter {
         None
     }
 
-    fn histories(&self) -> impl Iterator<Item = &History> {
-        self.slots.iter().filter_map(|slot| slot.get())
-    }
-
-    fn active(&self, level: impl Fn(&History) -> usize) -> Option<&History> {
-        self.histories()
+    fn active(&self) -> Option<&History> {
+        self.slots
+            .iter()
             .filter(|h| h.busy.load(Ordering::Relaxed))
             // Prefer a direction still delivering audio if its peer has stalled.
             .map(|h| {
                 let cursor = h.cursor.load(Ordering::Acquire);
                 let fresh = h.last_seen.swap(cursor, Ordering::Relaxed) != cursor;
-                ((fresh, level(h)), h)
+                ((fresh, h.rms.load(Ordering::Relaxed)), h)
             })
             .max_by_key(|(key, _)| *key)
             .map(|(_, h)| h)
     }
 
-    #[cfg(test)]
     pub fn snapshot(&self) -> MeterSnapshot {
-        self.read(true)
-    }
-    pub fn read(&self, detail: bool) -> MeterSnapshot {
         let mut snap = MeterSnapshot::default();
-        for h in self.histories() {
+        for h in &self.slots {
             snap.clipped |= h.clipped.load(Ordering::Relaxed);
             snap.peak_hold = snap
                 .peak_hold
                 .max(fixed_to_lin(h.peak_hold.load(Ordering::Relaxed)));
         }
-        if let Some(h) = self.active(|h| h.rms.load(Ordering::Relaxed)) {
+        if let Some(h) = self.active() {
             snap.peak = h.peak();
             snap.rms = fixed_to_lin(h.rms.load(Ordering::Relaxed));
-            if !detail {
-                return snap;
-            }
-            let end = h.cursor.load(Ordering::Acquire);
-            snap.waveform = (end.saturating_sub(WAVEFORM_LEN)..end)
-                .map(|i| fixed_to_lin(h.waveform[i % WAVEFORM_LEN].load(Ordering::Relaxed)))
-                .collect();
-            if let Some(buffer) = &h.samples {
-                snap.bands = spectrum(
-                    buffer,
-                    h.end.load(Ordering::Acquire),
-                    self.sample_rate.load(Ordering::Relaxed),
-                );
-            }
         }
         snap
     }
 
     fn reset_peak(&self) {
-        for h in self.histories() {
+        for h in &self.slots {
             h.peak_hold.store(0, Ordering::Relaxed);
             h.clipped.store(false, Ordering::Relaxed);
         }
@@ -116,9 +64,6 @@ impl ChannelMeter {
 }
 
 const SCALE: usize = 1_000_000;
-const WINDOW: usize = 2048;
-const RING: usize = WINDOW * 2;
-
 #[derive(Default)]
 struct History {
     busy: AtomicBool,
@@ -129,20 +74,9 @@ struct History {
     cursor: AtomicUsize,
     last_seen: AtomicUsize,
     complete: AtomicUsize,
-    waveform: Vec<AtomicUsize>,
-    end: AtomicUsize,
-    samples: Option<Vec<AtomicU32>>,
 }
 
 impl History {
-    fn new(spectrum: bool) -> Self {
-        Self {
-            waveform: (0..WAVEFORM_LEN).map(|_| AtomicUsize::new(0)).collect(),
-            samples: spectrum.then(|| (0..RING).map(|_| AtomicU32::new(0)).collect()),
-            ..Default::default()
-        }
-    }
-
     fn peak(&self) -> f32 {
         if self.busy.load(Ordering::Relaxed) {
             fixed_to_lin(self.peak.load(Ordering::Relaxed))
@@ -151,20 +85,12 @@ impl History {
         }
     }
 
-    fn record<const CAPTURE: bool>(&self, samples: impl Iterator<Item = f32>, frames: usize) {
+    fn record(&self, samples: impl Iterator<Item = f32>, frames: usize) {
         let mut peak = 0f32;
         let mut energy = 0f32;
-        let mut end = self.end.load(Ordering::Relaxed);
         for s in samples {
             peak = peak.max(s.abs());
             energy += s * s;
-            if CAPTURE {
-                self.samples.as_ref().unwrap()[end % RING].store(s.to_bits(), Ordering::Relaxed);
-                end = end.wrapping_add(1);
-            }
-        }
-        if CAPTURE {
-            self.end.store(end, Ordering::Release);
         }
         self.rms.store(
             lin_to_fixed((energy / frames as f32).sqrt()),
@@ -179,7 +105,6 @@ impl History {
             self.peak_hold.store(fixed, Ordering::Relaxed);
         }
         let cursor = self.cursor.load(Ordering::Relaxed);
-        self.waveform[cursor % WAVEFORM_LEN].store(fixed, Ordering::Relaxed);
         self.cursor.store(cursor.wrapping_add(1), Ordering::Release);
     }
 }
@@ -191,7 +116,7 @@ struct Writer {
 
 impl Writer {
     fn history(&self) -> &History {
-        self.meter.slots[self.index].get().unwrap()
+        &self.meter.slots[self.index]
     }
 }
 
@@ -302,11 +227,11 @@ impl StreamMeters {
         input: bool,
     ) -> Self {
         let routed = (0..channels)
-            .filter_map(|i| Some((i, bank.get(alias, i + 1, input)?.claim(false)?)))
+            .filter_map(|i| Some((i, bank.get(alias, i + 1, input)?.claim()?)))
             .collect();
         let preferred = preferred.min(channels);
         let mono = if preferred > 0 {
-            bank.get(alias, 0, input).and_then(|m| m.claim(true))
+            bank.get(alias, 0, input).and_then(|m| m.claim())
         } else {
             None
         };
@@ -362,12 +287,12 @@ impl StreamMeters {
         for (index, writer) in &self.routed {
             writer
                 .history()
-                .record::<false>(frames.clone().map(|frame| frame[*index]), frames.len());
+                .record(frames.clone().map(|frame| frame[*index]), frames.len());
         }
         if let Some(writer) = &self.mono {
             let gain = 1. / self.preferred as f32;
             let count = frames.len();
-            writer.history().record::<true>(
+            writer.history().record(
                 frames.map(|frame| frame[..self.preferred].iter().sum::<f32>() * gain),
                 count,
             );
@@ -386,45 +311,13 @@ impl StreamMeters {
     }
 }
 
-// Read a trailing window with an extra window of slack for concurrent writes.
-// Hann coherent gain normalizes full-scale sine amplitude independently of block size.
-fn spectrum(buffer: &[AtomicU32], end: usize, sr: usize) -> [f32; NUM_BANDS] {
-    let mut bands = [0.; NUM_BANDS];
-    let n = WINDOW.min(end);
-    if n < 8 {
-        return bands;
-    }
-    let mut signal = [0.; WINDOW];
-    for (i, s) in signal[..n].iter_mut().enumerate() {
-        let sample = f32::from_bits(buffer[(end - n + i) % RING].load(Ordering::Relaxed));
-        *s = sample as f64 * (0.5 - 0.5 * (std::f64::consts::TAU * i as f64 / n as f64).cos());
-    }
-    for (band, freq) in bands.iter_mut().zip(BAND_FREQS) {
-        if freq * 2. >= sr as f32 {
-            break;
-        }
-        let coeff = 2. * (std::f64::consts::TAU * freq as f64 / sr as f64).cos();
-        let (mut a, mut b) = (0., 0.);
-        for &s in &signal[..n] {
-            (a, b) = (s + coeff * a - b, a);
-        }
-        let power = (a * a + b * b - coeff * a * b).max(0.) * 16. / (n * n) as f64;
-        *band = (1. + power.log10() / 6.).clamp(0., 1.) as f32;
-    }
-    bands
-}
-
 /// A read-only snapshot of meter state, safe to use off the audio thread.
 #[derive(Debug, Clone, Default)]
-#[allow(dead_code)]
 pub struct MeterSnapshot {
     pub rms: f32,
     pub peak: f32,
     pub peak_hold: f32,
     pub clipped: bool,
-    pub waveform: Vec<f32>,
-    /// Per-band normalised magnitudes [0.0–1.0], NUM_BANDS entries.
-    pub bands: [f32; NUM_BANDS],
 }
 
 /// Convert linear gain [0.0, ∞) to fixed-point usize.
@@ -468,14 +361,11 @@ pub struct MeterBank {
 }
 
 impl MeterBank {
-    pub fn logical_levels(
-        &self,
-        detail: bool,
-    ) -> std::collections::BTreeMap<MeterKey, MeterSnapshot> {
+    // for_plan already stores meters in key order.
+    pub fn logical_levels(&self) -> impl Iterator<Item = (&MeterKey, MeterSnapshot)> {
         self.meters
             .iter()
-            .map(|(key, meter)| (key.clone(), meter.read(detail)))
-            .collect()
+            .map(|(key, meter)| (key, meter.snapshot()))
     }
 
     pub fn monitor_label(&self) -> &'static str {
@@ -603,7 +493,7 @@ impl MeterBank {
         self.meters
             .iter()
             .filter(|(key, _)| key.channel == 0)
-            .flat_map(|(_, m)| m.histories())
+            .flat_map(|(_, m)| &m.slots)
             .filter(|h| h.busy.load(Ordering::Acquire))
             .map(|h| h.complete.load(Ordering::Acquire))
             .collect()
@@ -656,7 +546,7 @@ impl MeterBank {
 
         let meters = keys
             .into_keys()
-            .map(|k| (k, Arc::new(ChannelMeter::new())))
+            .map(|k| (k, Arc::new(ChannelMeter::default())))
             .collect();
 
         Self {
@@ -686,9 +576,7 @@ impl MeterBank {
 mod tests {
     use super::*;
     fn update(writer: &Writer, data: &[f32]) {
-        writer
-            .history()
-            .record::<false>(data.iter().copied(), data.len());
+        writer.history().record(data.iter().copied(), data.len());
     }
 
     #[test]
@@ -705,8 +593,8 @@ mod tests {
 
     #[test]
     fn silence_produces_zero() {
-        let m = Arc::new(ChannelMeter::new());
-        let writer = m.claim(false).unwrap();
+        let m = Arc::new(ChannelMeter::default());
+        let writer = m.claim().unwrap();
         update(&writer, &[0.0; 256]);
         let s = m.snapshot();
         assert!(s.rms < 0.001);
@@ -715,8 +603,8 @@ mod tests {
 
     #[test]
     fn full_scale_produces_unity() {
-        let m = Arc::new(ChannelMeter::new());
-        let writer = m.claim(false).unwrap();
+        let m = Arc::new(ChannelMeter::default());
+        let writer = m.claim().unwrap();
         update(&writer, &[1.0; 256]);
         let s = m.snapshot();
         assert!((s.peak - 1.0).abs() < 0.002);
@@ -725,30 +613,27 @@ mod tests {
 
     #[test]
     fn clip_detected() {
-        let m = Arc::new(ChannelMeter::new());
-        let writer = m.claim(false).unwrap();
+        let m = Arc::new(ChannelMeter::default());
+        let writer = m.claim().unwrap();
         update(&writer, &[1.5, -1.2, 0.5]);
         let s = m.snapshot();
         assert!(s.clipped);
     }
 
     #[test]
-    fn waveform_is_populated() {
-        let m = Arc::new(ChannelMeter::new());
-        let writer = m.claim(false).unwrap();
-        // Push enough samples to fill waveform.
-        let samples: Vec<f32> = (0..512).map(|i| (i as f32 * 0.01).sin()).collect();
-        update(&writer, &samples);
+    fn successive_blocks_replace_levels_but_hold_the_peak() {
+        let m = Arc::new(ChannelMeter::default());
+        let writer = m.claim().unwrap();
+        update(&writer, &[0.75; 128]);
+        update(&writer, &[0.25; 32]);
         let s = m.snapshot();
-        assert!(!s.waveform.is_empty());
-        // At least some non-zero values.
-        assert!(s.waveform.iter().any(|&v| v > 0.0));
+        assert_eq!((s.peak, s.rms, s.peak_hold), (0.25, 0.25, 0.75));
     }
 
     #[test]
     fn reset_clears_clip() {
-        let m = Arc::new(ChannelMeter::new());
-        let writer = m.claim(false).unwrap();
+        let m = Arc::new(ChannelMeter::default());
+        let writer = m.claim().unwrap();
         update(&writer, &[1.5]);
         assert!(m.snapshot().clipped);
         m.reset_peak();
@@ -791,7 +676,7 @@ mod tests {
         let mut bank = MeterBank::empty();
         bank.meters.push((
             MeterKey::new("out", 0, false),
-            Arc::new(ChannelMeter::new()),
+            Arc::new(ChannelMeter::default()),
         ));
         let mut stream = StreamMeters::new(&bank, "out", 1, 1, false);
         bank.enable();
@@ -809,7 +694,7 @@ mod tests {
             for input in [true, false] {
                 bank.meters.push((
                     MeterKey::new("dev", i, input),
-                    Arc::new(ChannelMeter::new()),
+                    Arc::new(ChannelMeter::default()),
                 ));
             }
         }
@@ -833,11 +718,9 @@ mod tests {
         }
         let snap = mono.snapshot();
         assert!(!snap.clipped);
-        assert!(snap.bands[8] > 0.99);
-        assert!(snap.bands[6] < 0.1);
+        assert!((snap.rms - std::f32::consts::FRAC_1_SQRT_2).abs() < 0.002);
         let routed = bank.get("dev", 2, true).unwrap().snapshot();
         assert!(routed.clipped);
-        assert_eq!(routed.bands, [0.; NUM_BANDS]);
         let mono = bank.get("dev", 0, false).unwrap();
         assert!(!bank.get("dev", 2, false).unwrap().snapshot().clipped);
         output.update(&[0.2, 0.4]);

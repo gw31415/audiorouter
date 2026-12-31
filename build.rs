@@ -1,4 +1,39 @@
+#[path = "src/operations.rs"]
+mod operations;
+
+// Build the command tree once. The daemon only needs a small decoder.
+fn completions() {
+    use clap::ValueEnum;
+    use clap_complete::Shell;
+    use std::{collections::BTreeMap, fs, path::PathBuf};
+    println!("cargo:rerun-if-changed=src/operations.rs");
+    let out = PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+    let mut groups = BTreeMap::<_, Vec<_>>::new();
+    for op in operations::operations() {
+        let (name, sub) = op.split_once('.').unwrap_or((op, ""));
+        let group = groups.entry(name).or_default();
+        if !sub.is_empty() {
+            group.push(clap::Command::new(sub));
+        }
+    }
+    let cmd = clap::Command::new("audiorouter").subcommands(
+        groups
+            .into_iter()
+            .map(|(name, subs)| clap::Command::new(name).subcommands(subs)),
+    );
+    for &shell in Shell::value_variants() {
+        let mut script = Vec::new();
+        clap_complete::generate(shell, &mut cmd.clone(), "audiorouter", &mut script);
+        fs::write(
+            out.join(shell.to_string()),
+            miniz_oxide::deflate::compress_to_vec(&script, 6),
+        )
+        .unwrap();
+    }
+}
+
 fn main() {
+    completions();
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
         for input in [
             "src/denoise.c",

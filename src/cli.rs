@@ -64,7 +64,7 @@ fn parse(tokens: Vec<String>) -> Result<Value> {
             | "--overwrite" | "--all" => args[w[2..].replace('-', "_")] = json!(true),
             "--inventory" => args["inventory"] = serde_json::from_str(&input(&next()?)?)?,
             "--name" | "--uid" => args[&w[2..]] = json!(next()?),
-            "--bundle-ids" | "--gain-db" | "--mute" => {
+            "--bundle-ids" | "--mute" => {
                 args[w[2..].replace('-', "_")] = serde_json::from_str(&next()?)?
             }
             "--format"
@@ -258,30 +258,17 @@ pub fn run(tokens: Vec<String>) -> Result<Value> {
         "tui" => return crate::tui::run(),
         "schema" | "capabilities" => return Ok(success(crate::daemon::schema())),
         "completions" => {
-            let mut cmd = clap::Command::new("audiorouter");
-            let mut groups = std::collections::BTreeMap::new();
-            for op in crate::daemon::operations() {
-                let (name, sub) = op.split_once('.').unwrap_or((op, ""));
-                let group = groups
-                    .entry(name)
-                    .or_insert_with(|| clap::Command::new(name));
-                if !sub.is_empty() {
-                    *group = group.clone().subcommand(clap::Command::new(sub))
-                }
-            }
-            for g in groups.into_values() {
-                cmd = cmd.subcommand(g)
-            }
-            clap_complete::generate(
-                msg["args"]["id"]
-                    .as_str()
-                    .unwrap_or("zsh")
-                    .parse::<clap_complete::Shell>()
-                    .map_err(anyhow::Error::msg)?,
-                &mut cmd,
-                "audiorouter",
-                &mut io::stdout(),
-            );
+            let compressed: &[u8] = match msg["args"]["id"].as_str().unwrap_or("zsh") {
+                "bash" => include_bytes!(concat!(env!("OUT_DIR"), "/bash")),
+                "elvish" => include_bytes!(concat!(env!("OUT_DIR"), "/elvish")),
+                "fish" => include_bytes!(concat!(env!("OUT_DIR"), "/fish")),
+                "powershell" => include_bytes!(concat!(env!("OUT_DIR"), "/powershell")),
+                "zsh" => include_bytes!(concat!(env!("OUT_DIR"), "/zsh")),
+                other => bail!("invalid variant: {other}"),
+            };
+            let script = miniz_oxide::inflate::decompress_to_vec(compressed)
+                .map_err(|_| anyhow::anyhow!("invalid embedded completion script"))?;
+            io::stdout().write_all(&script)?;
             return Ok(Value::Null);
         }
         "events" | "meter.watch" | "device.watch" | "preset.watch" | "view.watch" => {

@@ -119,10 +119,10 @@ impl PeakLimiter {
     }
 }
 
-/// Initialize a fresh output block, including every unmapped channel and tail.
-/// Common first routes write each destination once without a pre-clear or read.
-#[inline]
-pub fn write_route_interleaved(
+/// Mix one interleaved route using 1-based channel pairs. The first route
+/// initializes all destinations, including unmapped channels and partial tails.
+/// Later routes add to complete frames only. Specialize both paths at compile time.
+pub fn render_route<const ADD: bool>(
     input: &[f32],
     input_channels: usize,
     output: &mut [f32],
@@ -131,89 +131,61 @@ pub fn write_route_interleaved(
     to: &[usize],
     gain: f32,
 ) {
-    if gain == 0. || !gain.is_finite() {
-        output.fill(0.);
+    if gain == 0. || !gain.is_finite() || input_channels == 0 || output_channels == 0 {
+        if !ADD {
+            output.fill(0.);
+        }
         return;
     }
     let scale = |x: f32| if x.is_finite() { x * gain } else { 0. };
-    match (input_channels, output_channels, from, to) {
-        (1, 1, [1], [1]) | (2, 2, [1, 2], [1, 2]) => {
-            let n = input.len().min(output.len()) / input_channels * input_channels;
-            for (dst, &src) in output[..n].iter_mut().zip(&input[..n]) {
-                *dst = scale(src);
-            }
+    let store = |dst: &mut f32, sample| {
+        if ADD {
+            *dst += sample;
+        } else {
+            *dst = sample;
+        }
+    };
+    if matches!(
+        (input_channels, output_channels, from, to),
+        (1, 2, [1, 1], [1, 2] | [2, 1])
+    ) {
+        let frames = input.len().min(output.len() / 2);
+        let (stereo, tail) = output.split_at_mut(2 * frames);
+        for (&src, frame) in input.iter().zip(stereo.chunks_exact_mut(2)) {
+            let sample = scale(src);
+            store(&mut frame[0], sample);
+            store(&mut frame[1], sample);
+        }
+        if !ADD {
+            tail.fill(0.);
+        }
+        return;
+    }
+    let n = input.len().min(output.len());
+    let contiguous = match (input_channels, output_channels, from, to) {
+        (1, 1, [1], [1]) => Some(n),
+        (2, 2, [1, 2], [1, 2]) => Some(n & !1),
+        (a, b, src, dst) if a == b && src == dst && src.iter().copied().eq(1..=a) => {
+            Some(n - n % a)
+        }
+        _ => None,
+    };
+    if let Some(n) = contiguous {
+        for (dst, &src) in output[..n].iter_mut().zip(&input[..n]) {
+            store(dst, scale(src));
+        }
+        if !ADD {
             output[n..].fill(0.);
         }
-        (1, 2, [1, 1], [1, 2] | [2, 1]) => {
-            let n = input.len().min(output.len() / 2);
-            for (dst, &src) in output[..2 * n].chunks_exact_mut(2).zip(&input[..n]) {
-                dst.fill(scale(src));
-            }
-            output[2 * n..].fill(0.);
-        }
-        _ => {
-            output.fill(0.);
-            mix_route_interleaved(
-                input,
-                input_channels,
-                output,
-                output_channels,
-                from,
-                to,
-                gain,
-            );
-        }
-    }
-}
-
-/// Mix (add) a single route's audio from an interleaved input buffer into an
-/// interleaved output buffer.
-///
-/// # Arguments
-///
-/// * `input` — interleaved input samples.
-/// * `input_channels` — physical channel count of the input stream.
-/// * `output` — interleaved output buffer (cleared to silence by the caller
-///   before the first route).
-/// * `output_channels` — physical channel count of the output stream.
-/// * `from_channels_1based` — source physical channels (1-based), parallel to
-///   `to_channels_1based`.
-/// * `to_channels_1based` — destination physical channels (1-based).
-/// * `gain` — linear gain (already converted from dB; 0.0 for muted routes).
-///
-/// Channel numbers are **1-based** physical indices. The frame count processed
-/// is the minimum of `input.len() / input_channels` and
-/// `output.len() / output_channels`.
-pub fn mix_route_interleaved(
-    input: &[f32],
-    input_channels: usize,
-    output: &mut [f32],
-    output_channels: usize,
-    from_channels_1based: &[usize],
-    to_channels_1based: &[usize],
-    gain: f32,
-) {
-    if gain == 0.0 || input_channels == 0 || output_channels == 0 {
         return;
     }
 
-    let frames = (input.len() / input_channels).min(output.len() / output_channels);
-    let input = &input[..frames * input_channels];
-    let output = &mut output[..frames * output_channels];
-
-    // Contiguous passthrough can use SIMD, including common mono and stereo routes.
-    if input_channels == output_channels
-        && from_channels_1based == to_channels_1based
-        && from_channels_1based.iter().copied().eq(1..=input_channels)
-    {
-        for (dst, src) in output.iter_mut().zip(input) {
-            *dst += if src.is_finite() { *src * gain } else { 0. };
-        }
-        return;
+    // Arbitrary maps can repeat a destination, even on the first route.
+    if !ADD {
+        output.fill(0.);
     }
-
     // Validate each pair once. An out-of-range index must never reach a later frame.
-    for (&from, &to) in from_channels_1based.iter().zip(to_channels_1based) {
+    for (&from, &to) in from.iter().zip(to) {
         if !(1..=input_channels).contains(&from) || !(1..=output_channels).contains(&to) {
             continue;
         }
@@ -241,22 +213,34 @@ mod tests {
             (1, 2, &[1, 1], &[1, 2]),
             (1, 2, &[1, 1], &[2, 1]),
             (2, 2, &[0, 3, 2, 1], &[1, 2, 1, 1]),
+            (3, 3, &[1, 2, 3], &[1, 2, 3]),
+            (1, 2, &[1, 1], &[1, 1]),
             (0, 2, &[], &[]),
         ] {
             for gain in [0., 0.5, 1.] {
                 for n in 0..=11 {
                     let mut out = [f32::NAN; 11];
                     let mut expected = [0.; 11];
-                    write_route_interleaved(&input, width, &mut out[..n], channels, from, to, gain);
-                    mix_route_interleaved(
-                        &input,
-                        width,
-                        &mut expected[..n],
-                        channels,
-                        from,
-                        to,
-                        gain,
-                    );
+                    render_route::<false>(&input, width, &mut out[..n], channels, from, to, gain);
+                    // Independent scalar reference for both specializations.
+                    if width > 0 {
+                        for (src, dst) in input
+                            .chunks_exact(width)
+                            .zip(expected[..n].chunks_exact_mut(channels))
+                        {
+                            for (&i, &j) in from.iter().zip(to) {
+                                if let (Some(&x), Some(y)) =
+                                    (src.get(i.wrapping_sub(1)), dst.get_mut(j.wrapping_sub(1)))
+                                    && x.is_finite()
+                                {
+                                    *y += x * gain;
+                                }
+                            }
+                        }
+                    }
+                    let mut added = [0.; 11];
+                    render_route::<true>(&input, width, &mut added[..n], channels, from, to, gain);
+                    assert_eq!(added, expected);
                     assert_eq!(&out[..n], &expected[..n]);
                 }
             }
@@ -264,9 +248,21 @@ mod tests {
     }
 
     #[test]
+    fn mono_add_preserves_other_routes_and_partial_frames() {
+        for to in [[1, 2], [2, 1]] {
+            let mut output = [1., 2., 3., 4., 5.];
+            for invalid in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+                render_route::<true>(&[1., 2.], 1, &mut output, 2, &[1, 1], &to, invalid);
+            }
+            render_route::<true>(&[0.5, f32::NAN, 4.], 1, &mut output, 2, &[1, 1], &to, 0.5);
+            assert_eq!(output, [1.25, 2.25, 3., 4., 5.]);
+        }
+    }
+
+    #[test]
     fn invalid_pairs_and_partial_frames_cannot_bleed_into_neighbors() {
         let mut output = [0.; 5];
-        mix_route_interleaved(
+        render_route::<true>(
             &[1., 2., 3., 4., 5.],
             2,
             &mut output,
@@ -282,8 +278,8 @@ mod tests {
     fn nonfinite_sources_do_not_poison_other_routes() {
         let mut output = [0.5; 4];
         let input = [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.25];
-        mix_route_interleaved(&input, 2, &mut output, 2, &[1, 2], &[1, 2], 1.);
-        mix_route_interleaved(&input, 2, &mut output, 2, &[2, 1], &[1, 2], 1.);
+        render_route::<true>(&input, 2, &mut output, 2, &[1, 2], &[1, 2], 1.);
+        render_route::<true>(&input, 2, &mut output, 2, &[2, 1], &[1, 2], 1.);
         assert_eq!(output, [0.5, 0.5, 0.75, 0.75]);
     }
 
@@ -451,7 +447,7 @@ mod tests {
         let input = vec![0.1f32, 0.2, 0.3, 0.4];
         let mut output = vec![0.0f32; 4];
 
-        mix_route_interleaved(
+        render_route::<true>(
             &input,
             2,           // input_channels
             &mut output, // output
@@ -470,7 +466,7 @@ mod tests {
         let input = vec![0.5f32, 0.7];
         let mut output = vec![0.0f32; 4]; // 2 frames * 2 channels
 
-        mix_route_interleaved(
+        render_route::<true>(
             &input,
             1, // input_channels
             &mut output,
@@ -496,9 +492,9 @@ mod tests {
         let mut output = vec![0.0f32; 4]; // 2 frames * 2 channels
 
         // Route A: stereo passthrough
-        mix_route_interleaved(&input_a, 1, &mut output, 2, &[1, 1], &[1, 2], 1.0);
+        render_route::<true>(&input_a, 1, &mut output, 2, &[1, 1], &[1, 2], 1.0);
         // Route B: add into same output
-        mix_route_interleaved(&input_b, 1, &mut output, 2, &[1, 1], &[1, 2], 1.0);
+        render_route::<true>(&input_b, 1, &mut output, 2, &[1, 1], &[1, 2], 1.0);
 
         // frame 0: ch1 = 0.3 + 0.1 = 0.4, ch2 = same
         // frame 1: ch1 = 0.4 + 0.2 = 0.6, ch2 = same
@@ -515,9 +511,9 @@ mod tests {
         let mut output_b = vec![0.0f32; 4];
 
         // Route to output A
-        mix_route_interleaved(&input, 2, &mut output_a, 2, &[1, 2], &[1, 2], 1.0);
+        render_route::<true>(&input, 2, &mut output_a, 2, &[1, 2], &[1, 2], 1.0);
         // Same route to output B (non-destructive: input unchanged)
-        mix_route_interleaved(&input, 2, &mut output_b, 2, &[1, 2], &[1, 2], 1.0);
+        render_route::<true>(&input, 2, &mut output_b, 2, &[1, 2], &[1, 2], 1.0);
 
         // Both outputs receive the same data
         assert_eq!(output_a, output_b);
@@ -530,7 +526,7 @@ mod tests {
         let mut output = vec![0.0f32; 4];
         let gain = db_to_linear(-6.0);
 
-        mix_route_interleaved(&input, 1, &mut output, 2, &[1, 1], &[1, 2], gain);
+        render_route::<true>(&input, 1, &mut output, 2, &[1, 1], &[1, 2], gain);
 
         // 0.5 * 0.5012 ≈ 0.2506
         assert!((output[0] - (0.5 * gain)).abs() < 1e-5);
@@ -542,7 +538,7 @@ mod tests {
         let input = vec![0.5f32, 0.5];
         let mut output = vec![0.0f32; 4];
 
-        mix_route_interleaved(&input, 1, &mut output, 2, &[1, 1], &[1, 2], 0.0);
+        render_route::<true>(&input, 1, &mut output, 2, &[1, 1], &[1, 2], 0.0);
 
         // All zeros — muted
         assert!(output.iter().all(|&x| x == 0.0));
@@ -557,7 +553,7 @@ mod tests {
         ];
         let mut output = vec![0.0f32; 4]; // 2ch output, 2 frames
 
-        mix_route_interleaved(
+        render_route::<true>(
             &input,
             4, // 4 input channels
             &mut output,
