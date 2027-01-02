@@ -135,6 +135,36 @@ fn check_change(
     check_adjustment(before, after)?;
     overlay::check_reconnection(original, candidate, inventory, before, after)
 }
+// Accept an external parameter edit only if the pending save already includes it.
+// Wiring, missing keys and divergent values still require explicit reconciliation.
+fn scene_includes_edits(base: &str, disk: &str, pending: &str) -> bool {
+    let (Ok(mut base), Ok(mut disk), Ok(pending)) = (
+        toml::from_str::<toml::Table>(base),
+        toml::from_str::<toml::Table>(disk),
+        toml::from_str::<toml::Table>(pending),
+    ) else {
+        return false;
+    };
+    let (
+        Some(toml::Value::Table(old)),
+        Some(toml::Value::Table(current)),
+        Some(toml::Value::Table(next)),
+    ) = (
+        base.remove("params"),
+        disk.remove("params"),
+        pending.get("params"),
+    )
+    else {
+        return false;
+    };
+    base == disk
+        && old.len() == current.len()
+        && current.iter().all(|(key, value)| {
+            old.get(key)
+                .is_some_and(|prior| prior == value || next.get(key) == Some(value))
+        })
+}
+
 fn scene_path(id: &str) -> Result<String> {
     Ok(format!("scenes/{}.toml", valid(id)?))
 }
@@ -1144,12 +1174,23 @@ impl Policy {
             }
             return Ok(next);
         }
+        let mut verified_scene = None;
         for target in delete
             .iter()
             .chain(staged.iter().filter(|x| x.2).map(|x| &x.0))
         {
             if let Some(original) = self.model.files.get(target) {
-                ensure!(files::read(root, target)? == *original, "disk conflict")
+                let disk = files::read(root, target)?;
+                if disk != *original {
+                    ensure!(
+                        op == "scene.save"
+                            && staged.as_ref().is_some_and(|(path, src, replace)| *replace
+                                && path == target
+                                && scene_includes_edits(original, &disk, src)),
+                        "disk conflict"
+                    );
+                    verified_scene = Some(files::hash(&disk));
+                }
             } else {
                 ensure!(!root.join(target).exists(), "disk conflict")
             }
@@ -1161,7 +1202,7 @@ impl Policy {
                 .get(&path)
                 .filter(|_| replace)
                 .map(|s| files::hash(s));
-            files::put(root, &path, &src, token.as_deref())?
+            files::put(root, &path, &src, verified_scene.or(token).as_deref())?
         }
         if let Some(path) = delete {
             files::delete(
@@ -1184,6 +1225,28 @@ impl Policy {
 #[cfg(test)]
 mod identity_tests {
     use super::*;
+
+    #[test]
+    fn scene_overwrite_checks_external_edits() {
+        let base = "version=4\n[params]\ninput='@none'\ngain=1";
+        let disk = "[params]\ngain=1\ninput='usb'";
+        let pending = "version=4\n[params]\ninput='usb'\ngain=2";
+        assert!(!scene_includes_edits(base, disk, pending));
+        let disk = format!("version=4\n{disk}");
+        assert!(scene_includes_edits(base, &disk, pending));
+        assert!(!scene_includes_edits(base, &disk, base));
+        assert!(!scene_includes_edits(
+            base,
+            &disk.replace("gain=1", "gain=3"),
+            pending
+        ));
+        assert!(!scene_includes_edits(
+            base,
+            &disk.replace("gain=1", ""),
+            pending
+        ));
+        assert!(!scene_includes_edits(base, "invalid", pending));
+    }
 
     #[test]
     fn checked_reload_rejects_changed_files_and_duplicate_route_ids() {
@@ -1296,6 +1359,50 @@ mod identity_tests {
         assert!(!dir.path().join("config/presets/record.luau").exists());
         assert_eq!(p.snapshot()["key"], current);
         assert!(p.call("preset.apply", &record).is_err());
+    }
+
+    #[test]
+    fn overwrite_rechecks_disk_and_keeps_divergent_edits() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut p = Policy::new(dir.path().join("config"), dir.path().join("state"));
+        p.inventory(&json!({"all":[]})).unwrap();
+        p.call("config.init", &json!({})).unwrap();
+        support::example(&std::path::PathBuf::from(
+            p.call("config.paths", &json!({})).unwrap()["root"]
+                .as_str()
+                .unwrap(),
+        ));
+        p.call("config.reload", &json!({})).unwrap();
+        p.call(
+            "preset.apply",
+            &json!({"id":"record","set":{"gain_db":-24,"muted":true}}),
+        )
+        .unwrap();
+        p.call("scene.save", &json!({"id":"record"})).unwrap();
+        let path = dir.path().join("config/scenes/record.toml");
+        let mut disk: toml::Table = toml::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        let save = json!({"id":"record","overwrite":true});
+        p.call(
+            "scene.apply",
+            &json!({"id":"record","set":{"gain_db":-3,"muted":false}}),
+        )
+        .unwrap();
+        disk["params"]["gain_db"] = toml::Value::Integer(-6);
+        let conflicting = toml::to_string(&disk).unwrap();
+        fs::write(&path, &conflicting).unwrap();
+        assert!(
+            p.call("scene.save", &save)
+                .unwrap_err()
+                .contains("disk conflict")
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), conflicting);
+        disk["params"]["muted"] = toml::Value::Boolean(false);
+        disk["params"]["gain_db"] = toml::Value::Integer(-24);
+        fs::write(&path, toml::to_string(&disk).unwrap()).unwrap();
+        p.call("scene.save", &save).unwrap();
+        let saved: Value = toml::from_str(&fs::read_to_string(path).unwrap()).unwrap();
+        assert_eq!(saved["params"]["gain_db"], -3);
+        assert_eq!(saved["params"]["muted"], false);
     }
 
     #[test]

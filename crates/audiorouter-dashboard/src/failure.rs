@@ -4,7 +4,9 @@ use super::*;
 pub(crate) fn summary(raw: &str) -> String {
     let raw = raw.trim();
     let line = raw.lines().next().unwrap_or("");
-    if line.contains("inventory_unavailable") {
+    if line.contains("disk conflict") || line.contains("changed on disk") {
+        "設定ファイルが外部で変更されました。現在の変更を別名で保存してから、設定を再読み込みしてください。".into()
+    } else if line.contains("inventory_unavailable") {
         "オーディオデバイスを確認できません。接続と設定を確認してください。".into()
     } else if line.contains("policy:")
         || line.contains("[string \"policy\"]")
@@ -139,4 +141,11 @@ fn sustained_disconnect_counts_unchanged_polls_once_per_outage() {
             assert_eq!(watch.poll(false), i == 3);
         }
     }
+}
+
+#[cfg(test)]
+#[::core::prelude::v1::test]
+fn disk_conflict_explains_recovery() {
+    assert!(summary("disk conflict").contains("別名で保存"));
+    assert!(summary("conflict: file changed on disk").contains("再読み込み"));
 }

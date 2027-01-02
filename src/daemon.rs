@@ -3505,6 +3505,19 @@ impl Controller {
  let message=format!("{e:#}");let code=["conflict","stale_form","resync_required","unsupported","invalid_request","outcome_unknown","unverified","busy","unavailable","denied"].into_iter().find(|s|message.contains(s)).unwrap_or("operation_failed");
  json!({"ok":false,"api_version":1,"revision":self.revision,"error":{"code":code,"message":message}})
  });
+        if response["ok"] == false
+            && matches!(
+                op,
+                "scene.save" | "preset.create" | "settings.edit" | "provider.control_save"
+            )
+        {
+            tracing::warn!(
+                "{op}: {}",
+                response["error"]["message"]
+                    .as_str()
+                    .unwrap_or("unknown error")
+            );
+        }
         if let Some(k) = key
             && self.provider_job.is_none()
             && !self.requests.iter().any(|(id, ..)| id == k)
