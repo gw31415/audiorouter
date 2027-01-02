@@ -2945,14 +2945,13 @@ impl Controller {
                 return Ok(json!({"opened":id}));
             }
             "metrics" => {
+                let mut stats = self.stats.clone();
+                stats["buffer_frames"] = json!(self.engine.as_ref().map(|e| e.buffer_label()));
                 #[cfg(feature = "route-profile")]
                 {
-                    let mut stats = self.stats.clone();
                     stats["route_profile"] = crate::audio::route_profile::snapshot();
-                    return Ok(stats);
                 }
-                #[cfg(not(feature = "route-profile"))]
-                return Ok(self.stats.clone());
+                return Ok(stats);
             }
             "logs" => return crate::log_buffer::read(a["since"].as_u64()),
             "events" => {

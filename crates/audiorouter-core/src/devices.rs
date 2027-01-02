@@ -174,13 +174,46 @@ impl ResolvedAudioDevices {
         groups
     }
 
+    // A 15-frame callback leaves only 312 µs at 48 kHz, even on blocks
+    // that must process an entire denoiser window. Keep a shared period
+    // across the connected component, without slowing unrelated routes.
+    fn dsp_period(plan: &ValidatedConfig, group: &[String], active: impl Fn(usize) -> bool) -> u32 {
+        fn needs_headroom(nodes: &[crate::composite::Node]) -> bool {
+            nodes.iter().any(|node| {
+                node.plugin.is_some()
+                    || node.builtin.as_deref() == Some("denoise")
+                    || node
+                        .composite
+                        .as_ref()
+                        .is_some_and(|d| needs_headroom(&d.nodes))
+            })
+        }
+        if plan.routes.iter().enumerate().any(|(i, route)| {
+            active(i)
+                && group.contains(&route.to)
+                && (needs_headroom(&route.nodes)
+                    || route
+                        .composite
+                        .as_ref()
+                        .is_some_and(|fx| needs_headroom(&fx.definition.nodes))
+                    || plan
+                        .config
+                        .output_fx
+                        .get(&route.to)
+                        .is_some_and(|fx| needs_headroom(&fx.definition.nodes)))
+        }) {
+            64
+        } else {
+            DEFAULT_BUFFER_SIZE
+        }
+    }
+
     fn select_periods(&mut self, plan: &ValidatedConfig) {
         if plan.config.engine.buffer_size != DEFAULT_BUFFER_SIZE {
             return;
         }
         for group in self.buffer_groups(plan) {
-            // The largest minimum is the shortest period every endpoint can
-            // share. With disjoint ranges, clamp each side and let the route
+            // With disjoint ranges, clamp each side and let the route
             // ring bridge different callback sizes.
             let frames = group
                 .iter()
@@ -190,7 +223,8 @@ impl ResolvedAudioDevices {
                 })
                 .map(|s| preferred_frames(s.config.buffer_size(), DEFAULT_BUFFER_SIZE))
                 .max()
-                .unwrap_or(DEFAULT_BUFFER_SIZE);
+                .unwrap_or(DEFAULT_BUFFER_SIZE)
+                .max(Self::dsp_period(plan, &group, |i| self.route_enabled(i)));
             self.set_group_period(&group, frames);
         }
     }
@@ -999,6 +1033,42 @@ mod tests {
                 unavailable_outputs: HashSet::new(),
             },
         )
+    }
+
+    #[test]
+    fn automatic_dsp_period_respects_groups_devices_and_manual_settings() {
+        let (mut plan, mut graph) = mock_graph();
+        graph.disabled_route_indices.insert(2);
+        graph.devices.remove("usb");
+        let fx = serde_json::from_value(serde_json::json!({
+            "id":"mic_noise","definition":{"id":"noise","schema":1,"revision":1,
+            "rate":48000,"inputs":[],"outputs":[],"edges":[],
+            "nodes":[{"id":"noise","builtin":"denoise"}]}
+        }))
+        .unwrap();
+        plan.config.output_fx.insert("koe".into(), fx);
+        graph.select_periods(&plan);
+        assert_eq!(graph.buffer_label(), "32/64");
+        assert_eq!(
+            graph.devices["monitor"]
+                .output_config
+                .as_ref()
+                .unwrap()
+                .frames,
+            64
+        );
+        let mic = graph.devices.remove("mic").unwrap();
+        graph.disabled_route_indices.insert(0);
+        graph.select_periods(&plan);
+        assert_eq!(graph.buffer_label(), "15/32");
+        graph.disabled_route_indices.remove(&0);
+        graph.devices.insert("mic".into(), mic);
+        plan.config.engine.buffer_size = 16;
+        for group in graph.buffer_groups(&plan) {
+            graph.set_group_period(&group, 16);
+        }
+        graph.select_periods(&plan);
+        assert_eq!(graph.buffer_label(), "16/32");
     }
 
     #[test]

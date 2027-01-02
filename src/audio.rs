@@ -166,6 +166,10 @@ impl AudioEngine {
         &self.meter_bank
     }
 
+    pub(crate) fn buffer_label(&self) -> String {
+        self.resolved.buffer_label()
+    }
+
     pub fn edits_applied(&self) -> bool {
         self.input_streams.values().all(Live::applied)
             && self.output_streams.values().all(Live::applied)
@@ -616,6 +620,7 @@ impl AudioEngine {
                     channels,
                     input_frames,
                     surplus_blocks: 0,
+                    jitter_hold: 0,
                     zero: (cfg!(target_os = "macos")
                         && !digital_loopback
                         && resolved.devices[&route.from]
@@ -1160,6 +1165,7 @@ struct ConsumerEntry {
     input_frames: Arc<RoutePeriod>,
     channels: usize,
     surplus_blocks: u16,
+    jitter_hold: usize,
     zero: Option<crate::meter::ZeroRun>,
     fade_in: bool,
     digital_loopback: bool,
@@ -1517,10 +1523,23 @@ impl ConsumerEntry {
         }
     }
 
+    // Keep a recovered period through a burst of late callbacks. Never wait for
+    // it to fill, and never relax the hard queue limit in begin_block.
+    fn note_shortage(&mut self, frames: usize) {
+        if frames <= 64 {
+            self.jitter_hold = 48_000 * 30;
+            self.surplus_blocks = 0;
+        }
+    }
+
     // One late callback can leave an extra period queued indefinitely. Only
     // reclaim it after sustained surplus and at a quiet splice on every channel.
     // At 15 frames / 48 kHz, observe 320 ms of callbacks before intervening.
     fn quiet_surplus(&mut self, frames: usize, steady: bool) -> bool {
+        if self.jitter_hold > 0 {
+            self.jitter_hold = self.jitter_hold.saturating_sub(frames);
+            return false;
+        }
         if !steady {
             self.surplus_blocks = 0;
             return false;
@@ -1755,6 +1774,7 @@ impl OutputState {
                     route.input_frames.short(frames);
                     complete = false;
                     let sample = run.consume();
+                    route.note_shortage(frames);
                     if !initialized {
                         data.fill(sample);
                         initialized = true;
@@ -1801,6 +1821,7 @@ impl OutputState {
                 #[cfg(feature = "route-profile")]
                 route.input_frames.short(remaining / self.channels);
                 self.meters.starved(remaining / self.channels);
+                route.note_shortage(frames);
             }
             route
                 .consumer
@@ -2021,6 +2042,7 @@ mod callback_tests {
                         channels: 2,
                         input_frames,
                         surplus_blocks: 0,
+                        jitter_hold: 0,
                         zero: None,
                         fade_in: false,
                         digital_loopback: false,
@@ -2541,6 +2563,34 @@ mod callback_tests {
             output.process(&mut out);
             assert_eq!(out, [(i - 1) as f32 * 1e-7; 8]);
         }
+    }
+
+    #[test]
+    fn jitter_reserve_survives_a_second_late_callback_then_expires() {
+        let (mut input, mut outputs) = streams(1);
+        let output = &mut outputs[0];
+        let bank = MeterBank::empty();
+        output.meters = StreamMeters::new(&bank, "test", 2, 2, false);
+        let mut out = [0.; 8];
+        input.process(&[0.; 8]);
+        output.process(&mut out);
+        output.process(&mut out);
+        assert_eq!(bank.take_route_counts(), (0, 4, 0));
+        input.process(&[0.; 8]);
+        for _ in 0..1100 {
+            input.process(&[0.; 8]);
+            output.process(&mut out);
+        }
+        // The spare block covers this missed input callback.
+        output.process(&mut out);
+        assert_eq!(bank.take_route_counts(), (0, 0, 0));
+        output.consumers[0].jitter_hold = 4;
+        input.process(&[0.; 8]);
+        for _ in 0..1025 {
+            input.process(&[0.; 8]);
+            output.process(&mut out);
+        }
+        assert_eq!(bank.take_route_counts(), (0, 0, 4));
     }
 
     #[test]
