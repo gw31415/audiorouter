@@ -8,6 +8,9 @@ use std::{
 };
 
 fn read<const N: usize>(id: u32, addr: AudioObjectPropertyAddress) -> Option<([u32; N], usize)> {
+    if id == 0 {
+        return None;
+    }
     let mut result = [0; N];
     let mut size = size_of_val(&result) as u32;
     // SAFETY: The selected HAL properties return one UInt32 or an array of IDs;

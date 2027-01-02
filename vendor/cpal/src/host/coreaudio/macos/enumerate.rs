@@ -42,8 +42,10 @@ unsafe fn audio_devices() -> Result<Vec<AudioDeviceID>, Error> {
     try_status_or_return!(status);
 
     let device_count = data_size / mem::size_of::<AudioDeviceID>() as u32;
-    let mut audio_devices = vec![];
-    audio_devices.reserve_exact(device_count as usize);
+    let mut audio_devices = vec![0u32; device_count as usize];
+    if data_size as usize != mem::size_of_val(audio_devices.as_slice()) || device_count == 0 {
+        return Ok(Vec::new());
+    }
 
     let status = AudioObjectGetPropertyData(
         kAudioObjectSystemObject as AudioObjectID,
@@ -55,7 +57,9 @@ unsafe fn audio_devices() -> Result<Vec<AudioDeviceID>, Error> {
     );
     try_status_or_return!(status);
 
-    audio_devices.set_len(device_count as usize);
+    // A device may disappear between the size query and the actual read.
+    audio_devices.truncate(data_size as usize / mem::size_of::<AudioDeviceID>());
+    audio_devices.retain(|id| *id != 0);
 
     Ok(audio_devices)
 }
@@ -88,18 +92,18 @@ pub fn default_input_device() -> Option<Device> {
     };
 
     let mut audio_device_id: AudioDeviceID = 0;
-    let data_size = mem::size_of::<AudioDeviceID>() as u32;
+    let mut data_size = mem::size_of::<AudioDeviceID>() as u32;
     let status = unsafe {
         AudioObjectGetPropertyData(
             kAudioObjectSystemObject as AudioObjectID,
             NonNull::from(&property_address),
             0,
             null(),
-            NonNull::from(&data_size),
+            NonNull::from(&mut data_size),
             NonNull::from(&mut audio_device_id).cast(),
         )
     };
-    if status != kAudioHardwareNoError {
+    if status != kAudioHardwareNoError || audio_device_id == 0 {
         return None;
     }
 
@@ -118,18 +122,18 @@ pub fn default_output_device() -> Option<Device> {
     };
 
     let mut audio_device_id: AudioDeviceID = 0;
-    let data_size = mem::size_of::<AudioDeviceID>() as u32;
+    let mut data_size = mem::size_of::<AudioDeviceID>() as u32;
     let status = unsafe {
         AudioObjectGetPropertyData(
             kAudioObjectSystemObject as AudioObjectID,
             NonNull::from(&property_address),
             0,
             null(),
-            NonNull::from(&data_size),
+            NonNull::from(&mut data_size),
             NonNull::from(&mut audio_device_id).cast(),
         )
     };
-    if status != kAudioHardwareNoError {
+    if status != kAudioHardwareNoError || audio_device_id == 0 {
         return None;
     }
 

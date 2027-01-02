@@ -24,6 +24,9 @@ fn words(id: u32, selector: u32, output: bool, buf: &mut [u32]) -> Option<usize>
     )
 }
 fn scoped_words(id: u32, selector: u32, scope: u32, buf: &mut [u32]) -> Option<usize> {
+    if id == 0 {
+        return None;
+    }
     let mut addr = address(selector);
     addr.mScope = scope;
     let mut size = size_of_val(buf) as u32;
@@ -50,6 +53,9 @@ fn scalar(id: u32, selector: u32) -> Option<u32> {
 // Device.owner is often the HAL system object. Get the actual provider from
 // the plugin's own device list instead of trusting a name or UID prefix.
 pub(crate) fn provider(device: u32) -> Option<String> {
+    if device == 0 {
+        return None;
+    }
     if let Some(owner) = crate::direct_monitor::managed_owner(device) {
         return Some(owner);
     }
